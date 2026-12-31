@@ -75,6 +75,12 @@ python3 packaging/bundle.py
 
 打包器从官方发行目录下载对应平台的 Node.js，核对 [SHA-256](packaging/node.sha256)，生成 target/release/runtime 和 dist 下的压缩包。分发时只打包可执行文件和构建所需的运行环境。首次开发调试可用 `python3 packaging/bundle.py --debug --stage-only`，之后执行 `cargo run --locked`。仅打包运行环境可用 `--stage-only`。
 
+### 本地 CI
+
+准备好上述构建依赖、rustfmt 和 Clippy，在仓库根目录运行 `python3 packaging/ci.py`。Windows 可以使用 `python packaging/ci.py`。脚本执行格式检查、严格 Clippy、release 单测和构建，在系统临时目录用 `npm ci` 安装锁定的依赖并组装运行环境。它会生成当前平台的 `dist/DSH-Desktop-*` 发布包，解压该包后执行 80 轮普通历史和 24 轮大消息集成测试。已有的 `packaging/node_modules` 和 `target/release/runtime` 保持不变。
+
+每次只验证运行脚本的系统和架构。要覆盖其他平台，需在对应环境中分别运行。图形交互见 [Linux 窗口回归](tests/benchmark/README.md#单实例与插件回归)。本地执行不会上传构建产物，也不会更新 GitHub Actions 的检查状态。
+
 ## 长会话与测试
 
 - [harness.rs](src/harness.rs) 在后台进行 HTTP、WebSocket 和 JSON 解码。首次订阅和历史翻页从 32 条消息开始，超限时依次降到 8、2、1 条，按原始事件序号翻页。普通窗口限制为 16 MiB，单条兜底上限为 64 MiB。独立的交互连接在切换会话时保持有效，旧订阅的迟到事件按代次丢弃。

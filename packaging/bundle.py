@@ -46,8 +46,7 @@ def node(binary_dir):
         dest.chmod(0o755)
 
 
-def stage(runtime):
-    modules = HERE / "node_modules"
+def stage(runtime, modules=HERE / "node_modules"):
     manifest = json.loads((HERE / "package.json").read_text())
     for package, version in manifest["dependencies"].items():
         if json.loads((modules / package / "package.json").read_text())["version"] != version:
@@ -106,6 +105,7 @@ def package(build):
             t.add(binary, NAME + "/" + binary.name)
             t.add(runtime, NAME + "/runtime")
     print(path)
+    return path
 
 
 if __name__ == "__main__":
