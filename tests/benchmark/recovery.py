@@ -117,6 +117,11 @@ def run(app, home, model, output):
                 key(letter)
             sleep(.3)
             screenshot(w, output/'before.png')
+            # Same profile must activate this window without creating a second Host.
+            subprocess.run([app], env=env, cwd=home, timeout=10, check=True)
+            assert child() == old
+            assert window(display).id == w.id
+            print('Second invocation reused the existing desktop and Host')
             # Signal only this test's own direct child, through a pinned pidfd.
             fd = os.pidfd_open(old)
             try:
@@ -138,6 +143,20 @@ def run(app, home, model, output):
             sleep(1)
             screenshot(w, output/'reply.png')
             assert sum('draft' in s for s in model.received) == 1
+            w.warp_pointer(89, 138)
+            for event in (X.ButtonPress, X.ButtonRelease):
+                xtest.fake_input(display, event, 1)
+            display.sync()
+            sleep(1)
+            screenshot(w, output/'plugins.png')
+            w.warp_pointer(420, 133)
+            for event in (X.ButtonPress, X.ButtonRelease):
+                xtest.fake_input(display, event, 1)
+            display.sync()
+            for letter in 'schedule':
+                key(letter)
+            sleep(.4)
+            screenshot(w, output/'plugin-search.png')
             print('New bundled Host, restored draft, exactly one explicit submit')
         finally:
             if proc.poll() is None and 'w' in locals():

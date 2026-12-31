@@ -36,12 +36,23 @@ fn fill() -> Div {
     div().flex_1().min_w_0()
 }
 
-fn localized(v: &Value) -> Option<&str> {
+pub(super) fn localized(v: &Value) -> Option<&str> {
     v.as_str()
         .or_else(|| v["zh"].as_str())
         .or_else(|| v["zh-cn"].as_str())
         .or_else(|| v["en"].as_str())
 }
+fn native_plugin(module: &str) -> Option<(Panel, &'static str)> {
+    Some(match module.strip_prefix("@deepseek-ai/dsh-client-ui-")? {
+        "agent-preset" => (Panel::Modes, "会话模式"),
+        "permission-presets" => (Panel::Permissions, "访问模式"),
+        "settings-models" => (Panel::Models, "模型"),
+        "schedule" => (Panel::Tasks, "任务"),
+        "workspace" => (Panel::Workspaces, "工作区"),
+        _ => return None,
+    })
+}
+
 fn folder_title(name: &str) -> &str {
     if name == "default-workspace" {
         "默认工作区"
@@ -895,6 +906,11 @@ impl Desktop {
                     ),
             )
     }
+    fn open_web(&self, cx: &App) {
+        if !self.url.is_empty() && !self.reconnect && self.launch_request.is_none() {
+            cx.open_url(&self.url);
+        }
+    }
     fn more(&self, cx: &mut Context<Self>) -> Div {
         col()
             .p_8()
@@ -911,11 +927,7 @@ impl Desktop {
             .child(
                 button("web", "external-link", "打开 Harness 完整界面")
                     .justify_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.url.is_empty() {
-                            cx.open_url(&this.url)
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
             )
     }
     fn trace(&self, cx: &mut Context<Self>) -> Div {
@@ -1090,7 +1102,7 @@ impl Desktop {
             Panel::Permissions => ("permissions-list", self.permissions.len()),
             Panel::Tasks => ("tasks-list", self.tasks.len()),
             Panel::Workspaces => ("workspaces-list", self.registry.folders.len()),
-            Panel::Plugins => ("plugin-list", self.plugins.len()),
+            Panel::Plugins => ("plugin-list", self.plugin_rows.len()),
             _ => ("settings-list", self.settings.len()),
         };
         let note = match self.panel {
@@ -1099,7 +1111,7 @@ impl Desktop {
             Panel::Modes => "选择 Agent 的工具和工作方式",
             Panel::Permissions => "决定 Agent 可以执行哪些操作",
             Panel::Workspaces => "为新会话选择工作区",
-            Panel::Plugins => "安装、启用和配置插件",
+            Panel::Plugins => "安装和高级配置请打开 Harness",
             _ => "配置与当前 Harness 共享",
         };
         let mut body = col()
@@ -1122,13 +1134,30 @@ impl Desktop {
                         button("web", "external-link", "打开 Harness")
                             .bg(rgb(INK))
                             .text_color(white())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.url.is_empty() {
-                                    cx.open_url(&this.url)
-                                }
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
                     ),
             );
+        if self.panel == Panel::Plugins {
+            let web = self.plugins.iter().filter(|v| v["web"] == true).count();
+            let failed = self
+                .plugins
+                .iter()
+                .filter(|v| v["phase"] == "failed")
+                .count();
+            let status = if self.plugins.first().is_some_and(|v| v["web"].is_null()) {
+                "网页清单不可用".to_owned()
+            } else {
+                format!("{web} 个含网页模块")
+            };
+            body = body.child(
+                row()
+                    .child(fill().child(Input::new(&self.plugin_search)))
+                    .child(small(format!("共 {} 个 · {status}", self.plugins.len())))
+                    .when(failed > 0, |x| {
+                        x.child(small(format!("{failed} 个加载失败")).text_color(rgb(0xb43432)))
+                    }),
+            );
+        }
         if self.panel == Panel::Models {
             let key_hint = match self.key_configured {
                 Some(true) => "已配置 · 保存会替换共享凭据",
@@ -1330,13 +1359,13 @@ impl Desktop {
                 .on_click(pick);
         }
         let (v, key, sub) = if self.panel == Panel::Plugins {
-            let v = &self.plugins[i];
+            let v = &self.plugins[self.plugin_rows[i]];
             (
                 v,
                 s(&v["entryId"]),
                 localized(&v["description"])
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("{}   {}", s(&v["moduleName"]), s(&v["phase"]))),
+                    .unwrap_or_else(|| s(&v["moduleName"]).to_owned()),
             )
         } else {
             let v = &self.settings[i];
@@ -1371,13 +1400,33 @@ impl Desktop {
                     .child(small(sub)),
             );
         if let Some(enabled) = v["enabled"].as_bool() {
-            item = item.child(
-                small(if enabled { "已启用" } else { "已禁用" }).text_color(rgb(if enabled {
-                    GREEN
-                } else {
-                    MUTED
-                })),
-            );
+            let phase = s(&v["phase"]);
+            if self.panel == Panel::Plugins
+                && enabled
+                && phase == "active"
+                && let Some((target, label)) = native_plugin(s(&v["moduleName"]))
+            {
+                item = item.child(
+                    button("native-plugin", "chevron-right", label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.panel(target, cx))),
+                );
+            }
+            if self.panel == Panel::Plugins && (v["web"] == true || phase == "failed") {
+                item = item.child(
+                    button("plugin-web", "external-link", "网页")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
+                );
+            }
+            let (state, color) = match (enabled, phase) {
+                (_, "failed") => ("加载失败", 0xb43432),
+                (false, _) => ("已禁用", MUTED),
+                (_, "pending") => ("等待依赖", MUTED),
+                (_, "loading") => ("加载中", MUTED),
+                (_, "unloading") => ("卸载中", MUTED),
+                (_, "active") => ("运行中", GREEN),
+                _ => ("已启用", GREEN),
+            };
+            item = item.child(small(state).text_color(rgb(color)));
             if v["writable"] == true {
                 let change = Change {
                     key: key.to_owned(),

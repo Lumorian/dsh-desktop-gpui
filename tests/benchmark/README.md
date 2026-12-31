@@ -44,3 +44,18 @@ python3 tests/benchmark/report.py target/ab/native-long
 ```
 
 `meta.json` 记录二进制的 SHA-256。两版原生客户端对照滚动时，`positions.json` 记录刚打开、预滚三格、全部往返结束后的正文区域像素是否分别相同。另记录每版结束时是否回到自己的预滚位置。若出现差异，请对比对应截图，检查滚动距离、文本排版或停稳位置。流式输出会修改会话，两个客户端分别使用独立副本，不做像素一致性检查。
+
+## 单实例与插件回归
+
+使用 Linux Xwayland 隔离窗口和本机模拟模型。先构建 release 并准备好同目录下的 runtime。第二项还需要本机安装同版本 dsh。
+
+```bash
+python3 tests/benchmark/recovery.py --native target/release/dsh-desktop-gpui --output target/recovery
+python3 tests/benchmark/shared_host.py --native target/release/dsh-desktop-gpui
+```
+
+第一项检查重复启动是否仍使用相同窗口与内置服务，以及服务退出后的草稿恢复和单次提交。检查输出的 plugins.png 和 plugin-search.png，搜索 schedule 应同时列出任务调度服务和带有「任务」「网页」操作的界面插件。
+
+第二项从系统 dsh web 创建两条会话，用启动地址连接第一条。再次启动桌面端只指定第二条会话，验证回复只写入第二条，桌面关闭后外部服务仍可访问，协调目录没有遗留请求内容。
+
+`python3 tests/integration.py` 另行在临时 profile 中加载一个本地服务端插件，验证它在重启后再次执行，检查五个内置界面插件能否与当前 Web 模块表匹配，同时验证只读和可写条目、开关持久化和另一客户端的变更通知。该测试无需系统 dsh 或图形环境。

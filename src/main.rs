@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod delivery;
 mod harness;
+mod instance;
 mod perf;
 mod scroll;
 mod timeline;
@@ -82,6 +83,8 @@ struct Desktop {
     default_model: String,
     models: Vec<(String, String)>,
     plugins: Vec<Value>,
+    plugin_search: Entity<InputState>,
+    plugin_rows: Vec<usize>,
     settings: Vec<Value>,
     panel: Panel,
     list: ListState,
@@ -104,6 +107,7 @@ struct Desktop {
     reconnect: bool,
     approvals: delivery::Approvals,
     host: Host,
+    launch_request: Option<instance::Request>,
     generation: u64,
     last_restart: Option<std::time::Instant>,
     workspace_ready: bool,
@@ -135,6 +139,18 @@ impl Desktop {
                 .placeholder("搜索会话或目录")
                 .clean_on_escape()
         });
+        let plugin_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索插件名称或包名")
+                .clean_on_escape()
+        });
+        cx.subscribe(&plugin_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_plugins(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
         cx.subscribe(&title_input, |this, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -190,6 +206,8 @@ impl Desktop {
             default_model: String::new(),
             models: vec![],
             plugins: vec![],
+            plugin_search,
+            plugin_rows: vec![],
             settings: vec![],
             panel: Panel::Chat,
             dirty_tail: None,
@@ -212,6 +230,7 @@ impl Desktop {
             reconnect: false,
             approvals: Default::default(),
             host,
+            launch_request: Some(instance::Request::current()),
             generation: 0,
             last_restart: None,
             workspace_ready: false,
@@ -244,7 +263,23 @@ impl Desktop {
         .detach();
         app
     }
+    fn activate(&mut self, request: instance::Request, w: &mut Window, cx: &mut Context<Self>) {
+        if self.reconnect || self.url.is_empty() || self.launch_request.is_some() {
+            self.launch_request.get_or_insert_default().merge(request);
+            if self.reconnect {
+                self.connect(w, cx);
+            }
+            return;
+        }
+        if !request.session.is_empty() && request.session != self.session {
+            self.select(request.session, w, cx);
+        }
+        if request.web {
+            cx.open_url(&self.url);
+        }
+    }
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch_request.get_or_insert_default();
         self.generation += 1;
         let generation = self.generation;
         self.reconnect = false;
@@ -402,6 +437,25 @@ impl Desktop {
                     .and_then(|v| v["id"].as_str())
             })
             .unwrap_or("standard")
+    }
+    fn filter_plugins(&mut self, cx: &App) {
+        let query = self.plugin_search.read(cx).value().trim().to_lowercase();
+        self.plugin_rows = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                (query.is_empty()
+                    || [
+                        s(&v["moduleName"]),
+                        s(&v["entryId"]),
+                        view::localized(&v["title"]).unwrap_or_default(),
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query)))
+                .then_some(i)
+            })
+            .collect();
     }
     fn panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.renaming = false;
@@ -579,16 +633,16 @@ impl Desktop {
                 self.url = url;
                 self.reconnect = false;
                 self.error.clear();
-                if first
-                    && let Ok(id) = std::env::var("DSH_SESSION")
-                    && !id.is_empty()
-                {
-                    self.select(id, w, cx);
-                }
-                if !first && !self.session.is_empty() {
+                let request = self.launch_request.take().unwrap_or_default();
+                if !request.session.is_empty() {
+                    self.select(request.session, w, cx);
+                } else if !first && !self.session.is_empty() {
                     self.select(self.session.clone(), w, cx);
                 } else if !first && self.panel != Panel::Chat {
                     self.panel(self.panel, cx);
+                }
+                if request.web {
+                    cx.open_url(&self.url);
                 }
                 self.refresh();
                 self.call("models/catalog", json!({}));
@@ -833,17 +887,21 @@ impl Desktop {
                     }
                     "settings/update" => self.call("settings/describe", json!({})),
                     "pluginManager/setPluginEnabled" => {
-                        if data["application"] != "applied" {
-                            self.error = format!(
-                                "插件变更 · {}   {}",
-                                s(&data["application"]),
-                                s(&data["error"]["message"])
-                            );
-                        }
+                        self.error = match s(&data["application"]) {
+                            "applied" => String::new(),
+                            "restart-required" => "插件配置已保存，重启当前 Harness 后生效".into(),
+                            "overridden" => "插件配置已被其他配置覆盖".into(),
+                            "cancelled" => "已取消插件变更".into(),
+                            _ => format!(
+                                "插件变更失败，请在 Harness 中检查 · {}",
+                                s(&data["error"]["code"])
+                            ),
+                        };
                         self.call("pluginManager/listPlugins", json!({}))
                     }
                     "pluginManager/listPlugins" => {
-                        self.plugins = data.as_array().cloned().unwrap_or_default()
+                        self.plugins = data.as_array().cloned().unwrap_or_default();
+                        self.filter_plugins(cx);
                     }
                     "settings/describe" => {
                         self.settings = data["namespaces"].as_array().cloned().unwrap_or_default()
@@ -958,7 +1016,13 @@ impl Desktop {
         }
     }
 }
-fn main() {
+fn main() -> anyhow::Result<()> {
+    let instance = instance::startup()?;
+    let requests = match &instance {
+        instance::Startup::Forwarded => return Ok(()),
+        instance::Startup::Primary(owner) => Some(owner.listen()),
+        instance::Startup::Standalone => None,
+    };
     let host = Host::default();
     let owned = host.clone();
     gpui_platform::application()
@@ -989,6 +1053,24 @@ fn main() {
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
                     let desktop = cx.new(|cx| Desktop::new(owned, w, cx));
+                    if let Some(requests) = requests {
+                        let handle = desktop.downgrade();
+                        w.spawn(cx, async move |cx| {
+                            while let Ok(request) = requests.recv().await {
+                                if handle
+                                    .update_in(cx, |this, w, cx| {
+                                        cx.activate(true);
+                                        w.activate_window();
+                                        this.activate(request, w, cx);
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )
@@ -996,4 +1078,5 @@ fn main() {
             cx.activate(true);
         });
     host.shutdown();
+    Ok(())
 }

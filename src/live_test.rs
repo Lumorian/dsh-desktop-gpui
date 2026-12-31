@@ -33,12 +33,33 @@ fn live_harness() {
             json!({"request":{"sessionId":id,"provider":"local-test","model":"echo"}}),
         )
         .unwrap();
-        assert!(
-            !api.rpc("pluginManager/listPlugins", json!({}))
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty()
+        let marker = std::path::PathBuf::from(env::var_os("DSH_TEST_MARKER").unwrap());
+        let loaded = || std::fs::read_to_string(&marker).unwrap().lines().count();
+        let inventory = api.plugins().unwrap();
+        let entries = inventory.as_array().unwrap();
+        let find = |name: &str| entries.iter().find(|v| v["moduleName"] == name).unwrap();
+        let probe = find("dsh-desktop-test-probe");
+        assert_eq!(probe["web"], false);
+        assert_eq!(probe["phase"], "active");
+        assert_eq!(probe["writable"], true);
+        assert!(loaded() > 0);
+        for name in [
+            "settings-models",
+            "agent-preset",
+            "permission-presets",
+            "schedule",
+            "workspace",
+        ] {
+            let plugin = find(&format!("@deepseek-ai/dsh-client-ui-{name}"));
+            assert_eq!(plugin["web"], true, "{name}");
+            assert_eq!(plugin["phase"], "active", "{name}");
+        }
+        assert!(entries.iter().any(|v| v["writable"] == false));
+        eprintln!(
+            "{} plugins, {} web entries, {} failed",
+            entries.len(),
+            entries.iter().filter(|v| v["web"] == true).count(),
+            entries.iter().filter(|v| v["phase"] == "failed").count()
         );
         assert!(api.rpc("settings/describe", json!({})).unwrap()["namespaces"].is_array());
         let (tx, rx) = async_channel::bounded(64);
@@ -238,6 +259,7 @@ fn live_harness() {
             assert!(bytes > byte_limit(PAGE));
             eprintln!("full history window: {bytes} bytes");
         }
+        let loads = loaded();
         host.stop();
         // Use the desktop worker itself after a full restart. Its interactive
         // peer must still be usable after discarding a passive subscription.
@@ -255,6 +277,26 @@ fn live_harness() {
                 Update::Ready(_) => connected = true,
                 Update::Interaction(v) if v["type"] == "ready" => ready = true,
                 _ => (),
+            }
+        }
+        assert!(loaded() > loads, "profile plugin did not restart");
+        jobs.send(Job::Call("pluginManager/listPlugins", 0, json!({})))
+            .unwrap();
+        loop {
+            if let Update::Response("pluginManager/listPlugins", _, Ok(data)) = recv() {
+                let entries = data.as_array().unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|v| v["entryId"] == key && v["enabled"] == false)
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .any(|v| v["moduleName"] == "dsh-desktop-test-probe"
+                            && v["phase"] == "active")
+                );
+                break;
             }
         }
         let started = std::time::Instant::now();

@@ -586,18 +586,11 @@ fn project_response(method: &str, data: &mut Value) {
                 });
             }
         }
-        "pluginManager/listPlugins" => {
-            for x in data.as_array_mut().into_iter().flatten() {
-                *x = json!({
-                   "entryId":x["entryId"],"title":x["meta"]["title"],"description":x["meta"]["description"],
-                    "writable":x["patchId"].is_string() && x["readOnlyReason"].is_null(),
-                    "moduleName":x["moduleName"],"enabled":x["enabled"],"phase":x["fiberPhase"]
-                });
-            }
-        }
         _ => (),
     }
 }
+#[path = "plugins.rs"]
+mod plugins;
 #[path = "worker.rs"]
 mod worker;
 pub use worker::{setting, start};
@@ -635,6 +628,9 @@ fn execute(api: &Api, job: Job) -> Update {
             let client = s(&args["clientId"]).to_owned();
             let event = s(&args["eventId"]).to_owned();
             Update::Answered(client, event, api.rpc("$events/result", args))
+        }
+        Job::Call(method @ "pluginManager/listPlugins", epoch, _) => {
+            Update::Response(method, epoch, api.plugins())
         }
         Job::Call(method, epoch, args) => {
             let mut result = if worker::setting(method) {
