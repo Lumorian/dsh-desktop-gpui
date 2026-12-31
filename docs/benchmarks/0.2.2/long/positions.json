@@ -1,0 +1,7 @@
+{
+  "start": true,
+  "warm": true,
+  "end": true,
+  "baseline_returned_to_warm": true,
+  "gpui_returned_to_warm": true
+}

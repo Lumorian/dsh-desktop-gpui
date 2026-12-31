@@ -1,0 +1,9 @@
+{
+  "name": "dsh-desktop-runtime",
+  "version": "0.2.2",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.4",
+    "pnpm": "12.29.0"
+  }
+}

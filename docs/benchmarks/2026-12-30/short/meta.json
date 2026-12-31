@@ -1,0 +1,17 @@
+{
+  "case": "short",
+  "turns": {
+    "Short": 12
+  },
+  "session_bytes": {
+    "Short": 33401
+  },
+  "viewport": [
+    920,
+    800
+  ],
+  "rounds": 3,
+  "host": "0.3.0-rc.4",
+  "node": "v26.15.1",
+  "chrome": "Google Chrome 159.0.8154.112"
+}

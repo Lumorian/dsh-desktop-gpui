@@ -1,0 +1,40 @@
+{
+  "long": {
+    "Long-baseline": {
+      "wheel_count": 20,
+      "wheel_timeouts": 0,
+      "wheel_p50_ms": 16.36,
+      "wheel_p95_ms": 20.41,
+      "input_count": 240,
+      "input_interval_p95_ms": 19.36,
+      "changes": 239,
+      "change_p50_ms": 16.57,
+      "change_p95_ms": 20.83,
+      "change_p99_ms": 22.67,
+      "max_gap_ms": 27.063,
+      "gaps_over_50_ms": 0,
+      "cpu_percent": 7.5,
+      "initial_pss_mib": 142.5,
+      "final_pss_mib": 144.4,
+      "worst_sample_p95_ms": 4.98
+    },
+    "Long-gpui": {
+      "wheel_count": 20,
+      "wheel_timeouts": 0,
+      "wheel_p50_ms": 16.36,
+      "wheel_p95_ms": 23.25,
+      "input_count": 240,
+      "input_interval_p95_ms": 19.23,
+      "changes": 239,
+      "change_p50_ms": 16.78,
+      "change_p95_ms": 19.95,
+      "change_p99_ms": 22.55,
+      "max_gap_ms": 31.317,
+      "gaps_over_50_ms": 0,
+      "cpu_percent": 5.75,
+      "initial_pss_mib": 141.7,
+      "final_pss_mib": 143.8,
+      "worst_sample_p95_ms": 3.93
+    }
+  }
+}

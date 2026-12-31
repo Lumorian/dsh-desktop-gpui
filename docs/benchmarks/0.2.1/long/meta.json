@@ -1,0 +1,20 @@
+{
+  "case": "long",
+  "turns": {
+    "Short": 12,
+    "Long": 200
+  },
+  "session_bytes": {
+    "Short": 33520,
+    "Long": 305425
+  },
+  "viewport": [
+    920,
+    800
+  ],
+  "rounds": 3,
+  "host": "0.3.0-rc.4",
+  "node": "v26.15.1",
+  "chrome": "Google Chrome 159.0.8154.112",
+  "native_sha256": "d9b336234c907c8694c69fc620530cc4f9695f3229248e2b58dfdcff1884cfff"
+}

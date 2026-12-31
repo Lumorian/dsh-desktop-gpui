@@ -1,0 +1,36 @@
+"""Exercise the actual archive, including the packaged Node and Harness."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+root = Path(__file__).resolve().parents[1]
+archive, = [p for p in (root / 'dist').glob('DSH-Desktop-*')
+            if p.name.endswith(('.tar.gz', '.zip'))]
+with tempfile.TemporaryDirectory() as folder:
+    dest = Path(folder)
+    if sys.platform == 'darwin':
+        subprocess.run(['ditto', '-x', '-k', archive, dest], check=True)
+        bundle = dest / 'DSH Desktop.app/Contents'
+        runtime = bundle / 'Resources/runtime'
+        app = bundle / 'MacOS/dsh-desktop-gpui'
+    else:
+        if os.name == 'nt':
+            with zipfile.ZipFile(archive) as zipped:
+                zipped.extractall(dest)
+        else:
+            subprocess.run(['tar', '-xzf', archive, '-C', dest], check=True)
+        package = dest / archive.name.removesuffix('.tar.gz').removesuffix('.zip')
+        runtime = package / 'runtime'
+        app = package / ('dsh-desktop-gpui.exe' if os.name == 'nt' else 'dsh-desktop-gpui')
+    if not app.is_file() or not os.access(app, os.X_OK):
+        raise RuntimeError(f'Missing executable {app}')
+    env = dict(os.environ, DSH_RUNTIME=str(runtime), DSH_TEST_RELEASE='1')
+    env.pop('DSH_TEST_LARGE', None)
+    for turns, large in [(80, False), (24, True)]:
+        if large:
+            env['DSH_TEST_LARGE'] = '1'
+        env['DSH_TEST_TURNS'] = str(turns)
+        subprocess.run([sys.executable, 'tests/integration.py'], env=env, check=True, cwd=root)

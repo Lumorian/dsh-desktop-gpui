@@ -1,0 +1,19 @@
+{
+  "case": "stream",
+  "turns": {
+    "Native": 200,
+    "Browser": 200
+  },
+  "session_bytes": {
+    "Native": 305602,
+    "Browser": 305307
+  },
+  "viewport": [
+    920,
+    800
+  ],
+  "rounds": 3,
+  "host": "0.3.0-rc.4",
+  "node": "v26.15.1",
+  "chrome": "Google Chrome 159.0.8154.112"
+}

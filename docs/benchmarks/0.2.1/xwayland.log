@@ -1,0 +1,5 @@
+display 936 1006
+mode=scroll rows=1000 frames=200 rendered_items=1853 p50_us=33407 p95_us=33426 p99_us=33474 top_index=912
+mode=scroll rows=100000 frames=200 rendered_items=1853 p50_us=33407 p95_us=33455 p99_us=33469 top_index=99912
+mode=stream rows=1041 frames=200 rendered_items=562 p50_us=33407 p95_us=33457 p99_us=33477 top_index=1038
+mode=stream rows=100041 frames=200 rendered_items=562 p50_us=33408 p95_us=33422 p99_us=33451 top_index=100038

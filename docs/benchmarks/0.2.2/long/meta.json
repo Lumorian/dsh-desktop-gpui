@@ -1,0 +1,21 @@
+{
+  "case": "long",
+  "turns": {
+    "Short": 12,
+    "Long": 200
+  },
+  "session_bytes": {
+    "Short": 33537,
+    "Long": 305284
+  },
+  "viewport": [
+    920,
+    800
+  ],
+  "rounds": 1,
+  "host": "0.3.0-rc.4",
+  "node": "v26.15.1",
+  "chrome": null,
+  "native_sha256": "9bd81fe4cb06e8bad606b287380f6148c246a3b43ed41a605e9222f4a3703573",
+  "baseline_sha256": "d9b336234c907c8694c69fc620530cc4f9695f3229248e2b58dfdcff1884cfff"
+}

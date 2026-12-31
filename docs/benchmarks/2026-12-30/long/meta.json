@@ -1,0 +1,19 @@
+{
+  "session_bytes": {
+    "Short": 33547,
+    "Long": 305413
+  },
+  "viewport": [
+    920,
+    800
+  ],
+  "rounds": 3,
+  "host": "0.3.0-rc.4",
+  "node": "v26.15.1",
+  "chrome": "Google Chrome 159.0.8154.112",
+  "turns": {
+    "Short": 12,
+    "Long": 200
+  },
+  "case": "long"
+}

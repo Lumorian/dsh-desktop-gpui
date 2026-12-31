@@ -1,0 +1,4 @@
+mode=scroll rows=1000 frames=200 rendered_items=2400 p50_us=6833 p95_us=9722 p99_us=10091 top_index=911
+mode=scroll rows=100000 frames=200 rendered_items=2400 p50_us=6932 p95_us=9318 p99_us=9570 top_index=99911
+mode=stream rows=1041 frames=200 rendered_items=700 p50_us=6930 p95_us=7196 p99_us=8258 top_index=1038
+mode=stream rows=100041 frames=200 rendered_items=700 p50_us=6938 p95_us=7171 p99_us=8199 top_index=100038
