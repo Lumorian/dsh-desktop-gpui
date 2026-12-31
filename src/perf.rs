@@ -21,7 +21,7 @@ pub fn setup(app: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>) -> bo
         .unwrap_or(10000)
         .clamp(100, 500000);
     app.demo = true;
-    app.loaded = true;
+    app.subscription = Subscription::Ready;
 
     app.session = "test".into();
     app.model = "local / offline".into();

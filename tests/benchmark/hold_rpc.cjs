@@ -7,11 +7,29 @@ const { setTimeout: sleep } = require('node:timers/promises')
 
 const hold = join(process.env.DSH_HOME, 'hold')
 const mux = join(process.env.DSH_HOME, 'count-mux')
+const dropMux = join(process.env.DSH_HOME, 'drop-mux')
+const holdMux = join(process.env.DSH_HOME, 'hold-mux')
 const emit = Server.prototype.emit
 Server.prototype.emit = function (event, ...args) {
     const [req, res] = args
     if (event === 'upgrade' && req.url === '/api/remote.mux' && existsSync(mux)) {
         appendFileSync(mux, '+')
+        // Arm only the next session socket, leaving the interaction socket alone.
+        if (existsSync(dropMux)) {
+            const drop = async () => {
+                while (existsSync(dropMux) && !res.destroyed) await sleep(20)
+                res.destroy()
+            }
+            drop()
+        }
+        if (existsSync(holdMux)) {
+            const resume = async () => {
+                while (existsSync(holdMux) && !res.destroyed) await sleep(20)
+                if (!res.destroyed) emit.call(this, event, ...args)
+            }
+            resume()
+            return true
+        }
     }
     if (event !== 'request' || req.method !== 'POST' ||
         !['/api/session/prompt', '/api/permissionPresets/set'].includes(req.url) ||

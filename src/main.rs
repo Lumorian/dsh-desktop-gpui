@@ -40,6 +40,13 @@ enum Connection {
     Offline,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Subscription {
+    Loading,
+    Ready,
+    Interrupted,
+}
+
 #[derive(Clone)]
 struct Change {
     key: String,
@@ -106,7 +113,7 @@ struct Desktop {
     drafts: HashMap<String, String>,
     attachments: HashMap<String, std::path::PathBuf>,
     pending: Option<String>,
-    loaded: bool,
+    subscription: Subscription,
     loading_page: bool,
     running: bool,
     queue: usize,
@@ -118,6 +125,7 @@ struct Desktop {
     activations: Option<Task<()>>,
     launch_request: instance::Request,
     generation: u64,
+    restart_pending: bool,
     last_restart: Option<std::time::Instant>,
     workspace_ready: bool,
     option_pending: Option<&'static str>,
@@ -236,7 +244,7 @@ impl Desktop {
             drafts: HashMap::new(),
             attachments: HashMap::new(),
             pending: None,
-            loaded: false,
+            subscription: Subscription::Loading,
             loading_page: false,
             running: false,
             queue: 0,
@@ -248,6 +256,7 @@ impl Desktop {
             activations: None,
             launch_request: instance::Request::current(),
             generation: 0,
+            restart_pending: false,
             last_restart: None,
             workspace_ready: false,
             option_pending: None,
@@ -279,15 +288,22 @@ impl Desktop {
         .detach();
         app
     }
-    fn listen(
-        &mut self,
-        requests: async_channel::Receiver<instance::Incoming>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn listen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(requests) = self
+            .external
+            .as_ref()
+            .map(instance::External::listen)
+            .or_else(|| self.host.listen())
+        else {
+            return;
+        };
+        let generation = self.generation;
         self.activations = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(incoming) = requests.recv().await {
                 let result = view.update_in(cx, |this, w, cx| {
+                    if generation != this.generation || this.client.is_empty() {
+                        return Ok(());
+                    }
                     incoming.accept(|request| {
                         cx.activate(true);
                         w.activate_window();
@@ -304,15 +320,9 @@ impl Desktop {
     }
     fn activate(&mut self, request: instance::Request, w: &mut Window, cx: &mut Context<Self>) {
         self.launch_request.merge(request);
-        match self.connection {
-            Connection::Offline => self.connect(w, cx),
-            Connection::Connecting => (),
-            Connection::Online => {
-                self.select_requested_session(w, cx);
-                if std::mem::take(&mut self.launch_request.web) {
-                    cx.open_url(&self.url);
-                }
-            }
+        self.select_requested_session(w, cx);
+        if std::mem::take(&mut self.launch_request.web) {
+            cx.open_url(&self.url);
         }
     }
     fn session_busy(&self) -> bool {
@@ -329,10 +339,11 @@ impl Desktop {
         }
         let id = std::mem::take(&mut self.launch_request.session);
         if id == self.session {
-            // Return to the chat without resetting the draft, list or subscription.
+            // A healthy or still-loading follow must survive navigation.
             if self.panel != Panel::Chat {
                 self.panel(Panel::Chat, cx);
             }
+            self.retry_subscription(cx);
             return false;
         }
         self.select(id, w, cx);
@@ -347,6 +358,7 @@ impl Desktop {
         }
         self.generation += 1;
         let generation = self.generation;
+        self.restart_pending = false;
         self.connection = Connection::Connecting;
         self.error.clear();
         let (tx, rx) = async_channel::bounded(256);
@@ -379,12 +391,46 @@ impl Desktop {
                 }
                 async_io::Timer::after(Duration::from_millis(16)).await;
             }
+            drop(rx);
+            // A startup failure can release immediately. A lost interaction
+            // gets one second to restart under the same lease. If the child
+            // is still alive, keep protecting it until it exits or we reconnect.
+            let mut delayed = false;
+            while view
+                .update_in(cx, |this, w, cx| {
+                    if generation != this.generation
+                        || this.connection != Connection::Offline
+                        || this.external.is_some()
+                    {
+                        return false;
+                    }
+                    if this.restart_pending && !delayed {
+                        return true;
+                    }
+                    if std::mem::take(&mut this.restart_pending)
+                        && this
+                            .last_restart
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        && this.host.stopped()
+                    {
+                        this.last_restart = Some(std::time::Instant::now());
+                        this.connect(w, cx);
+                        cx.notify();
+                        return false;
+                    }
+                    !this.host.release_if_stopped()
+                })
+                .unwrap_or(false)
+            {
+                async_io::Timer::after(Duration::from_secs(1)).await;
+                delayed = true;
+            }
         })
         .detach();
     }
     fn offline(&mut self, reason: String) {
+        self.activations = None;
         if let Some(external) = &mut self.external {
-            self.activations = None;
             external.offline();
         }
         self.jobs = None;
@@ -392,7 +438,7 @@ impl Desktop {
         self.approvals = Default::default();
         self.connection = Connection::Offline;
         self.workspace_ready = false;
-        self.loaded = false;
+        self.subscription = Subscription::Interrupted;
         self.loading_page = false;
         self.running = false;
         self.queue = 0;
@@ -404,7 +450,8 @@ impl Desktop {
         };
     }
     fn change_option(&mut self, method: &'static str, args: Value) {
-        if self.session_busy() || !self.loaded || self.client.is_empty() {
+        if self.session_busy() || self.subscription != Subscription::Ready || self.client.is_empty()
+        {
             self.error = "请等待会话同步或上一次提交完成，再选择设置".into();
             return;
         }
@@ -427,7 +474,7 @@ impl Desktop {
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
-                !self.loaded
+                self.subscription != Subscription::Ready
             }
     }
     fn call(&self, method: &'static str, args: Value) {
@@ -574,23 +621,36 @@ impl Desktop {
             );
             i.set_value(draft, w, cx);
         });
-        self.epoch += 1;
         self.failed_options.clear();
-        self.error.clear();
         self.timeline = Timeline::default();
         self.wheel.clear();
         self.visible_text = Default::default();
         self.list.reset(0);
         self.dirty_tail = None;
-        self.loaded = false;
-        self.running = false;
-        self.queue = 0;
-        self.loading_page = false;
         self.model.clear();
         self.new_model = None;
         self.permission.clear();
         self.mode.clear();
         self.inspector = false;
+        self.follow(cx);
+    }
+    fn retry_subscription(&mut self, cx: &mut Context<Self>) {
+        if self.connection == Connection::Online
+            && !self.session.is_empty()
+            && !self.session_busy()
+            && self.subscription == Subscription::Interrupted
+        {
+            // Keep the composer, attachments, outbox and failed setting checks.
+            self.follow(cx);
+        }
+    }
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        self.subscription = Subscription::Loading;
+        self.loading_page = false;
+        self.running = false;
+        self.queue = 0;
+        self.error.clear();
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Job::Follow(self.epoch, self.session.clone()));
         }
@@ -739,33 +799,13 @@ impl Desktop {
                 }
             }
             Update::Failed(e) => self.offline(e),
-            Update::Disconnected(n, e) if n == 0 || n == self.epoch => {
-                if n == 0 {
-                    self.offline(format!("连接中断 · {e}"));
-                    if self.external.is_none() {
-                        let generation = self.generation;
-                        cx.spawn_in(w, async move |view, cx| {
-                            async_io::Timer::after(Duration::from_secs(1)).await;
-                            let _ = view.update_in(cx, |this, w, cx| {
-                                if generation == this.generation
-                                    && this.connection == Connection::Offline
-                                    && this.host.exited()
-                                    && this
-                                        .last_restart
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-                                {
-                                    this.last_restart = Some(std::time::Instant::now());
-                                    this.connect(w, cx);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                } else {
-                    self.loaded = false;
-                    self.error = format!("会话订阅中断 · {e}");
-                }
+            Update::Disconnected(0, e) => {
+                self.offline(format!("连接中断 · {e}"));
+                self.restart_pending = self.external.is_none();
+            }
+            Update::Disconnected(n, e) if n == self.epoch => {
+                self.subscription = Subscription::Interrupted;
+                self.error = format!("会话订阅中断 · {e}");
             }
             Update::Interaction(v) => match s(&v["type"]) {
                 "emit" => match s(&v["event"]) {
@@ -808,11 +848,8 @@ impl Desktop {
                 },
                 "ready" => {
                     self.client = s(&v["clientId"]).into();
-                    if !self.client.is_empty()
-                        && self.activations.is_none()
-                        && let Some(external) = &self.external
-                    {
-                        self.listen(external.listen(), w, cx);
+                    if !self.client.is_empty() && self.activations.is_none() {
+                        self.listen(w, cx);
                     }
                 }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
@@ -988,7 +1025,7 @@ impl Desktop {
                 self.select_requested_session(w, cx);
             }
             Update::Snapshot(n, timeline, model) if n == self.epoch => {
-                self.loaded = true;
+                self.subscription = Subscription::Ready;
                 self.model = route(&model["model"]);
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
@@ -1077,9 +1114,7 @@ impl Desktop {
             return;
         }
         self.refresh();
-        if !self.loaded && !self.session.is_empty() {
-            self.select(self.session.clone(), w, cx)
-        }
+        self.retry_subscription(cx);
     }
     fn invalidate_tail(&mut self, start: usize) {
         self.dirty_tail = Some(self.dirty_tail.map_or(start, |prev| prev.min(start)));
@@ -1096,15 +1131,13 @@ impl Desktop {
 }
 fn main() -> anyhow::Result<()> {
     let home = instance::home()?;
-    // Keep the bundled owner's lease until after host.shutdown().
     let (owner, external) = match instance::startup(&home)? {
         instance::Startup::Forwarded => return Ok(()),
         instance::Startup::Primary(owner) => (Some(owner), None),
         instance::Startup::External(window) => (None, Some(window)),
         instance::Startup::Standalone => (None, None),
     };
-    let requests = owner.as_ref().map(instance::Owner::listen);
-    let host = Host::new(home);
+    let host = Host::new(home, owner);
     let owned = host.clone();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
@@ -1133,13 +1166,7 @@ fn main() -> anyhow::Result<()> {
                 },
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
-                    let desktop = cx.new(|cx| {
-                        let mut desktop = Desktop::new(owned, external, w, cx);
-                        if let Some(requests) = requests {
-                            desktop.listen(requests, w, cx);
-                        }
-                        desktop
-                    });
+                    let desktop = cx.new(|cx| Desktop::new(owned, external, w, cx));
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )
@@ -1147,6 +1174,5 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     host.shutdown();
-    drop(owner);
     Ok(())
 }

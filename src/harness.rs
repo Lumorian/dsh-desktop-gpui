@@ -1,5 +1,6 @@
 //! The local Harness is the only writer. Use its authenticated Typert gateway,
 //! never open session databases or duplicate the profile in the client.
+use crate::instance;
 use crate::timeline::{PAGE, Page, Row, Timeline, event_rows, s};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
@@ -68,25 +69,48 @@ pub struct Host(Arc<Mutex<Process>>);
 #[derive(Default)]
 struct Process {
     home: std::path::PathBuf,
+    // Keep the lease across window teardown until the child has stopped.
+    owner: Option<instance::Owner>,
     child: Option<Child>,
     url: Option<String>,
     quitting: bool,
 }
+impl Process {
+    fn stopped(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
+    }
+}
 impl Host {
-    pub fn new(home: std::path::PathBuf) -> Self {
+    pub fn new(home: std::path::PathBuf, owner: Option<instance::Owner>) -> Self {
         Self(Arc::new(Mutex::new(Process {
             home,
+            owner,
             ..Default::default()
         })))
     }
 
-    pub fn exited(&self) -> bool {
+    pub fn listen(&self) -> Option<async_channel::Receiver<instance::Incoming>> {
         self.0
             .lock()
             .unwrap()
-            .child
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            .owner
+            .as_ref()
+            .and_then(instance::Owner::listen)
+    }
+    pub fn stopped(&self) -> bool {
+        self.0.lock().unwrap().stopped()
+    }
+    pub fn release_if_stopped(&self) -> bool {
+        let mut process = self.0.lock().unwrap();
+        if !process.stopped() {
+            return false;
+        }
+        if let Some(owner) = &mut process.owner {
+            owner.release();
+        }
+        true
     }
     pub fn shutdown(&self) {
         self.0.lock().unwrap().quitting = true;
@@ -138,6 +162,9 @@ impl Host {
         .stderr(Stdio::piped());
         let mut guard = self.0.lock().unwrap();
         ensure!(!guard.quitting, "应用正在退出");
+        if let Some(owner) = &mut guard.owner {
+            owner.reclaim()?;
+        }
         if let Some(child) = &mut guard.child {
             if child.try_wait()?.is_none() {
                 return guard.url.clone().context("服务仍在启动");

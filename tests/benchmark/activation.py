@@ -1,6 +1,7 @@
 """Linux: exercise external window handoff, navigation and Harness home isolation."""
 import argparse
 from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -37,6 +38,15 @@ def hosts(proc, app):
         except FileNotFoundError:
             continue
     return children
+
+
+def owner_released(home):
+    with (home/'desktop-gpui/profile-web/owner.lock').open('r+') as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
 
 
 def click(display, w, x, y, button=1):
@@ -88,6 +98,28 @@ def check(app, home, env, display):
     def forward(**options):
         with launch(forwarded=True, **options):
             sleep(.6)
+
+    retry = home/'retry'
+    missing = retry/'runtime'
+    with launch(DSH_HOME=str(retry), DSH_RUNTIME=str(missing)) as (failed, old):
+        wait_for(lambda: owner_released(retry))
+        assert not hosts(old, app) and not (retry/'profiles').exists()
+        with launch(DSH_HOME=str(retry)) as (_, new):
+            wait_for((retry/'profiles/web/package.json').is_file)
+            forward(DSH_HOME=str(retry))
+            # Repair the old window's runtime and retry while the new owner is live.
+            missing.symlink_to(app.parent/'runtime', target_is_directory=True)
+            failed.configure(stack_mode=X.Above)
+            failed.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            display.sync()
+            click(display, failed, 600, 62)
+            sleep(1)
+            assert not hosts(old, app) and len(hosts(new, app)) == 1
+        click(display, failed, 600, 62)
+        wait_for(lambda: hosts(old, app))
+        forward(DSH_HOME=str(retry))
+        assert len(hosts(old, app)) == 1 and len(visible(display)) == 1
+    print('Failed startup yielded to a new owner, then reclaimed only after its exit')
 
     # The profile and locks must both use the lexical parent of the symlink.
     a, b = home/'a', home/'b'
@@ -156,6 +188,32 @@ def check(app, home, env, display):
             assert 'navdraft' in page(source)
             print('Same session restored chat, scroll position, subscription and draft')
 
+            # Disconnect only the next follow, after a draft has been entered.
+            drop, hold = home/'drop-mux', home/'hold-mux'
+            drop.touch()
+            forward(DSH_SESSION=target)
+            wait_for(lambda: mux.stat().st_size == connections + 1)
+            sleep(.8)
+            click(display, w, 560, 710)
+            type_keys(display, 'retrydraft')
+            drop.unlink()
+            sleep(.6)
+            click(display, w, 85, 138)
+            hold.touch()
+            try:
+                forward(DSH_SESSION=target)
+                wait_for(lambda: mux.stat().st_size == connections + 2)
+                forward(DSH_SESSION=target)  # Same ID while the handshake is pending.
+                assert mux.stat().st_size == connections + 2
+            finally:
+                hold.unlink()
+            sleep(1)
+            assert 'retrydraft' not in page(target), 'Resubscription sent the draft'
+            submit(w, '', 'retry-reply', target)
+            assert 'retrydraft' in page(target) and 'retrydraft' not in page(source)
+            assert mux.stat().st_size == connections + 2
+            print('Interrupted subscription retried once, draft sent explicitly to Target')
+
             with launch(**attach) as (other, second):
                 sleep(2)
                 submit(other, 'attached', 'attached-reply', source)
@@ -165,15 +223,17 @@ def check(app, home, env, display):
                 submit(other, 'handoff', 'handoff-reply', target)
                 print('Surviving external window received the launch without starting a Host')
 
-        with launch(DSH_WEB_URL=api.url.split('?')[0]) as (_, invalid):
-            with launch(**attach) as (valid, second):
-                sleep(2)
-                submit(valid, 'connected', 'valid-reply', source)
-                forward(DSH_SESSION=target)
-                assert not hosts(invalid, app) and not hosts(second, app)
-                submit(valid, 'again', 'corrected-reply', target)
-                print('Failed login did not capture the request intended for the valid window')
-        assert 'corrected-reply' in page(target)
+        for failure, options in [('login', dict(DSH_WEB_URL=api.url.split('?')[0])),
+                                 ('startup', dict(DSH_BIN=str(home/'missing-dsh')))]:
+            with launch(**options) as (_, invalid):
+                with launch(**attach) as (valid, second):
+                    sleep(2)
+                    submit(valid, 'connected', failure + '-valid', source)
+                    forward(DSH_SESSION=target)
+                    assert not hosts(invalid, app) and not hosts(second, app)
+                    submit(valid, 'again', failure + '-corrected', target)
+                    print('Failed', failure, 'did not capture the launch for the valid window')
+            assert failure + '-corrected' in page(target)
         api.http.close()
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
 

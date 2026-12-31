@@ -13,7 +13,7 @@ use std::{
 use uuid::Uuid;
 
 pub struct Owner {
-    _lease: File,
+    lease: Option<File>,
     directory: PathBuf,
 }
 
@@ -141,7 +141,7 @@ fn claim(dir: &Path) -> Result<Option<Owner>> {
     let lease = open_lock(dir, "owner.lock")?;
     match lease.try_lock() {
         Ok(()) => Ok(Some(Owner {
-            _lease: lease,
+            lease: Some(lease),
             directory: dir.to_owned(),
         })),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -240,8 +240,23 @@ fn receive_request(path: PathBuf) -> Result<Incoming> {
 }
 
 impl Owner {
-    pub fn listen(&self) -> async_channel::Receiver<Incoming> {
-        listen(self.directory.clone(), false)
+    pub fn release(&mut self) {
+        self.lease = None;
+    }
+
+    // A failed window can outlive its lease. A manual retry must respect
+    // both a new bundled owner and any external window taking over.
+    pub fn reclaim(&mut self) -> Result<()> {
+        if self.lease.is_none() {
+            *self = claim_bundled(&self.directory)?
+                .context("此配置已有其他桌面窗口，请在该窗口中继续")?;
+        }
+        Ok(())
+    }
+
+    pub fn listen(&self) -> Option<async_channel::Receiver<Incoming>> {
+        self.lease.as_ref()?;
+        Some(listen(self.directory.clone(), false))
     }
 }
 
@@ -504,6 +519,53 @@ mod tests {
     }
 
     #[test]
+    fn manual_retry_respects_the_new_owner_and_external_presence() {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let Startup::Primary(mut failed) = activate(&dir, Request::default(), false).unwrap()
+        else {
+            panic!()
+        };
+        failed.reclaim().unwrap();
+        assert!(claim(&dir).unwrap().is_none());
+        failed.release();
+        assert!(failed.listen().is_none());
+        let replacement = claim_bundled(&dir).unwrap().unwrap();
+        assert!(failed.reclaim().is_err());
+        let attached = external(&dir);
+        drop(replacement);
+        assert!(failed.reclaim().is_err());
+        drop(attached);
+        failed.reclaim().unwrap();
+        assert!(claim(&dir).unwrap().is_none());
+        drop(failed);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_start_yields_an_unconfirmed_launch_to_the_sender() {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let Startup::Primary(owner) = activate(&dir, Request::default(), false).unwrap() else {
+            panic!()
+        };
+        let host = crate::harness::Host::new(dir.clone(), Some(owner));
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| activate(&dir, Request::default(), false).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending_request(&dir).unwrap().is_none() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(host.release_if_stopped());
+            let Startup::Primary(_replacement) = sender.join().unwrap() else {
+                panic!("failed window acknowledged the launch")
+            };
+            assert!(request_files(&dir).unwrap().is_empty());
+            assert!(claim(&dir).unwrap().is_none());
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_external_login_leaves_no_owner_and_can_reconnect() {
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let mut window = external(&dir);
@@ -570,7 +632,7 @@ mod tests {
         let Startup::Primary(first) = activate(&dir, Request::default(), false).unwrap() else {
             panic!()
         };
-        let inbox = first.listen();
+        let inbox = first.listen().unwrap();
         thread::scope(|scope| {
             let sender = scope.spawn(|| {
                 activate(

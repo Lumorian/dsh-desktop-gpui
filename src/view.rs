@@ -1594,10 +1594,10 @@ impl Render for Desktop {
                                     .items_center()
                                     .justify_center()
                                     .gap_3()
-                                    .child(small(if self.loaded {
-                                        "发送消息开始对话"
-                                    } else {
-                                        "正在同步会话…"
+                                    .child(small(match self.subscription {
+                                        Subscription::Ready => "发送消息开始对话",
+                                        Subscription::Loading => "正在同步会话…",
+                                        Subscription::Interrupted => "会话订阅已中断",
                                     })),
                             )
                         })
