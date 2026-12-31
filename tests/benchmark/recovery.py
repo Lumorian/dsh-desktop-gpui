@@ -343,8 +343,10 @@ def run(app, home, model, output):
         wrapper.write_text('#!/bin/sh\n' + shlex.join(command) + ' "$@"\nexit $?\n')
         scripted = dict(env, DSH_BIN=str(wrapper))
         lease, = (home/'desktop-gpui').rglob('owner.lock')
-        for start, termination in [(env, signal.SIGTERM), (env, signal.SIGKILL),
-                                   (scripted, None), (scripted, signal.SIGKILL)]:
+        for start, termination, supervisor in [
+                (env, signal.SIGTERM, None), (env, signal.SIGKILL, None),
+                (scripted, None, None), (scripted, signal.SIGKILL, None),
+                (scripted, None, signal.SIGSTOP), (scripted, None, signal.SIGKILL)]:
             with subprocess.Popen([app], env=start, cwd=home) as desktop:
                 fd = None
                 try:
@@ -354,6 +356,19 @@ def run(app, home, model, output):
                     assert child(desktop) == pid
                     holds_lease = any(f.resolve() == lease for f in Path(f'/proc/{pid}/fd').iterdir())
                     assert holds_lease == ('DSH_BIN' not in start)
+                    if supervisor:
+                        leader = os.getpgid(pid)
+                        monitor = os.pidfd_open(leader)
+                        try:
+                            assert Path(f'/proc/{leader}/exe').resolve() == app
+                            assert b'--supervise-harness' in Path(f'/proc/{leader}/cmdline').read_bytes()
+                            signal.pidfd_send_signal(monitor, supervisor)
+                            if supervisor == signal.SIGSTOP:
+                                wait_for(lambda: 'State:\tT' in Path(f'/proc/{leader}/status').read_text())
+                            else:
+                                assert select.select([monitor], [], [], 3)[0]
+                        finally:
+                            os.close(monitor)
                     if termination:
                         desktop.send_signal(termination)
                         assert desktop.wait(timeout=10) == -termination
@@ -386,7 +401,44 @@ def run(app, home, model, output):
                             signal.pidfd_send_signal(fd, signal.SIGKILL)
                         os.close(fd)
             print('Script' if 'DSH_BIN' in start else 'Bundled', termination.name if termination else 'close',
+                  'supervisor ' + supervisor.name if supervisor else '',
                   'stopped the old Host before its replacement started')
+
+        # Leave a stopped helper in the foreground service's process group.
+        # Even ignoring TERM must not suppress the one controlled restart.
+        helper = home/'helper.pid'
+        wrapper.write_text('#!/bin/sh\n'
+                           'if [ ! -e "$HOME/helper.pid" ]; then\n'
+                           '  (trap "" TERM; exec /bin/sleep 50) </dev/null >/dev/null 2>&1 &\n'
+                           '  echo "$!" > "$HOME/helper.pid"\n'
+                           'fi\nexec ' + shlex.join(command) + ' "$@"\n')
+        with subprocess.Popen([app], env=scripted, cwd=home) as desktop:
+            view = window(display)
+            service = aux = None
+            try:
+                subprocess.run([app], env=env, cwd=home, timeout=12, check=True)
+                pid = child(desktop)
+                sleeper = int(helper.read_text())
+                service = os.pidfd_open(pid)
+                aux = os.pidfd_open(sleeper)
+                assert Path(f'/proc/{sleeper}/exe').resolve() == Path('/bin/sleep').resolve()
+                assert os.getpgid(sleeper) == os.getpgid(pid) and child(desktop) == pid
+                signal.pidfd_send_signal(aux, signal.SIGSTOP)
+                signal.pidfd_send_signal(service, signal.SIGKILL)
+                replacement_pid = wait_for(lambda: (new := child(desktop)) and new != pid and new, 7)
+                assert select.select([service], [], [], 0)[0] and select.select([aux], [], [], 0)[0]
+                subprocess.run([app], env=env, cwd=home, timeout=10, check=True)
+                assert window(display).id == view.id and child(desktop) == replacement_pid
+                print('Stopped helper reaped, one replacement Host accepted the repeated launch')
+            finally:
+                for fd in (aux, service):
+                    if fd is not None:
+                        if not select.select([fd], [], [], 0)[0]:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        os.close(fd)
+                if desktop.poll() is None:
+                    close(view)
+                assert desktop.wait(timeout=12) == 0
 
 
 if __name__ == '__main__':

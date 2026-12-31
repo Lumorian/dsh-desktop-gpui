@@ -742,8 +742,7 @@ impl Desktop {
             &self.permission
         };
         let disabled = self.blocked()
-            || (self.composer.read(cx).text().len() == 0
-                && !self.attachments.contains_key(&self.session));
+            || (self.composer.read(cx).text().len() == 0 && self.attachment.is_none());
         col()
             .w_full()
             .flex_shrink_0()
@@ -754,6 +753,26 @@ impl Desktop {
                 col()
                     .w_full()
                     .max_w(px(712.))
+                    .when(
+                        !self.session_busy() && self.drafts.next(&self.session).is_some(),
+                        |x| {
+                            x.child(
+                                row()
+                                    .gap_2()
+                                    .mb_1()
+                                    .child(
+                                        button("switch-draft", "refresh", "切换草稿")
+                                            .text_color(rgb(BLUE))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.switch_draft(w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        small("还有未发送的草稿，切换会保留当前内容").truncate(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(home, |x| {
                         x.child(
                             row()
@@ -821,7 +840,7 @@ impl Desktop {
                                 spread_radius: px(0.),
                             }])
                             .p_2()
-                            .when_some(self.attachments.get(&self.session), |x, path| {
+                            .when_some(self.attachment.as_ref(), |x, path| {
                                 let name = path
                                     .file_name()
                                     .unwrap_or_default()
@@ -837,7 +856,7 @@ impl Desktop {
                                         .child(button("remove-file", "close", "").on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 if this.pending.is_none() {
-                                                    this.attachments.remove(&this.session);
+                                                    this.attachment = None;
                                                     cx.notify();
                                                 }
                                             }),
@@ -1341,11 +1360,13 @@ impl Desktop {
                         this.change_option(
                             "agentPresets/select",
                             json!({"agentId":this.session,"agentPreset":id}),
+                            cx,
                         );
                     } else {
                         this.change_option(
                             "permissionPresets/set",
                             json!({"request":{"sessionId":this.session,"preset":id}}),
+                            cx,
                         );
                     }
                     this.panel(Panel::Chat, cx);
@@ -1375,6 +1396,7 @@ impl Desktop {
                         json!({"request":{
                             "sessionId":this.session, "provider":provider, "model":model
                         }}),
+                        cx,
                     );
                 }
                 this.panel(Panel::Chat, cx);
@@ -1711,7 +1733,11 @@ impl Render for Desktop {
                                                                     })
                                                                     .cloned()
                                                                 {
-                                                                    this.answer(&a, Some(decision));
+                                                                    this.answer(
+                                                                        &a,
+                                                                        Some(decision),
+                                                                        cx,
+                                                                    );
                                                                     cx.notify();
                                                                 }
                                                             },

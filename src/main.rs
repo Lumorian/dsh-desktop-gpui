@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod delivery;
+mod drafts;
 mod harness;
 mod instance;
 mod perf;
@@ -10,6 +11,7 @@ mod timeline;
 mod view;
 mod workspace;
 
+use drafts::{Draft, Drafts};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
@@ -17,7 +19,7 @@ use gpui_component::{
 };
 use harness::{Host, Job, Update};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{sync::mpsc, time::Duration};
 use timeline::{Timeline, s};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -71,16 +73,6 @@ impl Change {
     }
 }
 
-#[derive(Default)]
-struct Draft {
-    text: String,
-    // Only the home composer has local choices. Existing sessions get
-    // their settings from the subscription and keep their own write barrier.
-    model: Option<(String, String)>,
-    permission: String,
-    mode: String,
-}
-
 struct Desktop {
     detail: Option<timeline::Detail>,
     detail_list: ListState,
@@ -122,8 +114,8 @@ struct Desktop {
     title_input: Entity<InputState>,
     renaming: bool,
     composer: Entity<TextareaState>,
-    drafts: HashMap<String, Draft>,
-    attachments: HashMap<String, std::path::PathBuf>,
+    drafts: Drafts,
+    attachment: Option<std::path::PathBuf>,
     pending: Option<String>,
     subscription: Subscription,
     loading_page: bool,
@@ -135,7 +127,7 @@ struct Desktop {
     host: Host,
     external: Option<instance::External>,
     activations: Option<Task<()>>,
-    pending_activation: Option<instance::Incoming>,
+    pending_activation: Option<(instance::Incoming, u64)>,
     launch_request: instance::Request,
     generation: u64,
     restart_pending: bool,
@@ -253,8 +245,8 @@ impl Desktop {
             title_input,
             renaming: false,
             composer,
-            drafts: HashMap::new(),
-            attachments: HashMap::new(),
+            drafts: Drafts::default(),
+            attachment: None,
             pending: None,
             subscription: Subscription::Loading,
             loading_page: false,
@@ -323,10 +315,13 @@ impl Desktop {
                     }
                     // sender.lock serializes launches. A new request supersedes
                     // a timed-out one, and the listener offers each file once.
-                    this.pending_activation = Some(incoming);
+                    this.pending_activation = Some((incoming, this.generation));
                     if !this.client.is_empty() {
                         this.accept_activation(w, cx);
-                    } else if this.connection == Connection::Offline && !this.host.stopped() {
+                    } else if this.connection == Connection::Offline
+                        && !this.restart_pending
+                        && !this.host.stopped()
+                    {
                         this.connect(w, cx);
                         cx.notify();
                     }
@@ -342,7 +337,7 @@ impl Desktop {
         self.pending_activation = None;
     }
     fn accept_activation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(incoming) = self.pending_activation.take() else {
+        let Some((incoming, _)) = self.pending_activation.take() else {
             return;
         };
         if let Err(e) = incoming.accept(|request| {
@@ -385,7 +380,7 @@ impl Desktop {
         if let Some(external) = &mut self.external
             && let Err(e) = external.register()
         {
-            self.offline(format!("无法登记外部服务窗口 · {e}"));
+            self.offline(format!("无法登记外部服务窗口 · {e}"), cx);
             return;
         }
         self.generation += 1;
@@ -436,10 +431,11 @@ impl Desktop {
                     {
                         return false;
                     }
-                    if this.restart_pending && !delayed {
+                    if this.restart_pending && (!delayed || this.host.draining()) {
                         return true;
                     }
-                    if std::mem::take(&mut this.restart_pending)
+                    let recovering = std::mem::take(&mut this.restart_pending);
+                    if recovering
                         && this
                             .last_restart
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
@@ -454,6 +450,19 @@ impl Desktop {
                         this.stop_listening();
                         return false;
                     }
+                    // An activation during the grace period must not try to
+                    // log in to the dying Host. Try the surviving Host once,
+                    // never again for the launch that triggered this login.
+                    if recovering
+                        && this
+                            .pending_activation
+                            .as_ref()
+                            .is_some_and(|(_, received)| *received == generation)
+                    {
+                        this.connect(w, cx);
+                        cx.notify();
+                        return false;
+                    }
                     // A live child can lose even its first interaction handshake.
                     this.listen(w, cx);
                     true
@@ -466,7 +475,7 @@ impl Desktop {
         })
         .detach();
     }
-    fn offline(&mut self, reason: String) {
+    fn offline(&mut self, reason: String, cx: &App) {
         if let Some(external) = &mut self.external {
             external.offline();
             self.stop_listening();
@@ -482,13 +491,13 @@ impl Desktop {
         self.queue = 0;
         // A lost response cannot confirm which setting the Host applied.
         self.options.finish(false);
-        self.error = if self.pending.take().is_some() {
+        self.error = if self.retain_submission(cx) {
             format!("{reason} · 提交结果未知，已保留草稿，请确认会话记录后重试")
         } else {
             reason
         };
     }
-    fn change_option(&mut self, method: &'static str, args: Value) {
+    fn change_option(&mut self, method: &'static str, args: Value, cx: &App) {
         if self.session_busy() || self.subscription != Subscription::Ready || self.client.is_empty()
         {
             self.error = "请等待会话同步或上一次提交完成，再选择设置".into();
@@ -502,7 +511,7 @@ impl Desktop {
         {
             self.error.clear();
         } else {
-            self.offline("无法提交会话设置".into());
+            self.offline("无法提交会话设置".into(), cx);
         }
     }
     fn blocked(&self) -> bool {
@@ -545,7 +554,7 @@ impl Desktop {
             {
                 let _ = view.update(cx, |this, cx| {
                     if this.epoch == epoch && this.pending.is_none() {
-                        this.attachments.insert(this.session.clone(), file);
+                        this.attachment = Some(file);
                         cx.notify();
                     }
                 });
@@ -629,6 +638,51 @@ impl Desktop {
             _ => (),
         }
     }
+    fn draft(&self, text: String) -> Draft {
+        let mut draft = Draft {
+            text,
+            file: self.attachment.clone(),
+            ..Default::default()
+        };
+        if self.session.is_empty() && !draft.empty() {
+            draft.model = self.new_model.clone();
+            draft.permission = self.permission.clone();
+            draft.mode = self.mode.clone();
+        }
+        draft
+    }
+    fn retain_submission(&mut self, cx: &App) -> bool {
+        let Some(text) = self.pending.take() else {
+            return false;
+        };
+        // Settings and the attachment are frozen during a write, but the user
+        // can already be composing another message. Never replace that edit.
+        if self.composer.read(cx).value().as_ref() != text {
+            self.drafts.save(&self.session, self.draft(text));
+            // The attachment belongs to the submission, not the next text.
+            self.attachment = None;
+        }
+        true
+    }
+    fn switch_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.session_busy() || self.panel != Panel::Chat {
+            return;
+        }
+        let current = self.draft(self.composer.read(cx).value().to_string());
+        if let Some(draft) = self.drafts.switch(&self.session, current) {
+            if self.session.is_empty() {
+                self.new_model = draft.model;
+                self.permission = draft.permission;
+                self.mode = draft.mode;
+            }
+            self.attachment = draft.file;
+            self.composer.update(cx, |input, cx| {
+                input.set_value(draft.text, w, cx);
+                input.focus(w, cx);
+            });
+            cx.notify();
+        }
+    }
     fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
         if self.session_busy() {
             return;
@@ -641,24 +695,15 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let mut draft = Draft {
-            text: self.composer.read(cx).value().to_string(),
-            ..Default::default()
-        };
-        if self.session.is_empty()
-            && (!draft.text.trim().is_empty() || self.attachments.contains_key(""))
-        {
-            draft.model = self.new_model.take();
-            draft.permission = std::mem::take(&mut self.permission);
-            draft.mode = std::mem::take(&mut self.mode);
-        }
-        self.drafts.insert(self.session.clone(), draft);
+        let draft = self.draft(self.composer.read(cx).value().to_string());
+        self.drafts.save(&self.session, draft);
         self.session = id;
         self.selected_row = self
             .sessions
             .iter()
             .position(|v| v["sessionId"] == self.session);
-        let draft = self.drafts.remove(&self.session).unwrap_or_default();
+        let draft = self.drafts.restore(&self.session);
+        self.attachment = draft.file;
         self.composer.update(cx, |i, cx| {
             i.set_placeholder(
                 if self.session.is_empty() {
@@ -731,7 +776,7 @@ impl Desktop {
             return;
         }
         let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() && !self.attachments.contains_key(&self.session) {
+        if text.trim().is_empty() && self.attachment.is_none() {
             return;
         }
         self.error.clear();
@@ -759,34 +804,34 @@ impl Desktop {
             }) {
                 self.pending = Some(text);
             } else {
-                self.offline("无法创建会话".into());
+                self.offline("无法创建会话".into(), cx);
             }
         } else {
-            self.prompt(text);
+            self.prompt(text, cx);
         }
         cx.notify();
     }
-    fn prompt(&mut self, text: String) {
-        let file = self.attachments.get(&self.session).cloned();
+    fn prompt(&mut self, text: String, cx: &App) {
+        let file = self.attachment.clone();
         let request_id = self.outbox.request(&self.session, &text, file.as_deref());
+        self.pending = Some(text.clone());
         if !self.jobs.as_ref().is_some_and(|tx| {
             tx.send(Job::Prompt(
                 self.epoch,
                 self.session.clone(),
-                text.clone(),
+                text,
                 file,
                 request_id,
             ))
             .is_ok()
         }) {
-            self.offline("无法发送，已保留草稿".into());
+            self.offline("无法发送，已保留草稿".into(), cx);
             return;
         }
-        self.pending = Some(text);
         self.wheel.clear();
         self.list.set_follow_mode(FollowMode::Tail);
     }
-    fn answer(&mut self, event: &Value, decision: Option<&str>) {
+    fn answer(&mut self, event: &Value, decision: Option<&str>, cx: &App) {
         if decision.is_some() && !self.approvals.start(s(&event["eventId"])) {
             return;
         }
@@ -799,7 +844,7 @@ impl Desktop {
             tx.send(Job::Call("$events/result", self.epoch, args))
                 .is_ok()
         }) {
-            self.offline("授权连接已断开，请重新连接".into());
+            self.offline("授权连接已断开，请重新连接".into(), cx);
         }
     }
     fn apply(&mut self, msg: Update, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -853,9 +898,9 @@ impl Desktop {
                     self.error = format!("授权提交失败，请重试 · {e}");
                 }
             }
-            Update::Failed(e) => self.offline(e),
+            Update::Failed(e) => self.offline(e, cx),
             Update::Disconnected(0, e) => {
-                self.offline(format!("连接中断 · {e}"));
+                self.offline(format!("连接中断 · {e}"), cx);
                 self.restart_pending = self.external.is_none();
             }
             Update::Disconnected(n, e) if n == self.epoch => {
@@ -909,7 +954,7 @@ impl Desktop {
                     }
                 }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
-                "waterfall" => self.answer(&v, None),
+                "waterfall" => self.answer(&v, None, cx),
                 "cancel" => {
                     self.approvals.finish(s(&v["eventId"]), true);
                 }
@@ -934,7 +979,7 @@ impl Desktop {
                     Ok(v) => v,
                     Err(e) => {
                         if matches!(method, "session/prompt" | "session/create") {
-                            self.pending = None
+                            self.retain_submission(cx);
                         }
                         let error = match method {
                             "workspace/initializeDefault" => {
@@ -1019,21 +1064,19 @@ impl Desktop {
                     "session/create" => {
                         self.refresh();
                         let text = self.pending.take();
-                        let draft = self.composer.read(cx).value().to_string();
                         self.select(s(&data["sessionId"]).into(), w, cx);
-                        self.drafts.remove("");
-                        if let Some(file) = self.attachments.remove("") {
-                            self.attachments.insert(self.session.clone(), file);
-                        }
+                        // Move just the active draft into the new session.
+                        let draft = self.drafts.restore("");
+                        self.attachment = draft.file;
                         self.composer
-                            .update(cx, |input, cx| input.set_value(draft, w, cx));
+                            .update(cx, |input, cx| input.set_value(draft.text, w, cx));
                         if let Some(text) = text {
-                            self.prompt(text);
+                            self.prompt(text, cx);
                         }
                     }
                     "session/prompt" => {
                         self.outbox.complete(&self.session);
-                        self.attachments.remove(&self.session);
+                        self.attachment = None;
                         if let Some(submitted) = self.pending.take()
                             && self.composer.read(cx).value().as_ref() == submitted
                         {

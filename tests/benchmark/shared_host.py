@@ -196,8 +196,51 @@ def check(app, home):
                     turns.append(permission)
             assert turns == ['workspace-write', 'read-only'], turns
             print('First submission kept its options, next draft survived and used confirmed read-only')
+
+            # If creation fails after the editor changes, neither text may be
+            # delivered to Third. Both remain available on the home screen.
+            click(104, 86)
+            sleep(.6)
+            compose('blankdraft', submit=False, y=423)
+            click(403, 483)
+            sleep(.4)
+            click(370, 200)
+            before = mux.stat().st_size
+            with hold_write(home, 'permissionPresets/set', lambda: compose('', y=423)):
+                compose(['Home', *(['Delete'] * 10), *'newdraft'], submit=False, y=423)
+                activate(third)
+            wait_for(lambda: mux.stat().st_size > before)
+            sleep(.6)
+            click(104, 86)
+            sleep(.6)
+            click(350, 289)  # Switch to the failed original.
+            previous = sessions()
+            assert all('blankdraft' not in page(sid) and 'newdraft' not in page(sid)
+                       for sid in previous)
+            model.answer = 'retried-original'
+            compose('', y=438)
+            wait_for(lambda: any(replied(sid) for sid in sessions() - previous))
+            original, = [sid for sid in sessions() if 'blankdraft' in page(sid)]
+            assert original not in previous and replied(original)
+            records = api.call('session/page', request=dict(
+                address=dict(kind='session', sessionId=original), maxMessages=10))['records']
+            events = [r['event'] for r in records if r['type'] == 'event']
+            start, = [e['seq'] for e in events if e['type'] == 'turn/start']
+            assert [e['data']['preset'] for e in events
+                    if e['type'] == 'permission/preset' and e['seq'] < start][-1] == 'read-only'
+            sleep(.6)
+            click(104, 86)
+            sleep(.6)
+            assert all('newdraft' not in page(sid) for sid in sessions())
+            model.answer = 'next-edit-reply'
+            compose('', y=423)
+            wait_for(lambda: any(replied(sid) for sid in sessions()))
+            other, = [sid for sid in sessions() if 'newdraft' in page(sid)]
+            assert other != original and other not in previous and replied(other)
+            assert 'blankdraft' not in page(third) and 'newdraft' not in page(third)
+            print('Failed original and next edit survived the switch, each sent only on manual Enter')
         assert proc.returncode == 0
-        assert replied(created), 'Desktop shutdown interrupted the external service'
+        assert replied(other), 'Desktop shutdown interrupted the external service'
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
         api.http.close()
         print('External host reused, correct session received reply, host survived desktop close')

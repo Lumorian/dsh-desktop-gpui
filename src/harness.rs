@@ -72,14 +72,49 @@ struct Process {
     // Keep the lease across window teardown until the child has stopped.
     owner: Option<instance::Owner>,
     child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    group: Option<crate::supervisor::Group>,
     url: Option<String>,
     quitting: bool,
 }
 impl Process {
-    fn stopped(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
+    fn spawn(
+        &mut self,
+        mut cmd: Command,
+    ) -> Result<(std::process::ChildStdout, std::process::ChildStderr)> {
+        #[cfg(target_os = "linux")]
+        let mut child = match &mut self.owner {
+            Some(owner) if env::var_os("DSH_BIN").is_some() => {
+                let (group, stdout, stderr) = owner.supervise(cmd)?;
+                self.group = Some(group);
+                return Ok((stdout, stderr));
+            }
+            Some(owner) => owner.spawn(cmd)?,
+            None => cmd.spawn()?,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut child = cmd.spawn()?;
+        let pipes = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        self.child = Some(child);
+        Ok(pipes)
+    }
+    fn stopped(&mut self) -> std::io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.group {
+            if !group.stopped() {
+                return Ok(false);
+            }
+            self.group = None;
+            self.url = None;
+        }
+        if let Some(child) = &mut self.child {
+            if child.try_wait()?.is_none() {
+                return Ok(false);
+            }
+            self.child = None;
+            self.url = None;
+        }
+        Ok(true)
     }
 }
 impl Host {
@@ -100,11 +135,18 @@ impl Host {
             .and_then(instance::Owner::listen)
     }
     pub fn stopped(&self) -> bool {
-        self.0.lock().unwrap().stopped()
+        self.0.lock().unwrap().stopped().unwrap_or(false)
+    }
+    pub fn draining(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.0.lock().unwrap().group {
+            return group.draining();
+        }
+        false
     }
     pub fn release_if_stopped(&self) -> bool {
         let mut process = self.0.lock().unwrap();
-        if !process.stopped() {
+        if !process.stopped().unwrap_or(false) {
             return false;
         }
         if let Some(owner) = &mut process.owner {
@@ -119,6 +161,10 @@ impl Host {
     pub fn stop(&self) {
         let mut process = self.0.lock().unwrap();
         process.url = None;
+        #[cfg(target_os = "linux")]
+        if let Some(group) = process.group.take() {
+            group.stop();
+        }
         if let Some(mut child) = process.child.take() {
             // dsh treats SIGTERM as a supervised stop and flushes its log.
             #[cfg(unix)]
@@ -176,22 +222,13 @@ impl Host {
         if let Some(owner) = &mut guard.owner {
             owner.reclaim()?;
         }
-        if let Some(child) = &mut guard.child {
-            if child.try_wait()?.is_none() {
-                return guard.url.clone().context("服务仍在启动");
-            }
-            guard.child.take();
-            guard.url = None;
+        if !guard.stopped()? {
+            return guard.url.clone().context("服务仍在启动");
         }
         cmd.env("DSH_HOME", &guard.home);
-        #[cfg(target_os = "linux")]
-        let spawned = match &mut guard.owner {
-            Some(owner) => owner.spawn(cmd, supervise),
-            None => cmd.spawn().map_err(Into::into),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let spawned = cmd.spawn();
-        let mut child = spawned.context("启动 Harness 失败，请检查应用文件和执行权限")?;
+        let (stdout, stderr) = guard
+            .spawn(cmd)
+            .context("启动 Harness 失败，请检查应用文件和执行权限")?;
         let (tx, rx) = mpsc::channel();
         fn drain(pipe: impl std::io::Read + Send + 'static, tx: mpsc::Sender<String>) {
             thread::spawn(move || {
@@ -205,9 +242,8 @@ impl Host {
                 }
             });
         }
-        drain(child.stdout.take().unwrap(), tx.clone());
-        drain(child.stderr.take().unwrap(), tx);
-        guard.child = Some(child);
+        drain(stdout, tx.clone());
+        drain(stderr, tx);
         drop(guard);
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(url) => {

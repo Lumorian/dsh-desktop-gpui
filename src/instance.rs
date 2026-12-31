@@ -271,22 +271,17 @@ impl Owner {
     // Linux sends the parent-death signal when the *spawning thread* exits.
     // A login worker can go away on reconnect while its Host is still healthy.
     #[cfg(target_os = "linux")]
-    pub fn spawn(
-        &mut self,
-        mut command: std::process::Command,
-        supervise: bool,
-    ) -> Result<std::process::Child> {
+    fn prepare(&self, command: &mut std::process::Command, supervise: bool) -> Result<()> {
         use std::{
             io,
             os::unix::{io::AsRawFd, process::CommandExt},
-            sync::mpsc,
         };
 
         let lease = self.lease.as_ref().context("缺少桌面实例锁")?;
         let signal = if supervise {
-            // Keep terminal signals to the desktop from killing its supervisor.
-            // The supervisor replaces stdin with /dev/null for the script.
-            command.process_group(0).stdin(lease.try_clone()?);
+            // If the supervisor exits prematurely, the desktop must be able
+            // to wait for any survivors before returning its own lease.
+            command.stdin(lease.try_clone()?);
             libc::SIGTERM
         } else {
             libc::SIGKILL
@@ -298,7 +293,10 @@ impl Owner {
         // a crashed desktop until the kernel closes the Host's descriptors.
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0
+                // The private session isolates the supervisor's group from
+                // desktop signals and prevents unrelated processes joining.
+                if (supervise && libc::setsid() == -1)
+                    || libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0
                     || (!supervise && libc::fcntl(fd, libc::F_SETFD, 0) == -1)
                 {
                     return Err(io::Error::last_os_error());
@@ -310,6 +308,26 @@ impl Owner {
                 Ok(())
             });
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn supervise(
+        &self,
+        mut command: std::process::Command,
+    ) -> Result<(
+        crate::supervisor::Group,
+        std::process::ChildStdout,
+        std::process::ChildStderr,
+    )> {
+        self.prepare(&mut command, true)?;
+        Ok(crate::supervisor::Group::spawn(command)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn spawn(&mut self, mut command: std::process::Command) -> Result<std::process::Child> {
+        use std::sync::mpsc;
+        self.prepare(&mut command, false)?;
         let (ready, child) = mpsc::sync_channel(0);
         let (parent, done) = mpsc::channel();
         thread::Builder::new().spawn(move || {
@@ -637,7 +655,7 @@ mod tests {
         };
         let mut command = Command::new("/bin/sleep");
         command.arg("5");
-        let mut host = owner.spawn(command, false).unwrap();
+        let mut host = owner.spawn(command).unwrap();
         // Simulate the desktop losing its descriptor before the kernel
         // delivers the parent-death signal. No other owner may take over yet.
         owner.lease = None;
