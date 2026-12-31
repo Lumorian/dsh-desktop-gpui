@@ -171,6 +171,24 @@ impl Panel {
 }
 
 impl Desktop {
+    fn panel_button(
+        &self,
+        button: Stateful<Div>,
+        panel: Panel,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        // The first submission already captured these choices. Keep editing
+        // the next draft possible without offering changes that would be lost.
+        let option = matches!(panel, Panel::Models | Panel::Modes | Panel::Permissions);
+        if option && self.pending.is_some() {
+            return button.opacity(0.5).cursor(CursorStyle::OperationNotAllowed);
+        }
+        button.on_click(cx.listener(move |this, _, _, cx| {
+            if !option || this.pending.is_none() {
+                this.panel(panel, cx);
+            }
+        }))
+    }
     fn nav(
         &self,
         id: &'static str,
@@ -184,7 +202,7 @@ impl Desktop {
             .gap(px(6.))
             .h(px(34.))
             .when(self.panel == panel, |x| x.bg(rgb(TINT)))
-            .on_click(cx.listener(move |this, _, _, cx| this.panel(panel, cx)))
+            .map(|button| self.panel_button(button, panel, cx))
     }
     fn toggle_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         button("side", "panel-left", "")
@@ -408,12 +426,15 @@ impl Desktop {
                 );
         } else {
             top = top
+                .when(home && self.pending.is_some(), |x| {
+                    x.child(small("正在提交，请稍后再更改模型、访问模式或 Agent 预设"))
+                })
                 .when(!home, |x| {
                     x.child(div().truncate().min_w_0().child(label)).child(
                         button("mode", "agent-preset", mode_name(self.mode_id()))
                             .text_color(rgb(MUTED))
                             .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| this.panel(Panel::Modes, cx))),
+                            .map(|button| self.panel_button(button, Panel::Modes, cx)),
                     )
                 })
                 .child(fill())
@@ -782,9 +803,7 @@ impl Desktop {
                                         .gap_1()
                                         .text_size(px(13.))
                                         .child(arrow())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.panel(Panel::Modes, cx)
-                                        })),
+                                        .map(|button| self.panel_button(button, Panel::Modes, cx)),
                                 ),
                         )
                     })
@@ -853,10 +872,14 @@ impl Desktop {
                                             .text_size(px(13.))
                                             .gap_1()
                                             .child(arrow())
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.panel(Panel::Permissions, cx)
-                                                }),
+                                            .map(
+                                                |button| {
+                                                    self.panel_button(
+                                                        button,
+                                                        Panel::Permissions,
+                                                        cx,
+                                                    )
+                                                },
                                             ),
                                         )
                                     })
@@ -876,9 +899,9 @@ impl Desktop {
                                             .hover(|x| x.bg(rgb(PAPER)))
                                             .child(small(self.model_label()).text_size(px(13.)))
                                             .child(arrow())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.panel(Panel::Models, cx)
-                                            })),
+                                            .map(|button| {
+                                                self.panel_button(button, Panel::Models, cx)
+                                            }),
                                     )
                                     .when(self.running, |x| {
                                         x.child(
@@ -1305,6 +1328,9 @@ impl Desktop {
                     x.child(small("允许访问工作区以外的文件并运行命令").text_color(rgb(0xc23737)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.pending.is_some() {
+                        return;
+                    }
                     if this.session.is_empty() {
                         if mode {
                             this.mode = id.clone();
@@ -1338,6 +1364,9 @@ impl Desktop {
                 chosen == &format!("{provider}/{model}")
             };
             let pick = cx.listener(move |this, _, _, cx| {
+                if this.pending.is_some() {
+                    return;
+                }
                 if this.session.is_empty() {
                     this.new_model = Some((provider.clone(), model.clone()));
                 } else {
@@ -1408,7 +1437,7 @@ impl Desktop {
             {
                 item = item.child(
                     button("native-plugin", "chevron-right", label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.panel(target, cx))),
+                        .map(|button| self.panel_button(button, target, cx)),
                 );
             }
             if self.panel == Panel::Plugins && (v["web"] == true || phase == "failed") {

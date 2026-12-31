@@ -45,6 +45,24 @@ def wait_for(check, timeout=15):
     raise RuntimeError('Timed out waiting for ' + check.__name__)
 
 
+def hosts(proc, app):
+    """Find the actual Node service, also behind a supervisor and a script."""
+    assert proc.poll() is None
+    pending = [proc.pid]
+    found = set()
+    while pending:
+        for path in Path(f'/proc/{pending.pop()}/task').glob('*/children'):
+            try:
+                for pid in map(int, path.read_text().split()):
+                    if Path(f'/proc/{pid}/exe').resolve() == app.parent/'runtime/bin/node':
+                        found.add(pid)
+                    else:
+                        pending.append(pid)
+            except FileNotFoundError:
+                continue
+    return found
+
+
 def seed(home, env, runtime, port):
     profile = env['DSH_PROFILE']
     cli = [runtime/'bin/node', runtime/'node_modules/@deepseek-ai/dsh/lib/bin.js', '--profile', profile]
@@ -90,17 +108,9 @@ def run(app, home, model, output):
     env['DSH_SESSION'] = seed(home, env, runtime, model.server_port)
     with screen(home, env) as display, subprocess.Popen([app], env=env, cwd=home) as proc:
         def child(desktop=proc):
-            assert desktop.poll() is None, f'Desktop exited with {desktop.returncode}'
-            hosts = set()
-            for p in Path(f'/proc/{desktop.pid}/task').glob('*/children'):
-                try:
-                    for pid in p.read_text().split():
-                        if Path(f'/proc/{pid}/exe').resolve() == runtime/'bin/node':
-                            hosts.add(int(pid))
-                except FileNotFoundError:
-                    continue
-            assert len(hosts) <= 1, 'Multiple bundled Hosts'
-            return next(iter(hosts), None)
+            found = hosts(desktop, app)
+            assert len(found) <= 1, 'Multiple bundled Hosts'
+            return next(iter(found), None)
 
         def close(view):
             view.send_event(protocol.event.ClientMessage(window=view, client_type=display.intern_atom('WM_PROTOCOLS'),
@@ -328,20 +338,29 @@ def run(app, home, model, output):
                     close(view)
                 assert owner.wait(timeout=12) == 0
 
-        # Kill only the desktop. Pin the actual service so a recycled PID can
-        # neither satisfy the exit assertion nor receive a cleanup signal.
+        # The shell deliberately waits for Node instead of replacing itself.
+        # Pin the actual service so a recycled PID cannot satisfy the check.
+        wrapper.write_text('#!/bin/sh\n' + shlex.join(command) + ' "$@"\nexit $?\n')
+        scripted = dict(env, DSH_BIN=str(wrapper))
         lease, = (home/'desktop-gpui').rglob('owner.lock')
-        for termination in (signal.SIGTERM, signal.SIGKILL):
-            with subprocess.Popen([app], env=env, cwd=home) as desktop:
+        for start, termination in [(env, signal.SIGTERM), (env, signal.SIGKILL),
+                                   (scripted, None), (scripted, signal.SIGKILL)]:
+            with subprocess.Popen([app], env=start, cwd=home) as desktop:
                 fd = None
                 try:
                     pid = wait_for(lambda: child(desktop))
                     fd = os.pidfd_open(pid)
                     subprocess.run([app], cwd=home, env=env, timeout=12, check=True)
                     assert child(desktop) == pid
-                    assert any(f.resolve() == lease for f in Path(f'/proc/{pid}/fd').iterdir())
-                    desktop.send_signal(termination)
-                    assert desktop.wait(timeout=10) == -termination
+                    holds_lease = any(f.resolve() == lease for f in Path(f'/proc/{pid}/fd').iterdir())
+                    assert holds_lease == ('DSH_BIN' not in start)
+                    if termination:
+                        desktop.send_signal(termination)
+                        assert desktop.wait(timeout=10) == -termination
+                    else:
+                        close(window(display))
+                        assert desktop.wait(timeout=10) == 0
+                        assert select.select([fd], [], [], 0)[0], 'Script left Node running'
                     with subprocess.Popen([app], env=env, cwd=home) as replacement:
                         view = None
                         try:
@@ -366,7 +385,8 @@ def run(app, home, model, output):
                         if not select.select([fd], [], [], 1)[0]:
                             signal.pidfd_send_signal(fd, signal.SIGKILL)
                         os.close(fd)
-            print(termination.name, 'stopped the old Host before its replacement started')
+            print('Script' if 'DSH_BIN' in start else 'Bundled', termination.name if termination else 'close',
+                  'stopped the old Host before its replacement started')
 
 
 if __name__ == '__main__':

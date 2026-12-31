@@ -20,7 +20,7 @@ use url::Url;
 use uuid::Uuid;
 
 // Resolve from the executable, including when launched from Finder or a shortcut.
-fn launcher() -> Result<Command> {
+pub(crate) fn launcher() -> Result<Command> {
     use std::path::{Path, PathBuf};
     if let Some(path) = env::var_os("DSH_BIN") {
         if Path::new(&path).extension().is_some_and(|ext| ext == "js") {
@@ -141,6 +141,19 @@ impl Host {
         if let Some(url) = env::var_os("DSH_WEB_URL") {
             return url.into_string().ok().context("无效的 DSH_WEB_URL");
         }
+        let mut guard = self.0.lock().unwrap();
+        ensure!(!guard.quitting, "应用正在退出");
+        #[cfg(target_os = "linux")]
+        let supervise = guard.owner.is_some() && env::var_os("DSH_BIN").is_some();
+        #[cfg(target_os = "linux")]
+        let mut cmd = if supervise {
+            let mut cmd = Command::new("/proc/self/exe");
+            cmd.arg(crate::supervisor::FLAG);
+            cmd
+        } else {
+            launcher()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut cmd = launcher()?;
         #[cfg(windows)]
         {
@@ -160,8 +173,6 @@ impl Host {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        let mut guard = self.0.lock().unwrap();
-        ensure!(!guard.quitting, "应用正在退出");
         if let Some(owner) = &mut guard.owner {
             owner.reclaim()?;
         }
@@ -175,7 +186,7 @@ impl Host {
         cmd.env("DSH_HOME", &guard.home);
         #[cfg(target_os = "linux")]
         let spawned = match &mut guard.owner {
-            Some(owner) => owner.spawn(cmd),
+            Some(owner) => owner.spawn(cmd, supervise),
             None => cmd.spawn().map_err(Into::into),
         };
         #[cfg(not(target_os = "linux"))]

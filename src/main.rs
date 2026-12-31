@@ -4,6 +4,8 @@ mod harness;
 mod instance;
 mod perf;
 mod scroll;
+#[cfg(target_os = "linux")]
+mod supervisor;
 mod timeline;
 mod view;
 mod workspace;
@@ -1182,6 +1184,10 @@ impl Desktop {
     }
 }
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(supervisor::FLAG.as_ref()) {
+        return supervisor::run(harness::launcher()?);
+    }
     let home = instance::home()?;
     let (owner, external) = match instance::startup(&home)? {
         instance::Startup::Forwarded => return Ok(()),

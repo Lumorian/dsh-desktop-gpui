@@ -15,8 +15,8 @@ from recovery import wait_for
 
 @contextmanager
 def hold_write(home, method, start):
-    hold = home / 'hold'
-    waiting = home / 'hold.waiting'
+    hold = home / ('hold-create' if method == 'session/create' else 'hold')
+    waiting = hold.with_suffix('.waiting')
     hold.touch()
     try:
         start()
@@ -148,8 +148,56 @@ def check(app, home):
                            if e['type'] == 'permission/preset' and e['seq'] < start]
             assert permissions[-1] == 'read-only', permissions
             print('Home draft retried only after Enter, with read-only confirmed before the turn')
+
+            # Keep composing while the first submission is still creating a
+            # session. No control should offer changes to the frozen choices.
+            click(104, 86)
+            sleep(.6)
+            previous = sessions()
+            model.answer = 'first-create-reply'
+            with hold_write(home, 'session/create', lambda: compose('firstline', y=423)):
+                compose(['Home', *(['Delete'] * 9), *'nextdraft'], submit=False, y=423)
+
+                def controls():
+                    w.warp_pointer(580, 230)
+                    display.sync()
+                    sleep(.3)
+                    return [w.get_image(300, y, 585, 38, X.ZPixmap, 0xffffffff).data
+                            for y in (6, 350, 465)]
+
+                locked = controls()
+                for x, y in [(405, 483), (480, 370), (812, 483)]:
+                    click(x, y)
+                    assert controls() == locked, 'Opened an option during session creation'
+                activate(third)
+            wait_for(lambda: any(replied(sid) for sid in sessions() - previous))
+            created, = sessions() - previous
+            sleep(.7)
+            activate(created)
+            sleep(.7)
+            assert 'firstline' in page(created) and 'nextdraft' not in page(created)
+            click(403, 759)
+            sleep(.4)
+            click(370, 200)
+            sleep(.8)
+            model.answer = 'next-draft-reply'
+            compose('')
+            wait_for(lambda: replied(created))
+            assert 'nextdraft' in page(created) and 'nextdraft' not in page(third)
+            records = api.call('session/page', request=dict(
+                address=dict(kind='session', sessionId=created), maxMessages=10))['records']
+            permission = None
+            turns = []
+            for record in records:
+                event = record.get('event', {})
+                if event.get('type') == 'permission/preset':
+                    permission = event['data']['preset']
+                elif event.get('type') == 'turn/start':
+                    turns.append(permission)
+            assert turns == ['workspace-write', 'read-only'], turns
+            print('First submission kept its options, next draft survived and used confirmed read-only')
         assert proc.returncode == 0
-        assert replied(submitted), 'Desktop shutdown interrupted the external service'
+        assert replied(created), 'Desktop shutdown interrupted the external service'
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
         api.http.close()
         print('External host reused, correct session received reply, host survived desktop close')

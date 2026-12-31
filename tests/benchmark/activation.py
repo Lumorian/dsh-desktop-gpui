@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 from time import sleep
@@ -11,7 +12,7 @@ from time import sleep
 from Xlib import X, XK, protocol
 from Xlib.ext import xtest
 from compare import APP, DSH, screen, server
-from recovery import wait_for
+from recovery import hosts, wait_for
 
 
 def visible(display):
@@ -27,19 +28,6 @@ def close(display, window, proc):
     assert proc.wait(timeout=12) == 0
 
 
-def hosts(proc, app):
-    assert proc.poll() is None
-    children = set()
-    for path in Path(f'/proc/{proc.pid}/task').glob('*/children'):
-        try:
-            for pid in path.read_text().split():
-                if Path(f'/proc/{pid}/exe').resolve() == app.parent/'runtime/bin/node':
-                    children.add(pid)
-        except FileNotFoundError:
-            continue
-    return children
-
-
 def owner_released(home):
     with (home/'desktop-gpui/profile-web/owner.lock').open('r+') as lease:
         try:
@@ -47,6 +35,16 @@ def owner_released(home):
             return True
         except BlockingIOError:
             return False
+
+
+@contextmanager
+def paused(proc):
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        assert os.WIFSTOPPED(os.waitpid(proc.pid, os.WUNTRACED)[1])
+        yield
+    finally:
+        proc.send_signal(signal.SIGCONT)
 
 
 def click(display, w, x, y, button=1):
@@ -294,6 +292,34 @@ def check(app, home, env, display):
                     submit(valid, 'again', failure + '-corrected', target)
                     print('Failed', failure, 'did not capture the launch for the valid window')
             assert failure + '-corrected' in page(target)
+        # Let the sender observe the receipt only after the receiver has
+        # closed and the profile is available to a new bundled instance.
+        opened = home/'opened'
+        opener = home/'xdg-open'
+        opener.write_text('#!/bin/sh\necho opened >> "$HOME/opened"\n')
+        opener.chmod(0o700)
+        options = dict(PATH=str(home), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(home/'no-bus'))
+        coord = home/'desktop-gpui/profile-web'
+        with launch(**attach, **options) as (w, receiver):
+            forward()
+            with paused(receiver):
+                sender = subprocess.Popen([app, '--web'], cwd=home, env=dict(env, **options))
+                try:
+                    wait_for(lambda: list(coord.glob('*.pending')))
+                    with paused(sender):
+                        receiver.send_signal(signal.SIGCONT)
+                        wait_for(lambda: list(coord.glob('*.accepted')) and opened.exists())
+                        close(display, w, receiver)
+                        assert owner_released(home)
+                    assert sender.wait(timeout=5) == 0
+                    assert opened.read_text().splitlines() == ['opened']
+                    assert not visible(display) and not list(coord.glob('activate-*'))
+                finally:
+                    if sender.poll() is None:
+                        sender.kill()
+                        sender.wait(timeout=5)
+        assert 'startup-corrected' in page(target)
+        print('Accepted web request opened once across receiver shutdown, external Host survived')
         api.http.close()
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
 

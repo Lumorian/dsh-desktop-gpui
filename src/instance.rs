@@ -271,22 +271,35 @@ impl Owner {
     // Linux sends the parent-death signal when the *spawning thread* exits.
     // A login worker can go away on reconnect while its Host is still healthy.
     #[cfg(target_os = "linux")]
-    pub fn spawn(&mut self, mut command: std::process::Command) -> Result<std::process::Child> {
+    pub fn spawn(
+        &mut self,
+        mut command: std::process::Command,
+        supervise: bool,
+    ) -> Result<std::process::Child> {
         use std::{
             io,
             os::unix::{io::AsRawFd, process::CommandExt},
             sync::mpsc,
         };
 
-        let lease = self.lease.as_ref().context("缺少桌面实例锁")?.try_clone()?;
+        let lease = self.lease.as_ref().context("缺少桌面实例锁")?;
+        let signal = if supervise {
+            // Keep terminal signals to the desktop from killing its supervisor.
+            // The supervisor replaces stdin with /dev/null for the script.
+            command.process_group(0).stdin(lease.try_clone()?);
+            libc::SIGTERM
+        } else {
+            libc::SIGKILL
+        };
+        let fd = lease.as_raw_fd();
         let desktop = std::process::id();
         // SAFETY: Only use async-signal-safe operations between fork and exec.
         // Clear CLOEXEC on the child's copy only. The shared flock then outlives
         // a crashed desktop until the kernel closes the Host's descriptors.
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
-                    || libc::fcntl(lease.as_raw_fd(), libc::F_SETFD, 0) == -1
+                if libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) != 0
+                    || (!supervise && libc::fcntl(fd, libc::F_SETFD, 0) == -1)
                 {
                     return Err(io::Error::last_os_error());
                 }
@@ -411,7 +424,6 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
     ensure!(message.len() <= LIMIT as usize, "会话 ID 太长");
     let path = dir.join(format!("activate-{}.pending", Uuid::new_v4()));
     let tmp = path.with_extension("tmp");
-    let receipt = path.with_extension("accepted");
     // Hold a shared lock from publication through acknowledgement. The owner
     // must still be able to read the payload on Windows.
     let mut pending = File::create_new(&tmp)?;
@@ -419,14 +431,8 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
     pending.lock_shared()?;
     fs::rename(tmp, &path)?;
     loop {
-        if let Some(owner) = claim_bundled(dir)? {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&receipt);
-            return Ok(Startup::Primary(owner));
-        }
-        if receipt.try_exists()? {
-            fs::remove_file(receipt)?;
-            return Ok(Startup::Forwarded);
+        if let Some(result) = activation_result(dir, &path)? {
+            return Ok(result);
         }
         if Instant::now() >= deadline {
             let _ = fs::remove_file(&path);
@@ -434,6 +440,22 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
         }
         thread::sleep(Duration::from_millis(40));
     }
+}
+
+fn activation_result(dir: &Path, path: &Path) -> Result<Option<Startup>> {
+    // The receiver can acknowledge and close between two polls. Check *after*
+    // taking the lease so that even a successful takeover honors its receipt.
+    let owner = claim_bundled(dir)?;
+    let receipt = path.with_extension("accepted");
+    if receipt.try_exists()? {
+        fs::remove_file(receipt)?;
+        return Ok(Some(Startup::Forwarded));
+    }
+    if let Some(owner) = owner {
+        fs::remove_file(path)?;
+        return Ok(Some(Startup::Primary(owner)));
+    }
+    Ok(None)
 }
 
 pub enum Startup {
@@ -464,6 +486,10 @@ pub fn startup(home: &Path) -> Result<Startup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Between fork and exec, a child also holds copies of unrelated tests'
+    // file locks. Let lock tests run concurrently, excluding only the fork.
+    static LOCK_TESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn receive(inbox: &async_channel::Receiver<Incoming>) -> Incoming {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -560,6 +586,7 @@ mod tests {
 
     #[test]
     fn single_owner_release_profile_isolation_and_stale_mail() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let home = env::temp_dir().join(Uuid::new_v4().to_string());
         let dir = directory(&home, "web").unwrap();
         let Startup::Primary(first) = activate(&dir, Request::default(), false).unwrap() else {
@@ -603,13 +630,14 @@ mod tests {
     fn host_holds_lease_until_parent_death_stops_it() {
         use std::{os::unix::process::ExitStatusExt, process::Command};
 
+        let _guard = LOCK_TESTS.write().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let Startup::Primary(mut owner) = activate(&dir, Request::default(), false).unwrap() else {
             panic!()
         };
         let mut command = Command::new("/bin/sleep");
         command.arg("5");
-        let mut host = owner.spawn(command).unwrap();
+        let mut host = owner.spawn(command, false).unwrap();
         // Simulate the desktop losing its descriptor before the kernel
         // delivers the parent-death signal. No other owner may take over yet.
         owner.lease = None;
@@ -623,6 +651,7 @@ mod tests {
 
     #[test]
     fn manual_retry_respects_the_new_owner_and_external_presence() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let Startup::Primary(mut failed) = activate(&dir, Request::default(), false).unwrap()
         else {
@@ -646,6 +675,7 @@ mod tests {
 
     #[test]
     fn failed_start_yields_an_unconfirmed_launch_to_the_sender() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let Startup::Primary(owner) = activate(&dir, Request::default(), false).unwrap() else {
             panic!()
@@ -670,6 +700,7 @@ mod tests {
 
     #[test]
     fn failed_external_login_leaves_no_owner_and_can_reconnect() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let mut window = external(&dir);
         assert!(
@@ -687,6 +718,7 @@ mod tests {
 
     #[test]
     fn external_standby_accepts_an_unacknowledged_launch_after_disconnect() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         let mut first = external(&dir);
         let original = first.listen();
@@ -730,6 +762,7 @@ mod tests {
 
     #[test]
     fn interrupted_sender_cannot_navigate_or_open_the_browser_after_reconnect() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let dir = env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
         let path = dir.join(format!("activate-{}.pending", Uuid::new_v4()));
@@ -751,7 +784,34 @@ mod tests {
     }
 
     #[test]
+    fn accepted_web_request_stays_forwarded_after_the_receiver_exits() {
+        let _guard = LOCK_TESTS.read().unwrap();
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let window = external(&dir);
+        let owner = claim(&dir).unwrap().unwrap();
+        let path = dir.join(format!("activate-{}.pending", Uuid::new_v4()));
+        let mut sender = File::create_new(&path).unwrap();
+        sender.write_all(b"1").unwrap();
+        sender.lock_shared().unwrap();
+        receive_request(path.clone())
+            .unwrap()
+            .accept(|request| assert!(request.web))
+            .unwrap();
+        drop(owner);
+        drop(window);
+        assert!(matches!(
+            activation_result(&dir, &path).unwrap(),
+            Some(Startup::Forwarded)
+        ));
+        drop(sender);
+        assert!(request_files(&dir).unwrap().is_empty());
+        assert!(claim_bundled(&dir).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_a_window_accepting_the_request_acknowledges_it() {
+        let _guard = LOCK_TESTS.read().unwrap();
         let home = env::temp_dir().join(Uuid::new_v4().to_string());
         let dir = directory(&home, "work team").unwrap();
         let Startup::Primary(first) = activate(&dir, Request::default(), false).unwrap() else {

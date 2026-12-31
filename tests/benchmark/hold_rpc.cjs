@@ -6,6 +6,7 @@ const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
 
 const hold = join(process.env.DSH_HOME, 'hold')
+const create = join(process.env.DSH_HOME, 'hold-create')
 const mux = join(process.env.DSH_HOME, 'count-mux')
 const dropMux = join(process.env.DSH_HOME, 'drop-mux')
 const holdMux = join(process.env.DSH_HOME, 'hold-mux')
@@ -55,13 +56,14 @@ Server.prototype.emit = function (event, ...args) {
         }
     }
     if (event !== 'request' || req.method !== 'POST' ||
-        !['/api/session/prompt', '/api/permissionPresets/set'].includes(req.url) ||
-        !existsSync(hold)) {
+        !['/api/session/create', '/api/session/prompt', '/api/permissionPresets/set'].includes(req.url)) {
         return emit.call(this, event, ...args)
     }
-    writeFileSync(hold + '.waiting', req.url)
+    const gate = req.url === '/api/session/create' ? create : hold
+    if (!existsSync(gate)) return emit.call(this, event, ...args)
+    writeFileSync(gate + '.waiting', req.url)
     const resume = async () => {
-        while (existsSync(hold)) await sleep(20)
+        while (existsSync(gate)) await sleep(20)
         if (req.url === '/api/permissionPresets/set') {
             req.resume()
             res.writeHead(409).end()
