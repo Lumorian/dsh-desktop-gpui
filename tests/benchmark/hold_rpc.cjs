@@ -1,14 +1,18 @@
-// Loaded only in shared_host.py's disposable dsh web. Let the test wait for a
-// real write to arrive before relaunching the desktop. Never log request data.
+// Loaded only in the disposable dsh web used by the Linux GUI tests.
+// Never record URLs, headers or request data.
 const { Server } = require('node:http')
-const { existsSync, writeFileSync } = require('node:fs')
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
 
 const hold = join(process.env.DSH_HOME, 'hold')
+const mux = join(process.env.DSH_HOME, 'count-mux')
 const emit = Server.prototype.emit
 Server.prototype.emit = function (event, ...args) {
     const [req, res] = args
+    if (event === 'upgrade' && req.url === '/api/remote.mux' && existsSync(mux)) {
+        appendFileSync(mux, '+')
+    }
     if (event !== 'request' || req.method !== 'POST' ||
         !['/api/session/prompt', '/api/permissionPresets/set'].includes(req.url) ||
         !existsSync(hold)) {

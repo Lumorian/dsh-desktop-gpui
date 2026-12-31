@@ -6,7 +6,7 @@ use std::{
     fmt::Write as _,
     fs::{self, File, TryLockError},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +15,32 @@ use uuid::Uuid;
 pub struct Owner {
     _lease: File,
     directory: PathBuf,
+}
+
+// An explicit URL always opens its own connection. Each connecting/online
+// window holds a shared lock, but only an online window may own the inbox.
+pub struct External {
+    directory: PathBuf,
+    presence: Option<File>,
+}
+
+impl External {
+    pub fn register(&mut self) -> Result<()> {
+        if self.presence.is_none() {
+            let presence = open_lock(&self.directory, "external.lock")?;
+            presence.lock_shared()?;
+            self.presence = Some(presence);
+        }
+        Ok(())
+    }
+
+    pub fn offline(&mut self) {
+        self.presence = None;
+    }
+
+    pub fn listen(&self) -> async_channel::Receiver<Incoming> {
+        listen(self.directory.clone(), true)
+    }
 }
 
 #[derive(Default)]
@@ -39,22 +65,37 @@ impl Request {
     }
 }
 
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
+    let configured = env::var_os("DSH_HOME");
+    resolve_home(configured.as_deref().map(Path::new))
+}
+
+fn resolve_home(configured: Option<&Path>) -> Result<PathBuf> {
     let user = || env::home_dir().context("无法定位用户目录");
-    let Some(dir) = env::var_os("DSH_HOME").filter(|s| !s.to_string_lossy().trim().is_empty())
-    else {
-        return Ok(user()?.join(".dsh"));
+    let dir = match configured.filter(|p| !p.to_string_lossy().trim().is_empty()) {
+        None => user()?.join(".dsh"),
+        Some(p) if p == Path::new("~") => user()?,
+        Some(p) => match p
+            .to_str()
+            .and_then(|s| s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")))
+        {
+            Some(s) => user()?.join(s.trim_start_matches(std::path::is_separator)),
+            None => p.to_owned(),
+        },
     };
-    if dir == "~" {
-        return user();
+    // Node's path.resolve removes ".." before following any symlinks. The
+    // home may not exist yet and canonicalizing it would follow links first.
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(dir)?.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => resolved.push(part),
+        }
     }
-    if let Some(s) = dir
-        .to_str()
-        .and_then(|s| s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")))
-    {
-        return Ok(user()?.join(s.trim_start_matches(std::path::is_separator)));
-    }
-    Ok(dir.into())
+    Ok(resolved)
 }
 
 fn directory(home: &Path, profile: &str) -> Result<PathBuf> {
@@ -108,6 +149,17 @@ fn claim(dir: &Path) -> Result<Option<Owner>> {
     }
 }
 
+// Check presence before taking the inbox. Even if the previous owner just
+// exited, an online standby must get the next request before any bundled start.
+fn claim_bundled(dir: &Path) -> Result<Option<Owner>> {
+    let presence = open_lock(dir, "external.lock")?;
+    match presence.try_lock() {
+        Ok(()) => claim(dir),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 const LIMIT: u64 = 512;
 
 // Each sender has its own receipt. A delayed UI callback must never acknowledge
@@ -149,6 +201,18 @@ fn request_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+// Only call while holding sender.lock, so a live sender's request is never removed.
+fn clear_abandoned(dir: &Path) -> Result<()> {
+    for stale in request_files(dir)? {
+        if let Err(e) = fs::remove_file(stale)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
 fn pending_request(dir: &Path) -> Result<Option<PathBuf>> {
     Ok(request_files(dir)?
         .into_iter()
@@ -177,25 +241,38 @@ fn receive_request(path: PathBuf) -> Result<Incoming> {
 
 impl Owner {
     pub fn listen(&self) -> async_channel::Receiver<Incoming> {
-        let (tx, rx) = async_channel::bounded(1);
-        let directory = self.directory.clone();
-        thread::spawn(move || {
-            let mut offered = None;
-            while !tx.is_closed() {
-                thread::sleep(Duration::from_millis(200));
-                if let Ok(Some(path)) = pending_request(&directory)
-                    && offered.as_ref() != Some(&path)
-                    && let Ok(request) = receive_request(path.clone())
-                {
-                    if tx.send_blocking(request).is_err() {
-                        break;
-                    }
-                    offered = Some(path);
-                }
-            }
-        });
-        rx
+        listen(self.directory.clone(), false)
     }
+}
+
+fn listen(directory: PathBuf, external: bool) -> async_channel::Receiver<Incoming> {
+    let (tx, rx) = async_channel::bounded(1);
+    thread::spawn(move || {
+        let mut offered = None;
+        let mut elected = None;
+        while !tx.is_closed() {
+            // A bundled owner already holds its lease through Host shutdown.
+            // An external listener releases its lease on disconnect or close.
+            if external && elected.is_none() {
+                elected = claim(&directory).unwrap_or_else(|e| {
+                    eprintln!("无法接管窗口请求 · {e}");
+                    None
+                });
+            }
+            if (!external || elected.is_some())
+                && let Ok(Some(path)) = pending_request(&directory)
+                && offered.as_ref() != Some(&path)
+                && let Ok(request) = receive_request(path.clone())
+            {
+                if tx.send_blocking(request).is_err() {
+                    break;
+                }
+                offered = Some(path);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
+    rx
 }
 
 fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
@@ -206,10 +283,25 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
         builder.mode(0o700);
     }
     builder.recursive(true).create(dir)?;
+    let send = open_lock(dir, "sender.lock")?;
+    // Do not forward or queue an explicit launch behind a sender that might
+    // be waiting for this very window to connect.
+    if external {
+        let mut window = External {
+            directory: dir.to_owned(),
+            presence: None,
+        };
+        window.register()?;
+        match send.try_lock() {
+            Ok(()) => clear_abandoned(dir)?,
+            Err(TryLockError::WouldBlock) => (),
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(Startup::External(window));
+    }
     // Hold sender.lock through acknowledgement. Only an interrupted sender
     // could have left mail behind when we acquire it.
     let deadline = Instant::now() + Duration::from_secs(8);
-    let send = open_lock(dir, "sender.lock")?;
     loop {
         match send.try_lock() {
             Ok(()) => break,
@@ -219,19 +311,9 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
             Err(e) => return Err(e.into()),
         }
     }
-    for stale in request_files(dir)? {
-        if let Err(e) = fs::remove_file(stale)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
-    }
-    if let Some(owner) = claim(dir)? {
+    clear_abandoned(dir)?;
+    if let Some(owner) = claim_bundled(dir)? {
         return Ok(Startup::Primary(owner));
-    }
-    // Explicitly supplied credentials must never be rerouted to another host.
-    if external {
-        return Ok(Startup::Standalone);
     }
     let message = format!("{}{}", u8::from(request.web), request.session);
     ensure!(!message.contains(char::is_control), "无效的会话 ID");
@@ -242,7 +324,7 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
     File::create_new(&tmp)?.write_all(message.as_bytes())?;
     fs::rename(tmp, &path)?;
     loop {
-        if let Some(owner) = claim(dir)? {
+        if let Some(owner) = claim_bundled(dir)? {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(&receipt);
             return Ok(Startup::Primary(owner));
@@ -263,9 +345,10 @@ pub enum Startup {
     Standalone,
     Forwarded,
     Primary(Owner),
+    External(External),
 }
 
-pub fn startup() -> Result<Startup> {
+pub fn startup(home: &Path) -> Result<Startup> {
     if matches!(
         env::args().nth(1).as_deref(),
         Some("--bench" | "--bench-stream" | "--demo")
@@ -273,7 +356,7 @@ pub fn startup() -> Result<Startup> {
         return Ok(Startup::Standalone);
     }
     let dir = directory(
-        &home()?,
+        home,
         &env::var("DSH_PROFILE").unwrap_or_else(|_| "web".into()),
     )?;
     activate(
@@ -286,6 +369,58 @@ pub fn startup() -> Result<Startup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receive(inbox: &async_channel::Receiver<Incoming>) -> Incoming {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(request) = inbox.try_recv() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "activation was not delivered");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn home_resolves_tilde_relative_and_missing_components_lexically() {
+        let user = env::home_dir().unwrap();
+        for path in [None, Some("  ")] {
+            assert_eq!(
+                resolve_home(path.map(Path::new)).unwrap(),
+                user.join(".dsh")
+            );
+        }
+        for path in ["~/missing/../team", r"~\missing/../team"] {
+            assert_eq!(
+                resolve_home(Some(Path::new(path))).unwrap(),
+                user.join("team")
+            );
+        }
+        assert_eq!(
+            resolve_home(Some(Path::new("./absent/./../team"))).unwrap(),
+            env::current_dir().unwrap().join("team")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_followed_by_parent_does_not_redirect_home() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(b.join("sub")).unwrap();
+        std::os::unix::fs::symlink(b.join("sub"), a.join("current")).unwrap();
+        let home = resolve_home(Some(&a.join("current/../dsh"))).unwrap();
+        assert_eq!(home, a.join("dsh"));
+        assert!(!b.join("dsh").exists());
+        assert_eq!(
+            resolve_home(Some(Path::new("/../../dsh"))).unwrap(),
+            Path::new("/dsh")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn startup_requests_keep_session_and_browser_intent() {
         let mut first = Request {
@@ -338,7 +473,7 @@ mod tests {
         assert!(claim(&dir).unwrap().is_none());
         assert!(matches!(
             activate(&dir, Request::default(), true).unwrap(),
-            Startup::Standalone
+            Startup::External(_)
         ));
         let other = directory(&home, "work team").unwrap();
         assert!(matches!(
@@ -361,18 +496,75 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    fn external(dir: &Path) -> External {
+        let Startup::External(window) = activate(dir, Request::default(), true).unwrap() else {
+            panic!("explicit URL was rerouted")
+        };
+        window
+    }
+
+    #[test]
+    fn failed_external_login_leaves_no_owner_and_can_reconnect() {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut window = external(&dir);
+        assert!(
+            claim(&dir).unwrap().is_some(),
+            "connecting window claimed inbox"
+        );
+        assert!(claim_bundled(&dir).unwrap().is_none());
+        window.offline();
+        assert!(claim_bundled(&dir).unwrap().is_some());
+        window.register().unwrap();
+        assert!(claim_bundled(&dir).unwrap().is_none());
+        drop(window);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_standby_accepts_an_unacknowledged_launch_after_disconnect() {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut first = external(&dir);
+        let original = first.listen();
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                activate(
+                    &dir,
+                    Request {
+                        session: "target".into(),
+                        web: true,
+                    },
+                    false,
+                )
+                .unwrap()
+            });
+            let unaccepted = receive(&original);
+            let second = external(&dir);
+            let standby = second.listen();
+            assert!(unaccepted.path.exists());
+            drop(original);
+            first.offline();
+            assert!(claim_bundled(&dir).unwrap().is_none());
+            let incoming = receive(&standby);
+            assert_eq!(incoming.path, unaccepted.path);
+            incoming
+                .accept(|r| {
+                    assert_eq!(r.session, "target");
+                    assert!(r.web);
+                })
+                .unwrap();
+            assert!(matches!(sender.join().unwrap(), Startup::Forwarded));
+            assert!(request_files(&dir).unwrap().is_empty());
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while claim_bundled(&dir).unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn only_a_window_accepting_the_request_acknowledges_it() {
-        fn receive(inbox: &async_channel::Receiver<Incoming>) -> Incoming {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Ok(request) = inbox.try_recv() {
-                    return request;
-                }
-                assert!(Instant::now() < deadline, "activation was not delivered");
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
         let home = env::temp_dir().join(Uuid::new_v4().to_string());
         let dir = directory(&home, "work team").unwrap();
         let Startup::Primary(first) = activate(&dir, Request::default(), false).unwrap() else {

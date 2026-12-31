@@ -63,15 +63,23 @@ fn launcher() -> Result<Command> {
     Ok(cmd)
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Host(Arc<Mutex<Process>>);
 #[derive(Default)]
 struct Process {
+    home: std::path::PathBuf,
     child: Option<Child>,
     url: Option<String>,
     quitting: bool,
 }
 impl Host {
+    pub fn new(home: std::path::PathBuf) -> Self {
+        Self(Arc::new(Mutex::new(Process {
+            home,
+            ..Default::default()
+        })))
+    }
+
     pub fn exited(&self) -> bool {
         self.0
             .lock()
@@ -106,8 +114,8 @@ impl Host {
         }
     }
     fn launch(&self) -> Result<String> {
-        if let Ok(url) = env::var("DSH_WEB_URL") {
-            return Ok(url);
+        if let Some(url) = env::var_os("DSH_WEB_URL") {
+            return url.into_string().ok().context("无效的 DSH_WEB_URL");
         }
         let mut cmd = launcher()?;
         #[cfg(windows)]
@@ -138,6 +146,7 @@ impl Host {
             guard.url = None;
         }
         let mut child = cmd
+            .env("DSH_HOME", &guard.home)
             .spawn()
             .context("启动 Harness 失败，请检查应用文件和执行权限")?;
         let (tx, rx) = mpsc::channel();

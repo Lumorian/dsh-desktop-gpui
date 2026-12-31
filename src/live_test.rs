@@ -4,7 +4,7 @@ use super::*;
 fn live_harness() {
     let home = env::var("DSH_HOME").unwrap();
     assert_eq!(env::var("MOCK_DSH_KEY").unwrap(), "test");
-    let host = Host::default();
+    let host = Host::new(crate::instance::home().unwrap());
     let result = std::panic::catch_unwind(|| {
         let url = host.launch().unwrap();
         let api = Api::connect(&url).unwrap();

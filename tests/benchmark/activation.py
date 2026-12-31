@@ -1,0 +1,194 @@
+"""Linux: exercise external window handoff, navigation and Harness home isolation."""
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from time import sleep
+
+from Xlib import X, XK, protocol
+from Xlib.ext import xtest
+from compare import APP, DSH, screen, server
+from recovery import wait_for
+
+
+def visible(display):
+    return {w.id: w for w in display.screen().root.query_tree().children
+            if w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 600}
+
+
+def close(display, window, proc):
+    window.send_event(protocol.event.ClientMessage(
+        window=window, client_type=display.intern_atom('WM_PROTOCOLS'),
+        data=(32, [display.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0])))
+    display.sync()
+    assert proc.wait(timeout=12) == 0
+
+
+def hosts(proc, app):
+    assert proc.poll() is None
+    children = set()
+    for path in Path(f'/proc/{proc.pid}/task').glob('*/children'):
+        try:
+            for pid in path.read_text().split():
+                if Path(f'/proc/{pid}/exe').resolve() == app.parent/'runtime/bin/node':
+                    children.add(pid)
+        except FileNotFoundError:
+            continue
+    return children
+
+
+def click(display, w, x, y, button=1):
+    w.warp_pointer(x, y)
+    for event in (X.ButtonPress, X.ButtonRelease):
+        xtest.fake_input(display, event, button)
+    display.sync()
+    sleep(.2)
+
+
+def type_keys(display, names):
+    for name in names:
+        code = display.keysym_to_keycode(XK.string_to_keysym(name))
+        for event in (X.KeyPress, X.KeyRelease):
+            xtest.fake_input(display, event, code)
+        display.sync()
+        sleep(.06)
+
+
+def check(app, home, env, display):
+    @contextmanager
+    def launch(*, forwarded=False, **options):
+        prior = visible(display)
+        with subprocess.Popen([app], cwd=home, env=dict(env, **options)) as proc:
+            w = None
+            try:
+                def new_window():
+                    return next((win for key, win in visible(display).items() if key not in prior), None)
+
+                wait_for(lambda: proc.poll() is not None or new_window())
+                w = new_window()
+                if forwarded:
+                    assert w is None and proc.returncode == 0, 'Expected a successful forward'
+                    assert visible(display).keys() == prior.keys()
+                    yield
+                    return
+                assert w is not None, 'Expected a new desktop'
+                w.configure(x=0, y=0, width=920, height=800)
+                w.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+                display.sync()
+                yield w, proc
+            finally:
+                if proc.poll() is None:
+                    if w is not None:
+                        close(display, w, proc)
+                    else:
+                        proc.terminate()
+
+    def forward(**options):
+        with launch(forwarded=True, **options):
+            sleep(.6)
+
+    # The profile and locks must both use the lexical parent of the symlink.
+    a, b = home/'a', home/'b'
+    a.mkdir()
+    (b/'sub').mkdir(parents=True)
+    (a/'current').symlink_to(b/'sub', target_is_directory=True)
+    with launch(DSH_HOME='a/current/../dsh') as (_, first):
+        wait_for((a/'dsh/profiles/web/package.json').is_file)
+        assert (a/'dsh/desktop-gpui/profile-web/owner.lock').exists() and not (b/'dsh').exists()
+        initial = hosts(first, app)
+        assert len(initial) == 1
+        forward(DSH_HOME=str(a/'dsh'))
+        with launch(DSH_HOME=str(b/'dsh')) as (_, second):
+            wait_for((b/'dsh/profiles/web/package.json').is_file)
+            assert hosts(first, app) == initial and len(hosts(second, app)) == 1
+            assert len(visible(display)) == 2
+    print('Lexical home reused its Host and the other home started independently')
+
+    mux = home/'count-mux'
+    mux.touch()
+    hook = Path(__file__).resolve().with_name('hold_rpc.cjs').as_uri()
+    with server(home, dict(env, NODE_OPTIONS='--import=' + hook)) as (api, model):
+        source = api.create(model, home, 6, 'Source')
+        target = api.create(model, home, 1, 'Target')
+        attach = dict(DSH_WEB_URL=api.url, DSH_SESSION=source)
+
+        def page(sid):
+            # GUI interactions can outlast the Host's HTTP keep-alive timeout.
+            api.http.close()
+            return str(api.call('session/page', request=dict(
+                address=dict(kind='session', sessionId=sid), maxMessages=6)))
+
+        def submit(w, text, reply, sid):
+            model.answer = reply
+            click(display, w, 560, 710)
+            type_keys(display, [*text, 'Return'])
+            wait_for(lambda: reply in page(sid))
+            assert reply not in page(source if sid == target else target)
+
+        with launch(**attach) as (w, first):
+            wait_for(lambda: mux.stat().st_size >= 2)
+            sleep(1)
+            click(display, w, 560, 710)
+            type_keys(display, 'navdraft')
+
+            def body():
+                return w.get_image(335, 145, 360, 420, X.ZPixmap, 0xffffffff).data
+
+            bottom = body()
+            for _ in range(3):
+                click(display, w, 600, 310, button=4)
+            sleep(.5)
+            scrolled = body()
+            assert scrolled != bottom, 'Scroll did not move'
+            connections = mux.stat().st_size
+            click(display, w, 85, 138)  # Plugins
+            sleep(.8)
+            plugins = body()
+            assert plugins != scrolled
+            forward()
+            assert body() == plugins, 'Plain activation changed the page'
+            forward(DSH_SESSION=source)
+            assert body() == scrolled, 'Explicit activation did not restore the same view'
+            assert mux.stat().st_size == connections, 'Session was resubscribed'
+            submit(w, '', 'draft-sent', source)
+            assert 'navdraft' in page(source)
+            print('Same session restored chat, scroll position, subscription and draft')
+
+            with launch(**attach) as (other, second):
+                sleep(2)
+                submit(other, 'attached', 'attached-reply', source)
+                close(display, w, first)
+                forward(DSH_SESSION=target)
+                assert not hosts(second, app) and len(visible(display)) == 1
+                submit(other, 'handoff', 'handoff-reply', target)
+                print('Surviving external window received the launch without starting a Host')
+
+        with launch(DSH_WEB_URL=api.url.split('?')[0]) as (_, invalid):
+            with launch(**attach) as (valid, second):
+                sleep(2)
+                submit(valid, 'connected', 'valid-reply', source)
+                forward(DSH_SESSION=target)
+                assert not hosts(invalid, app) and not hosts(second, app)
+                submit(valid, 'again', 'corrected-reply', target)
+                print('Failed login did not capture the request intended for the valid window')
+        assert 'corrected-reply' in page(target)
+        api.http.close()
+        assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--native', type=Path, default=APP)
+    args = parser.parse_args()
+    if not DSH:
+        parser.error('The system dsh command is required for this test')
+    with tempfile.TemporaryDirectory() as directory:
+        env = dict(os.environ, HOME=directory, DSH_HOME=directory, DSH_PROFILE='web',
+                   MOCK_DSH_KEY='test', DSH_TELEMETRY_DISABLED='1')
+        for name in ('DSH_BIN', 'DSH_RUNTIME', 'DSH_WEB_URL', 'DSH_SESSION', 'NODE_OPTIONS',
+                     'NODE_PATH', 'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'):
+            env.pop(name, None)
+        with screen(Path(directory), env) as display:
+            check(args.native.resolve(), Path(directory), env, display)

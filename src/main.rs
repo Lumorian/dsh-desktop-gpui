@@ -114,6 +114,8 @@ struct Desktop {
     connection: Connection,
     approvals: delivery::Approvals,
     host: Host,
+    external: Option<instance::External>,
+    activations: Option<Task<()>>,
     launch_request: instance::Request,
     generation: u64,
     last_restart: Option<std::time::Instant>,
@@ -134,7 +136,12 @@ fn route(v: &Value) -> String {
 }
 
 impl Desktop {
-    fn new(host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        host: Host,
+        external: Option<instance::External>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述你想要构建的内容")
@@ -237,6 +244,8 @@ impl Desktop {
             connection: Connection::Connecting,
             approvals: Default::default(),
             host,
+            external,
+            activations: None,
             launch_request: instance::Request::current(),
             generation: 0,
             last_restart: None,
@@ -270,6 +279,29 @@ impl Desktop {
         .detach();
         app
     }
+    fn listen(
+        &mut self,
+        requests: async_channel::Receiver<instance::Incoming>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activations = Some(cx.spawn_in(window, async move |view, cx| {
+            while let Ok(incoming) = requests.recv().await {
+                let result = view.update_in(cx, |this, w, cx| {
+                    incoming.accept(|request| {
+                        cx.activate(true);
+                        w.activate_window();
+                        this.activate(request, w, cx);
+                    })
+                });
+                match result {
+                    Ok(Ok(())) => (),
+                    Ok(Err(e)) => eprintln!("窗口请求确认失败 · {e}"),
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
     fn activate(&mut self, request: instance::Request, w: &mut Window, cx: &mut Context<Self>) {
         self.launch_request.merge(request);
         match self.connection {
@@ -297,12 +329,22 @@ impl Desktop {
         }
         let id = std::mem::take(&mut self.launch_request.session);
         if id == self.session {
+            // Return to the chat without resetting the draft, list or subscription.
+            if self.panel != Panel::Chat {
+                self.panel(Panel::Chat, cx);
+            }
             return false;
         }
         self.select(id, w, cx);
         true
     }
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(external) = &mut self.external
+            && let Err(e) = external.register()
+        {
+            self.offline(format!("无法登记外部服务窗口 · {e}"));
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         self.connection = Connection::Connecting;
@@ -341,6 +383,10 @@ impl Desktop {
         .detach();
     }
     fn offline(&mut self, reason: String) {
+        if let Some(external) = &mut self.external {
+            self.activations = None;
+            external.offline();
+        }
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
@@ -696,7 +742,7 @@ impl Desktop {
             Update::Disconnected(n, e) if n == 0 || n == self.epoch => {
                 if n == 0 {
                     self.offline(format!("连接中断 · {e}"));
-                    if std::env::var_os("DSH_WEB_URL").is_none() {
+                    if self.external.is_none() {
                         let generation = self.generation;
                         cx.spawn_in(w, async move |view, cx| {
                             async_io::Timer::after(Duration::from_secs(1)).await;
@@ -760,7 +806,15 @@ impl Desktop {
                         return false;
                     }
                 },
-                "ready" => self.client = s(&v["clientId"]).into(),
+                "ready" => {
+                    self.client = s(&v["clientId"]).into();
+                    if !self.client.is_empty()
+                        && self.activations.is_none()
+                        && let Some(external) = &self.external
+                    {
+                        self.listen(external.listen(), w, cx);
+                    }
+                }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
                 "waterfall" => self.answer(&v, None),
                 "cancel" => {
@@ -1041,13 +1095,16 @@ impl Desktop {
     }
 }
 fn main() -> anyhow::Result<()> {
-    let instance = instance::startup()?;
-    let requests = match &instance {
+    let home = instance::home()?;
+    // Keep the bundled owner's lease until after host.shutdown().
+    let (owner, external) = match instance::startup(&home)? {
         instance::Startup::Forwarded => return Ok(()),
-        instance::Startup::Primary(owner) => Some(owner.listen()),
-        instance::Startup::Standalone => None,
+        instance::Startup::Primary(owner) => (Some(owner), None),
+        instance::Startup::External(window) => (None, Some(window)),
+        instance::Startup::Standalone => (None, None),
     };
-    let host = Host::default();
+    let requests = owner.as_ref().map(instance::Owner::listen);
+    let host = Host::new(home);
     let owned = host.clone();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
@@ -1076,27 +1133,13 @@ fn main() -> anyhow::Result<()> {
                 },
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
-                    let desktop = cx.new(|cx| Desktop::new(owned, w, cx));
-                    if let Some(requests) = requests {
-                        let handle = desktop.downgrade();
-                        w.spawn(cx, async move |cx| {
-                            while let Ok(incoming) = requests.recv().await {
-                                let result = handle.update_in(cx, |this, w, cx| {
-                                    incoming.accept(|request| {
-                                        cx.activate(true);
-                                        w.activate_window();
-                                        this.activate(request, w, cx);
-                                    })
-                                });
-                                match result {
-                                    Ok(Ok(())) => (),
-                                    Ok(Err(e)) => eprintln!("窗口请求确认失败 · {e}"),
-                                    Err(_) => break,
-                                }
-                            }
-                        })
-                        .detach();
-                    }
+                    let desktop = cx.new(|cx| {
+                        let mut desktop = Desktop::new(owned, external, w, cx);
+                        if let Some(requests) = requests {
+                            desktop.listen(requests, w, cx);
+                        }
+                        desktop
+                    });
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )
@@ -1104,5 +1147,6 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     host.shutdown();
+    drop(owner);
     Ok(())
 }
