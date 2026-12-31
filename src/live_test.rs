@@ -1,4 +1,5 @@
 use super::*;
+use crate::timeline::Role;
 #[test]
 #[ignore = "run via tests/integration.py with an isolated home"]
 fn live_harness() {
@@ -267,7 +268,7 @@ fn live_harness() {
         let jobs = start(host.clone(), tx);
         let recv = || match rx.recv_blocking().unwrap() {
             Update::Failed(e) | Update::Disconnected(_, e) => panic!("{e}"),
-            Update::Older(_, Err(e)) | Update::Response(_, _, Err(e)) => panic!("{e}"),
+            Update::Older(_, _, Err(e)) | Update::Response(_, _, Err(e)) => panic!("{e}"),
             msg => msg,
         };
         let mut connected = false;
@@ -337,20 +338,32 @@ fn live_harness() {
         while let Some(seq) = timeline.before {
             jobs.send(Job::Older(1, sid.clone(), seq)).unwrap();
             loop {
-                if let Update::Older(1, Ok(page)) = recv() {
+                if let Update::Older(1, before, Ok(page)) = recv() {
+                    assert_eq!(before, seq);
                     assert!(page.last.unwrap() < seq);
                     timeline.prepend(page);
                     break;
                 }
             }
         }
-        let total = timeline
+        // Long prompts span many rows and can cause compaction summaries.
+        // Check the first row of every prompt/reply pair in order.
+        assert_eq!(timeline.rows.front().unwrap().body, "ping");
+        let mut messages = timeline
             .rows
             .iter()
-            .filter(|r| r.role == crate::timeline::Role::Assistant)
-            .count();
-        assert_eq!(total, turns);
-        assert_eq!(timeline.rows.front().unwrap().body, "ping");
+            .filter(|r| !r.label.is_empty() && matches!(r.role, Role::User | Role::Assistant));
+        for turn in 0..turns {
+            let prompt = messages.next().unwrap();
+            assert_eq!(prompt.role, Role::User);
+            if turn > 0 {
+                assert!(prompt.body.starts_with(&format!("{turn} ")));
+            }
+            let reply = messages.next().unwrap();
+            assert_eq!(reply.role, Role::Assistant);
+            assert_eq!(reply.body, "pong 中文");
+        }
+        assert!(messages.next().is_none());
         jobs.send(Job::Follow(2, sid.clone())).unwrap();
         loop {
             if let Update::Snapshot(2, _, state) = recv() {

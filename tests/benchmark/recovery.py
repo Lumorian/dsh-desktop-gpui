@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -196,6 +197,64 @@ def run(app, home, model, output):
             if proc.poll() is None and 'w' in locals():
                 close(w)
             assert proc.wait(timeout=12) == 0
+
+        # Start on the home screen so the only socket is the interaction mux.
+        # Use the same bundled Node and profile with a disposable test hook.
+        hook = Path(__file__).resolve().with_name('hold_rpc.cjs').as_uri()
+        wrapper = home/'test-dsh'
+        command = [str(runtime/'bin/node'), '--import=' + hook,
+                   str(runtime/'node_modules/@deepseek-ai/dsh/lib/bin.js')]
+        wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        plain = dict(env, DSH_BIN=str(wrapper))
+        plain.pop('DSH_SESSION')
+        count, drop = home/'count-mux', home/'drop-mux'
+        reject, hold = home/'reject-mux', home/'hold-mux'
+        count.touch()
+        drop.touch()
+        with subprocess.Popen([app], env=plain, cwd=home) as owner:
+            view = window(display)
+            view.configure(x=0, y=0, width=920, height=800)
+            display.sync()
+            try:
+                pid = wait_for(lambda: child(owner))
+                subprocess.run([app], cwd=home, env=plain, timeout=12, check=True)
+                assert count.stat().st_size == 1
+                drop.unlink()
+                sleep(2)
+                reject.touch()
+                failed = subprocess.run([app], cwd=home, env=env, capture_output=True, text=True, timeout=12)
+                assert failed.returncode == 1 and '未响应' in failed.stderr
+                assert child(owner) == pid and count.stat().st_size == 2
+                reject.unlink()
+                drop.touch()
+                subprocess.run([app], cwd=home, env=plain, timeout=12, check=True)
+                sleep(.6)
+                assert child(owner) == pid and count.stat().st_size == 3, 'Replayed expired session request'
+                drop.unlink()
+                sleep(1.2)
+                hold.touch()
+                with subprocess.Popen([app], cwd=home, env=env) as sender:
+                    try:
+                        wait_for(lambda: count.stat().st_size == 4)
+                        sleep(.5)
+                        assert sender.poll() is None, 'Acknowledged before interaction ready'
+                    finally:
+                        hold.unlink()
+                    assert sender.wait(timeout=10) == 0
+                wait_for(lambda: count.stat().st_size == 5)  # Target session follow.
+                assert child(owner) == pid and window(display).id == view.id
+                sleep(1)
+                click(view, 560, 710)
+                for name in [*'reconnected', 'Return']:
+                    key(name)
+                wait_for(lambda: any('reconnected' in s and 'resumecheck' in s for s in model.received))
+                assert child(owner) == pid
+                print('Expired launch discarded, ordinary and targeted retries reused the same Host')
+            finally:
+                if owner.poll() is None:
+                    close(view)
+                assert owner.wait(timeout=12) == 0
 
 
 if __name__ == '__main__':

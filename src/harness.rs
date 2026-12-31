@@ -581,7 +581,7 @@ pub enum Update {
     Failed(String),
     Disconnected(u64, String),
     Response(&'static str, u64, Result<Value>),
-    Older(u64, Result<Page>),
+    Older(u64, u64, Result<Page>),
     Snapshot(u64, Timeline, Value),
     Event(u64, u64, String, Vec<Row>, Value),
     Delta(u64, Value),
@@ -659,7 +659,7 @@ fn execute(api: &Api, job: Job) -> Update {
             Update::Response("session/create", epoch, begin())
         }
 
-        Job::Older(epoch, id, before) => Update::Older(epoch, api.older(&id, before)),
+        Job::Older(epoch, id, before) => Update::Older(epoch, before, api.older(&id, before)),
         Job::Call("$events/result", _, args) => {
             let client = s(&args["clientId"]).to_owned();
             let event = s(&args["eventId"]).to_owned();

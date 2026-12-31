@@ -66,6 +66,63 @@ def type_keys(display, names):
         sleep(.06)
 
 
+def check_history(display, w, home, forward, source, history):
+    pages, mux = home/'count-page', home/'count-mux'
+    drop, handshake, page = home/'drop-mux', home/'hold-mux', home/'hold-page'
+    pages.touch()
+
+    def older():
+        count = pages.stat().st_size
+        click(display, w, 741, 23)
+        wait_for(lambda: pages.stat().st_size == count + 1)
+        sleep(.3)
+
+    def full_trace():
+        older()
+        older()
+        click(display, w, 378, 58)
+        # Compare every viewport, including the join between pages and the
+        # final row number, against uninterrupted pagination of the same data.
+        frames = []
+        for _ in range(60):
+            frame = hash(w.get_image(302, 78, 540, 715, X.ZPixmap, 0xffffffff).data)
+            if frames and frames[-1] == frame:
+                assert len(frames) > 3
+                return frames
+            frames.append(frame)
+            click(display, w, 600, 310, button=5)
+        raise AssertionError('Trace did not reach the last row')
+
+    forward(DSH_SESSION=history)
+    expected = full_trace()
+    for first, second in [(handshake, page), (page, handshake)]:
+        forward(DSH_SESSION=source)
+        connections = mux.stat().st_size
+        drop.touch()
+        forward(DSH_SESSION=history)
+        older()
+        page.touch()
+        try:
+            older()  # Outstanding page from the old subscription.
+            count = pages.stat().st_size
+            drop.unlink()
+            sleep(.6)
+            handshake.touch()
+            forward(DSH_SESSION=history)
+            assert mux.stat().st_size == connections + 2
+            click(display, w, 741, 23)  # Old cursor must not be usable now.
+            first.unlink()
+            sleep(.8)
+            second.unlink()
+            sleep(.8)
+            assert pages.stat().st_size == count, 'Paged before the new snapshot'
+            assert full_trace() == expected, 'History changed across resubscription'
+        finally:
+            for path in (drop, handshake, page):
+                path.unlink(missing_ok=True)
+    print('35 turns matched the uninterrupted trace in both page/snapshot orders')
+
+
 def check(app, home, env, display):
     @contextmanager
     def launch(*, forwarded=False, **options):
@@ -144,6 +201,7 @@ def check(app, home, env, display):
     with server(home, dict(env, NODE_OPTIONS='--import=' + hook)) as (api, model):
         source = api.create(model, home, 6, 'Source')
         target = api.create(model, home, 1, 'Target')
+        history = api.create(model, home, 35, 'History')
         attach = dict(DSH_WEB_URL=api.url, DSH_SESSION=source)
 
         def page(sid):
@@ -213,6 +271,8 @@ def check(app, home, env, display):
             assert 'retrydraft' in page(target) and 'retrydraft' not in page(source)
             assert mux.stat().st_size == connections + 2
             print('Interrupted subscription retried once, draft sent explicitly to Target')
+
+            check_history(display, w, home, forward, source, history)
 
             with launch(**attach) as (other, second):
                 sleep(2)

@@ -1,6 +1,7 @@
 """Linux black-box benchmark. Use only the two clients on our private Xwayland."""
 import argparse
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import http.client
 import http.server
@@ -137,6 +138,33 @@ def list_drain(stream):
         pass
 
 
+def clear_caps_lock(d):
+    # Xwayland can inherit Caps Lock from the compositor. An XTEST keypress
+    # before the first window gets focus need not change the XKB lock.
+    root = d.screen().root
+    if not root.query_pointer().mask & X.LockMask:
+        return
+    name = d.get_display_name()
+    if not name or name == os.environ.get('DISPLAY'):
+        raise RuntimeError('A separate Xwayland display is required')
+    x11 = ctypes.CDLL('libX11.so.6')
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XkbLockModifiers.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    conn = x11.XOpenDisplay(name.encode())
+    if not conn:
+        raise RuntimeError('Could not connect to the test display')
+    try:
+        ok = x11.XkbLockModifiers(conn, 0x0100, X.LockMask, 0)  # XkbUseCoreKbd
+        x11.XSync(conn, 0)
+        if not ok or root.query_pointer().mask & X.LockMask:
+            raise RuntimeError('Could not clear Caps Lock on the test display')
+    finally:
+        x11.XCloseDisplay(conn)
+
+
 @contextmanager
 def screen(home, env):
     def field(data):
@@ -159,6 +187,7 @@ def screen(home, env):
             env.pop('WAYLAND_DISPLAY', None)
             d = display.Display(env['DISPLAY'])
             assert d.has_extension('XTEST')
+            clear_caps_lock(d)
             print('display', d.screen().width_in_pixels, d.screen().height_in_pixels, flush=True)
             yield d
             d.close()

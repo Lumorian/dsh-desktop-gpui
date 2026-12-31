@@ -123,6 +123,7 @@ struct Desktop {
     host: Host,
     external: Option<instance::External>,
     activations: Option<Task<()>>,
+    pending_activation: Option<instance::Incoming>,
     launch_request: instance::Request,
     generation: u64,
     restart_pending: bool,
@@ -254,6 +255,7 @@ impl Desktop {
             host,
             external,
             activations: None,
+            pending_activation: None,
             launch_request: instance::Request::current(),
             generation: 0,
             restart_pending: false,
@@ -289,6 +291,9 @@ impl Desktop {
         app
     }
     fn listen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.activations.is_some() {
+            return;
+        }
         let Some(requests) = self
             .external
             .as_ref()
@@ -301,28 +306,45 @@ impl Desktop {
         self.activations = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(incoming) = requests.recv().await {
                 let result = view.update_in(cx, |this, w, cx| {
-                    if generation != this.generation || this.client.is_empty() {
-                        return Ok(());
+                    // Only a bundled listener lives across connections, for
+                    // exactly as long as the desktop still owns the lease.
+                    if this.external.is_some() && generation != this.generation {
+                        return;
                     }
-                    incoming.accept(|request| {
-                        cx.activate(true);
-                        w.activate_window();
-                        this.activate(request, w, cx);
-                    })
+                    // sender.lock serializes launches. A new request supersedes
+                    // a timed-out one, and the listener offers each file once.
+                    this.pending_activation = Some(incoming);
+                    if !this.client.is_empty() {
+                        this.accept_activation(w, cx);
+                    } else if this.connection == Connection::Offline && !this.host.stopped() {
+                        this.connect(w, cx);
+                        cx.notify();
+                    }
                 });
-                match result {
-                    Ok(Ok(())) => (),
-                    Ok(Err(e)) => eprintln!("窗口请求确认失败 · {e}"),
-                    Err(_) => break,
+                if result.is_err() {
+                    break;
                 }
             }
         }));
     }
-    fn activate(&mut self, request: instance::Request, w: &mut Window, cx: &mut Context<Self>) {
-        self.launch_request.merge(request);
-        self.select_requested_session(w, cx);
-        if std::mem::take(&mut self.launch_request.web) {
-            cx.open_url(&self.url);
+    fn stop_listening(&mut self) {
+        self.activations = None;
+        self.pending_activation = None;
+    }
+    fn accept_activation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(incoming) = self.pending_activation.take() else {
+            return;
+        };
+        if let Err(e) = incoming.accept(|request| {
+            cx.activate(true);
+            w.activate_window();
+            self.launch_request.merge(request);
+            self.select_requested_session(w, cx);
+            if std::mem::take(&mut self.launch_request.web) {
+                cx.open_url(&self.url);
+            }
+        }) {
+            eprintln!("窗口请求确认失败 · {e}");
         }
     }
     fn session_busy(&self) -> bool {
@@ -418,7 +440,13 @@ impl Desktop {
                         cx.notify();
                         return false;
                     }
-                    !this.host.release_if_stopped()
+                    if this.host.release_if_stopped() {
+                        this.stop_listening();
+                        return false;
+                    }
+                    // A live child can lose even its first interaction handshake.
+                    this.listen(w, cx);
+                    true
                 })
                 .unwrap_or(false)
             {
@@ -429,9 +457,9 @@ impl Desktop {
         .detach();
     }
     fn offline(&mut self, reason: String) {
-        self.activations = None;
         if let Some(external) = &mut self.external {
             external.offline();
+            self.stop_listening();
         }
         self.jobs = None;
         self.client.clear();
@@ -647,6 +675,9 @@ impl Desktop {
     fn follow(&mut self, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.subscription = Subscription::Loading;
+        // Retain the visible rows during a retry, but only the new snapshot
+        // can supply a cursor for this epoch (including clicks from old frames).
+        self.timeline.before = None;
         self.loading_page = false;
         self.running = false;
         self.queue = 0;
@@ -848,8 +879,9 @@ impl Desktop {
                 },
                 "ready" => {
                     self.client = s(&v["clientId"]).into();
-                    if !self.client.is_empty() && self.activations.is_none() {
+                    if !self.client.is_empty() {
                         self.listen(w, cx);
+                        self.accept_activation(w, cx);
                     }
                 }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
@@ -1026,6 +1058,7 @@ impl Desktop {
             }
             Update::Snapshot(n, timeline, model) if n == self.epoch => {
                 self.subscription = Subscription::Ready;
+                self.loading_page = false;
                 self.model = route(&model["model"]);
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
@@ -1036,7 +1069,9 @@ impl Desktop {
                 self.list.reset(self.timeline.rows.len());
                 self.list.set_follow_mode(FollowMode::Tail);
             }
-            Update::Older(n, page) if n == self.epoch => {
+            Update::Older(n, before, page)
+                if n == self.epoch && self.timeline.before == Some(before) && self.loading_page =>
+            {
                 self.flush_tail();
                 self.loading_page = false;
                 match page {
