@@ -2,10 +2,11 @@
 import os
 from pathlib import Path
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from compare import HEIGHT, WIDTH, display_server, screen
+from compare import DISPLAY_STOP_GRACE, HEIGHT, WIDTH, display_server, screen
 
 
 class DisplayTests(unittest.TestCase):
@@ -16,6 +17,35 @@ class DisplayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             display_server({'DSH_TEST_DISPLAY': 'typo'})
         self.assertEqual(display_server({'DSH_TEST_DISPLAY': 'xwayland'}), 'Xwayland')
+
+    def test_start_timeout_reaps_unresponsive_server(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            stub = home / 'Xvfb'
+            # Keep -displayfd open without reporting a number. Bound the sleep
+            # so a regression cannot hang the test suite indefinitely.
+            stub.write_text("""#!/bin/sh
+trap '' TERM
+echo $$ > "$0.pid"
+exec /bin/sleep 5
+""")
+            stub.chmod(0o700)
+            start_timeout = 1
+            with (
+                patch.dict(os.environ, PATH=temp),
+                patch('compare.DISPLAY_START_TIMEOUT', start_timeout),
+            ):
+                start = monotonic()
+                with self.assertRaisesRegex(TimeoutError, '^Xvfb did not report a display number$'):
+                    with screen(home, {}):
+                        self.fail('Unresponsive display reported ready')
+                elapsed = monotonic() - start
+
+            # Allow one extra second for scheduling, well short of natural exit.
+            self.assertLess(elapsed, start_timeout + DISPLAY_STOP_GRACE + 1)
+            pid = int((home / 'Xvfb.pid').read_text())
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
 
     def test_private_screen_fits_native_viewport_and_restores_environment(self):
         env = dict(DISPLAY=':999', XAUTHORITY='old', WAYLAND_DISPLAY='wayland-test',

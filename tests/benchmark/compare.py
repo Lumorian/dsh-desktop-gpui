@@ -26,6 +26,8 @@ from Xlib.ext import xtest
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / 'dist/DSH-Desktop-linux-x64/dsh-desktop-gpui'
 WIDTH, HEIGHT = 920, 800
+DISPLAY_START_TIMEOUT = 10
+DISPLAY_STOP_GRACE = 1
 DSH = shutil.which('dsh')
 
 
@@ -195,7 +197,7 @@ def screen(home, env, *, browser=False):
     ):
         try:
             writer.close()
-            if not select.select([reader], [], [], 10)[0]:
+            if not select.select([reader], [], [], DISPLAY_START_TIMEOUT)[0]:
                 raise TimeoutError(f'{server} did not report a display number')
             number = reader.read1(64).decode().strip()
             if not number.isdecimal() or ':' + number == os.environ.get('DISPLAY'):
@@ -211,7 +213,13 @@ def screen(home, env, *, browser=False):
                     print(server, d.screen().width_in_pixels, d.screen().height_in_pixels, flush=True)
                     yield d
         finally:
+            # Popen.__exit__ waits indefinitely if a stuck server ignores SIGTERM.
             proc.terminate()
+            try:
+                proc.wait(timeout=DISPLAY_STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def window(d):
