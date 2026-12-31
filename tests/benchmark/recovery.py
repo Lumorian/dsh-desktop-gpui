@@ -1,4 +1,4 @@
-"""Linux only: interrupt the private bundled Host and verify a draft survives."""
+"""Linux only: recover a draft and immediately reopen the last window."""
 import argparse
 import http.server
 import json
@@ -44,9 +44,11 @@ def wait_for(check, timeout=15):
 
 
 def seed(home, env, runtime, port):
-    cli = [runtime/'bin/node', runtime/'node_modules/@deepseek-ai/dsh/lib/bin.js', 'web']
-    subprocess.run([*cli, '--help'], cwd=home, env=env, stdout=subprocess.DEVNULL, check=True)
-    (home/'profiles/web/cordis.patch.yml').write_text(f"""- id: llm-pi-ai
+    profile = env['DSH_PROFILE']
+    cli = [runtime/'bin/node', runtime/'node_modules/@deepseek-ai/dsh/lib/bin.js', '--profile', profile]
+    subprocess.run([*cli, '--from-default-profile', 'web', '--help'], cwd=home, env=env,
+                   stdout=subprocess.DEVNULL, check=True)
+    (home/'profiles'/profile/'cordis.patch.yml').write_text(f"""- id: llm-pi-ai
   config:
     providers:
       local-test:
@@ -78,22 +80,36 @@ def seed(home, env, runtime, port):
 
 def run(app, home, model, output):
     runtime = app.parent/'runtime'
-    env = dict(os.environ, HOME=str(home), DSH_HOME=str(home), DSH_PROFILE='web',
-               MOCK_DSH_KEY='test', PATH=str(home/'empty'))
+    env = dict(os.environ, HOME=str(home), DSH_HOME=str(home), DSH_PROFILE='work team',
+               MOCK_DSH_KEY='test', PATH=str(home/'empty'), DSH_TELEMETRY_DISABLED='1')
     for name in ('DSH_BIN','DSH_RUNTIME','DSH_WEB_URL','DSH_SESSION','NODE_OPTIONS','NODE_PATH',
                  'DEEPSEEK_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY'):
         env.pop(name, None)
     env['DSH_SESSION'] = seed(home, env, runtime, model.server_port)
     with screen(home, env) as display, subprocess.Popen([app], env=env, cwd=home) as proc:
-        def child():
-            assert proc.poll() is None
-            for p in Path(f'/proc/{proc.pid}/task').glob('*/children'):
+        def child(desktop=proc):
+            assert desktop.poll() is None, f'Desktop exited with {desktop.returncode}'
+            hosts = set()
+            for p in Path(f'/proc/{desktop.pid}/task').glob('*/children'):
                 try:
                     for pid in p.read_text().split():
                         if Path(f'/proc/{pid}/exe').resolve() == runtime/'bin/node':
-                            return int(pid)
+                            hosts.add(int(pid))
                 except FileNotFoundError:
                     continue
+            assert len(hosts) <= 1, 'Multiple bundled Hosts'
+            return next(iter(hosts), None)
+
+        def close(view):
+            view.send_event(protocol.event.ClientMessage(window=view, client_type=display.intern_atom('WM_PROTOCOLS'),
+                            data=(32, [display.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0])))
+            display.sync()
+
+        def click(view, x, y):
+            view.warp_pointer(x, y)
+            for event in (X.ButtonPress, X.ButtonRelease):
+                xtest.fake_input(display, event, 1)
+            display.sync()
 
         def key(name):
             code = display.keysym_to_keycode(XK.string_to_keysym(name))
@@ -108,10 +124,7 @@ def run(app, home, model, output):
             display.sync()
             old = wait_for(child)
             sleep(4)
-            w.warp_pointer(560, 710)
-            for event in (X.ButtonPress, X.ButtonRelease):
-                xtest.fake_input(display, event, 1)
-            display.sync()
+            click(w, 560, 710)
             sleep(.3)
             for letter in 'draft':
                 key(letter)
@@ -133,36 +146,55 @@ def run(app, home, model, output):
             sleep(4)
             screenshot(w, output/'after.png')
             assert not model.received, 'Draft submitted without Enter'
-            w.warp_pointer(560, 710)
-            for event in (X.ButtonPress, X.ButtonRelease):
-                xtest.fake_input(display, event, 1)
-            display.sync()
+            click(w, 560, 710)
             sleep(.3)
             key('Return')
             wait_for(lambda: any('draft' in s for s in model.received))
             sleep(1)
             screenshot(w, output/'reply.png')
             assert sum('draft' in s for s in model.received) == 1
-            w.warp_pointer(89, 138)
-            for event in (X.ButtonPress, X.ButtonRelease):
-                xtest.fake_input(display, event, 1)
-            display.sync()
+            click(w, 89, 138)
             sleep(1)
             screenshot(w, output/'plugins.png')
-            w.warp_pointer(420, 133)
-            for event in (X.ButtonPress, X.ButtonRelease):
-                xtest.fake_input(display, event, 1)
-            display.sync()
+            click(w, 420, 133)
             for letter in 'schedule':
                 key(letter)
             sleep(.4)
             screenshot(w, output/'plugin-search.png')
             print('New bundled Host, restored draft, exactly one explicit submit')
+
+            # Launch as soon as the window disappears, before waiting for shutdown.
+            previous = child()
+            assert previous
+            close(w)
+            deadline = monotonic() + 5
+            while w.id in {v.id for v in display.screen().root.query_tree().children}:
+                assert monotonic() < deadline, 'Window did not close'
+                sleep(.002)
+            with subprocess.Popen([app], env=env, cwd=home) as reopened:
+                try:
+                    assert proc.wait(timeout=12) == 0
+                    assert not Path(f'/proc/{previous}').exists(), 'Old Host survived'
+                    wait_for(lambda: child(reopened))
+                    view = window(display)
+                    view.configure(x=0, y=0, width=920, height=800)
+                    display.sync()
+                    sleep(4)
+                    click(view, 560, 710)
+                    for letter in [*'resumecheck', 'Return']:
+                        key(letter)
+                    wait_for(lambda: any('resumecheck' in s for s in model.received))
+                    visible = [v.id for v in display.screen().root.query_tree().children
+                               if v.get_attributes().map_state == X.IsViewable and v.get_geometry().width > 600]
+                    assert visible == [view.id] and child(reopened)
+                    print('Immediate reopen left one usable window and one Host for work team')
+                finally:
+                    if reopened.poll() is None and 'view' in locals():
+                        close(view)
+                    assert reopened.wait(timeout=12) == 0
         finally:
             if proc.poll() is None and 'w' in locals():
-                w.send_event(protocol.event.ClientMessage(window=w, client_type=display.intern_atom('WM_PROTOCOLS'),
-                             data=(32,[display.intern_atom('WM_DELETE_WINDOW'),X.CurrentTime,0,0,0])))
-                display.sync()
+                close(w)
             assert proc.wait(timeout=12) == 0
 
 

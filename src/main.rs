@@ -33,6 +33,13 @@ enum Panel {
     Trace,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Connection {
+    Connecting,
+    Online,
+    Offline,
+}
+
 #[derive(Clone)]
 struct Change {
     key: String,
@@ -104,10 +111,10 @@ struct Desktop {
     running: bool,
     queue: usize,
     client: String,
-    reconnect: bool,
+    connection: Connection,
     approvals: delivery::Approvals,
     host: Host,
-    launch_request: Option<instance::Request>,
+    launch_request: instance::Request,
     generation: u64,
     last_restart: Option<std::time::Instant>,
     workspace_ready: bool,
@@ -227,10 +234,10 @@ impl Desktop {
             running: false,
             queue: 0,
             client: String::new(),
-            reconnect: false,
+            connection: Connection::Connecting,
             approvals: Default::default(),
             host,
-            launch_request: Some(instance::Request::current()),
+            launch_request: instance::Request::current(),
             generation: 0,
             last_restart: None,
             workspace_ready: false,
@@ -264,25 +271,41 @@ impl Desktop {
         app
     }
     fn activate(&mut self, request: instance::Request, w: &mut Window, cx: &mut Context<Self>) {
-        if self.reconnect || self.url.is_empty() || self.launch_request.is_some() {
-            self.launch_request.get_or_insert_default().merge(request);
-            if self.reconnect {
-                self.connect(w, cx);
+        self.launch_request.merge(request);
+        match self.connection {
+            Connection::Offline => self.connect(w, cx),
+            Connection::Connecting => (),
+            Connection::Online => {
+                self.select_requested_session(w, cx);
+                if std::mem::take(&mut self.launch_request.web) {
+                    cx.open_url(&self.url);
+                }
             }
-            return;
-        }
-        if !request.session.is_empty() && request.session != self.session {
-            self.select(request.session, w, cx);
-        }
-        if request.web {
-            cx.open_url(&self.url);
         }
     }
+    fn session_busy(&self) -> bool {
+        self.pending.is_some() || self.option_pending.is_some()
+    }
+    // A create response can immediately start the first prompt. Keep the target
+    // until the entire write is settled and its draft belongs to the right session.
+    fn select_requested_session(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.connection != Connection::Online
+            || self.session_busy()
+            || self.launch_request.session.is_empty()
+        {
+            return false;
+        }
+        let id = std::mem::take(&mut self.launch_request.session);
+        if id == self.session {
+            return false;
+        }
+        self.select(id, w, cx);
+        true
+    }
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.launch_request.get_or_insert_default();
         self.generation += 1;
         let generation = self.generation;
-        self.reconnect = false;
+        self.connection = Connection::Connecting;
         self.error.clear();
         let (tx, rx) = async_channel::bounded(256);
         self.jobs = Some(harness::start(self.host.clone(), tx));
@@ -321,7 +344,7 @@ impl Desktop {
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
-        self.reconnect = true;
+        self.connection = Connection::Offline;
         self.workspace_ready = false;
         self.loaded = false;
         self.loading_page = false;
@@ -335,11 +358,7 @@ impl Desktop {
         };
     }
     fn change_option(&mut self, method: &'static str, args: Value) {
-        if self.option_pending.is_some()
-            || self.pending.is_some()
-            || !self.loaded
-            || self.client.is_empty()
-        {
+        if self.session_busy() || !self.loaded || self.client.is_empty() {
             self.error = "请等待会话同步或上一次提交完成，再选择设置".into();
             return;
         }
@@ -357,8 +376,7 @@ impl Desktop {
     fn blocked(&self) -> bool {
         self.demo
             || self.client.is_empty()
-            || self.pending.is_some()
-            || self.option_pending.is_some()
+            || self.session_busy()
             || !self.failed_options.is_empty()
             || if self.session.is_empty() {
                 !self.workspace_ready
@@ -477,7 +495,7 @@ impl Desktop {
         cx.notify();
     }
     fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.option_pending.is_some() {
+        if self.session_busy() {
             return;
         }
         self.renaming = false;
@@ -631,9 +649,9 @@ impl Desktop {
             Update::Ready(url) => {
                 let first = self.url.is_empty();
                 self.url = url;
-                self.reconnect = false;
+                self.connection = Connection::Online;
                 self.error.clear();
-                let request = self.launch_request.take().unwrap_or_default();
+                let request = std::mem::take(&mut self.launch_request);
                 if !request.session.is_empty() {
                     self.select(request.session, w, cx);
                 } else if !first && !self.session.is_empty() {
@@ -684,7 +702,7 @@ impl Desktop {
                             async_io::Timer::after(Duration::from_secs(1)).await;
                             let _ = view.update_in(cx, |this, w, cx| {
                                 if generation == this.generation
-                                    && this.reconnect
+                                    && this.connection == Connection::Offline
                                     && this.host.exited()
                                     && this
                                         .last_restart
@@ -776,7 +794,7 @@ impl Desktop {
                         if matches!(method, "session/prompt" | "session/create") {
                             self.pending = None
                         }
-                        self.error = match method {
+                        let error = match method {
                             "workspace/initializeDefault" => {
                                 "无法创建默认工作区，请通过「选择工作区」选择文件夹".into()
                             }
@@ -787,6 +805,11 @@ impl Desktop {
                                 format!("提交结果待确认，原样重试将沿用请求编号 · {e}")
                             }
                             _ => e.to_string(),
+                        };
+                        self.error = if self.select_requested_session(w, cx) {
+                            format!("切换前的会话 · {error}")
+                        } else {
+                            error
                         };
                         return true;
                     }
@@ -908,6 +931,7 @@ impl Desktop {
                     }
                     _ => (),
                 }
+                self.select_requested_session(w, cx);
             }
             Update::Snapshot(n, timeline, model) if n == self.epoch => {
                 self.loaded = true;
@@ -993,7 +1017,7 @@ impl Desktop {
         true
     }
     fn resync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.reconnect {
+        if self.connection == Connection::Offline {
             self.connect(w, cx);
             cx.notify();
             return;
@@ -1056,16 +1080,18 @@ fn main() -> anyhow::Result<()> {
                     if let Some(requests) = requests {
                         let handle = desktop.downgrade();
                         w.spawn(cx, async move |cx| {
-                            while let Ok(request) = requests.recv().await {
-                                if handle
-                                    .update_in(cx, |this, w, cx| {
+                            while let Ok(incoming) = requests.recv().await {
+                                let result = handle.update_in(cx, |this, w, cx| {
+                                    incoming.accept(|request| {
                                         cx.activate(true);
                                         w.activate_window();
                                         this.activate(request, w, cx);
                                     })
-                                    .is_err()
-                                {
-                                    break;
+                                });
+                                match result {
+                                    Ok(Ok(())) => (),
+                                    Ok(Err(e)) => eprintln!("窗口请求确认失败 · {e}"),
+                                    Err(_) => break,
                                 }
                             }
                         })

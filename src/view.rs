@@ -907,7 +907,7 @@ impl Desktop {
             )
     }
     fn open_web(&self, cx: &App) {
-        if !self.url.is_empty() && !self.reconnect && self.launch_request.is_none() {
+        if self.connection == Connection::Online {
             cx.open_url(&self.url);
         }
     }
@@ -1485,7 +1485,7 @@ impl Render for Desktop {
                     .h_full()
                     .min_w_0()
                     .child(self.header(cx))
-                    .when(self.reconnect, |x| {
+                    .when(self.connection == Connection::Offline, |x| {
                         x.child(
                             button("reconnect", "refresh", "重新连接 Harness")
                                 .on_click(cx.listener(|this, _, w, cx| this.resync(w, cx))),

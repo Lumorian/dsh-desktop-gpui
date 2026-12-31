@@ -54,8 +54,8 @@ python3 tests/benchmark/recovery.py --native target/release/dsh-desktop-gpui --o
 python3 tests/benchmark/shared_host.py --native target/release/dsh-desktop-gpui
 ```
 
-第一项检查重复启动是否仍使用相同窗口与内置服务，以及服务退出后的草稿恢复和单次提交。检查输出的 plugins.png 和 plugin-search.png，搜索 schedule 应同时列出任务调度服务和带有「任务」「网页」操作的界面插件。
+第一项用内置 Harness 从 web 模板创建临时 profile `work team`，检查重复启动是否仍使用相同窗口与内置服务，以及服务退出后的草稿恢复和单次提交。检查输出的 plugins.png 和 plugin-search.png，搜索 schedule 应同时列出任务调度服务和带有「任务」「网页」操作的界面插件。脚本在最后一个窗口消失时立即重开，检查旧服务已退出、只剩一个可见主窗口和一个内置服务，并从新窗口向模拟模型发送消息。
 
-第二项从系统 dsh web 创建两条会话，用启动地址连接第一条。再次启动桌面端只指定第二条会话，验证回复只写入第二条，桌面关闭后外部服务仍可访问，协调目录没有遗留请求内容。
+第二项在系统 dsh web 上创建三条临时会话。只在该测试服务中预加载 `hold_rpc.cjs`，暂缓第一条会话的消息提交，期间重复启动并指定第二条会话。恢复请求后，脚本通过 `session/page` 检查首条回复只写入第一条会话，下一条只写入第二条。随后在访问模式设置等待确认时连续指定第一条、第三条会话，让设置请求返回 HTTP 409，验证下一条回复只写入第三条。最后检查空闲时的切换、桌面关闭后外部服务仍可访问，以及协调目录没有遗留请求内容。
 
 `python3 tests/integration.py` 另行在临时 profile 中加载一个本地服务端插件，验证它在重启后再次执行，检查五个内置界面插件能否与当前 Web 模块表匹配，同时验证只读和可写条目、开关持久化和另一客户端的变更通知。该测试无需系统 dsh 或图形环境。

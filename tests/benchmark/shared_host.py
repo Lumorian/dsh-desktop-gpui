@@ -1,5 +1,6 @@
 """Linux: attach to the system dsh web, then launch the desktop again without its URL."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -12,38 +13,89 @@ from compare import APP, DSH, client, screen, server, window
 from recovery import wait_for
 
 
+@contextmanager
+def hold_write(home, method, start):
+    hold = home / 'hold'
+    waiting = home / 'hold.waiting'
+    hold.touch()
+    try:
+        start()
+        wait_for(lambda: waiting.exists() and waiting.read_text() == '/api/' + method)
+        yield
+    finally:
+        hold.unlink()
+        waiting.unlink(missing_ok=True)
+
+
 def check(app, home):
     env = dict(os.environ, HOME=str(home), DSH_HOME=str(home), DSH_PROFILE='web',
                MOCK_DSH_KEY='test', DSH_TELEMETRY_DISABLED='1')
     for name in ('DSH_BIN', 'DSH_RUNTIME', 'DSH_WEB_URL', 'DSH_SESSION', 'NODE_OPTIONS',
                  'NODE_PATH', 'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'):
         env.pop(name, None)
-    with server(home, env) as (api, model), screen(home, env) as display:
+    hook = Path(__file__).resolve().with_name('hold_rpc.cjs').as_uri()
+    harness_env = dict(env, NODE_OPTIONS='--import=' + hook)
+    with server(home, harness_env) as (api, model), screen(home, env) as display:
         first = api.create(model, home, 1, 'First')
         second = api.create(model, home, 1, 'Second')
+        third = api.create(model, home, 1, 'Third')
         with client('gpui', home, env, display, api, first, 'Shared', app) as (w, proc):
-            subprocess.run([app], env=dict(env, DSH_SESSION=second), cwd=home, check=True, timeout=10)
-            assert window(display).id == w.id and proc.poll() is None
-            sleep(1)
-            w.warp_pointer(460, 710)
-            for event in (X.ButtonPress, X.ButtonRelease):
-                xtest.fake_input(display, event, 1)
-            display.sync()
-            model.answer = 'shared-desktop-reply'
-            for name in [*'ping', 'Return']:
-                code = display.keysym_to_keycode(XK.string_to_keysym(name))
-                for event in (X.KeyPress, X.KeyRelease):
-                    xtest.fake_input(display, event, code)
+            def activate(session=''):
+                subprocess.run([app], env=dict(env, DSH_SESSION=session), cwd=home, check=True, timeout=10)
+                assert window(display).id == w.id and proc.poll() is None
+
+            def click(x, y):
+                w.warp_pointer(x, y)
+                for event in (X.ButtonPress, X.ButtonRelease):
+                    xtest.fake_input(display, event, 1)
                 display.sync()
-                sleep(.06)
+                sleep(.2)
+
+            def send(text):
+                click(460, 710)
+                for name in [*text, 'Return']:
+                    code = display.keysym_to_keycode(XK.string_to_keysym(name))
+                    for event in (X.KeyPress, X.KeyRelease):
+                        xtest.fake_input(display, event, code)
+                    display.sync()
+                    sleep(.06)
 
             def replied(sid):
                 page = api.call('session/page', request=dict(
                     address=dict(kind='session', sessionId=sid), maxMessages=6))
                 return model.answer in str(page)
 
-            wait_for(lambda: replied(second))
-            assert not replied(first)
+            def check_reply(target):
+                sessions = [first, second, third]
+                wait_for(lambda: any(replied(sid) for sid in sessions))
+                assert [sid for sid in sessions if replied(sid)] == [target], model.answer
+
+            model.answer = 'original-prompt-reply'
+            with hold_write(home, 'session/prompt', lambda: send('initial')):
+                activate(second)
+                activate()  # Raising the window must not clear the queued target.
+            check_reply(first)
+            sleep(1)
+            model.answer = 'after-prompt-reply'
+            send('another')
+            check_reply(second)
+            print('Submission stayed in First, next message went only to Second')
+
+            click(180, 758)  # Access mode
+            with hold_write(home, 'permissionPresets/set', lambda: click(330, 200)):
+                activate(first)
+                activate(third)
+            sleep(1)
+            model.answer = 'after-rejected-setting'
+            send('retry')
+            check_reply(third)
+            print('Rejected setting released the last explicit session switch')
+
+            activate(second)
+            sleep(1)
+            model.answer = 'shared-desktop-reply'
+            send('ping')
+            check_reply(second)
         assert proc.returncode == 0
         assert replied(second), 'Desktop shutdown interrupted the external service'
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
