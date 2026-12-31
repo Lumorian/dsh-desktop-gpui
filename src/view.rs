@@ -1495,17 +1495,17 @@ impl Render for Desktop {
                         !self.workspace_ready && !self.client.is_empty() && !self.demo,
                         |x| x.child(small("正在重新同步工作区，暂不可新建会话").mx_4()),
                     )
-                    .when(self.option_pending.is_some(), |x| {
+                    .when(self.options.pending(), |x| {
                         x.child(small("正在确认会话设置，暂不可发送").mx_4())
                     })
-                    .when(!self.failed_options.is_empty(), |x| {
+                    .when_some(self.options.failed(&self.session), |x, failed| {
                         let mut labels = Vec::new();
                         for (method, label) in [
                             ("session/selectModel", "模型"),
                             ("agentPresets/select", "Agent 预设"),
                             ("permissionPresets/set", "访问模式"),
                         ] {
-                            if self.failed_options.contains(method) {
+                            if failed.contains(method) {
                                 labels.push(label);
                             }
                         }

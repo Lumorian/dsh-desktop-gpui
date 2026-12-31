@@ -51,19 +51,23 @@ def check(app, home):
                 display.sync()
                 sleep(.2)
 
-            def send(text):
+            def compose(text, submit=True):
                 click(460, 710)
-                for name in [*text, 'Return']:
+                for name in [*text, 'Return'] if submit else text:
                     code = display.keysym_to_keycode(XK.string_to_keysym(name))
                     for event in (X.KeyPress, X.KeyRelease):
                         xtest.fake_input(display, event, code)
                     display.sync()
                     sleep(.06)
 
-            def replied(sid):
+            def page(sid):
+                api.http.close()
                 page = api.call('session/page', request=dict(
                     address=dict(kind='session', sessionId=sid), maxMessages=6))
-                return model.answer in str(page)
+                return str(page)
+
+            def replied(sid):
+                return model.answer in page(sid)
 
             def check_reply(target):
                 sessions = [first, second, third]
@@ -71,31 +75,41 @@ def check(app, home):
                 assert [sid for sid in sessions if replied(sid)] == [target], model.answer
 
             model.answer = 'original-prompt-reply'
-            with hold_write(home, 'session/prompt', lambda: send('initial')):
+            with hold_write(home, 'session/prompt', lambda: compose('initial')):
                 activate(second)
                 activate()  # Raising the window must not clear the queued target.
             check_reply(first)
             sleep(1)
             model.answer = 'after-prompt-reply'
-            send('another')
+            compose('another')
             check_reply(second)
             print('Submission stayed in First, next message went only to Second')
 
+            sleep(.5)
+            compose('guardeddraft', submit=False)
             click(180, 758)  # Access mode
             with hold_write(home, 'permissionPresets/set', lambda: click(330, 200)):
                 activate(first)
                 activate(third)
             sleep(1)
             model.answer = 'after-rejected-setting'
-            send('retry')
+            compose('retry')
             check_reply(third)
             print('Rejected setting released the last explicit session switch')
 
             activate(second)
             sleep(1)
             model.answer = 'shared-desktop-reply'
-            send('ping')
+            compose('')
+            sleep(1)
+            assert 'guardeddraft' not in page(second) and not replied(second)
+            click(180, 758)
+            click(330, 200)  # Confirm read-only on the original session.
+            sleep(.8)
+            compose('')
             check_reply(second)
+            assert 'guardeddraft' in page(second) and 'guardeddraft' not in page(third)
+            print('Only reconfirming read-only on Second released its original draft')
         assert proc.returncode == 0
         assert replied(second), 'Desktop shutdown interrupted the external service'
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())

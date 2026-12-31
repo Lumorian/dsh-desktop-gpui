@@ -12,6 +12,7 @@ const holdMux = join(process.env.DSH_HOME, 'hold-mux')
 const rejectMux = join(process.env.DSH_HOME, 'reject-mux')
 const pages = join(process.env.DSH_HOME, 'count-page')
 const holdPage = join(process.env.DSH_HOME, 'hold-page')
+let armed = false
 const emit = Server.prototype.emit
 Server.prototype.emit = function (event, ...args) {
     const [req, res] = args
@@ -21,10 +22,13 @@ Server.prototype.emit = function (event, ...args) {
             res.destroy()
             return true
         }
-        // Only sockets opened while armed are dropped when the file disappears.
-        if (existsSync(dropMux)) {
+        // Arm just the next socket. A session opened after the interaction
+        // handshake must not also be killed by the same trigger.
+        if (!armed && existsSync(dropMux)) {
+            armed = true
             const drop = async () => {
                 while (existsSync(dropMux) && !res.destroyed) await sleep(20)
+                armed = false
                 res.destroy()
             }
             drop()

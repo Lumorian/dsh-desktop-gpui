@@ -206,6 +206,11 @@ def run(app, home, model, output):
                    str(runtime/'node_modules/@deepseek-ai/dsh/lib/bin.js')]
         wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
         wrapper.chmod(0o700)
+        opened = home/'opened'
+        opener = home/'xdg-open'
+        opener.write_text('#!/bin/sh\necho opened >> "$HOME/opened"\n')
+        opener.chmod(0o700)
+        env.update(PATH=str(home), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(home/'no-bus'))
         plain = dict(env, DSH_BIN=str(wrapper))
         plain.pop('DSH_SESSION')
         count, drop = home/'count-mux', home/'drop-mux'
@@ -231,18 +236,40 @@ def run(app, home, model, output):
                 subprocess.run([app], cwd=home, env=plain, timeout=12, check=True)
                 sleep(.6)
                 assert child(owner) == pid and count.stat().st_size == 3, 'Replayed expired session request'
-                drop.unlink()
-                sleep(1.2)
-                hold.touch()
-                with subprocess.Popen([app], cwd=home, env=env) as sender:
-                    try:
-                        wait_for(lambda: count.stat().st_size == 4)
-                        sleep(.5)
-                        assert sender.poll() is None, 'Acknowledged before interaction ready'
-                    finally:
-                        hold.unlink()
-                    assert sender.wait(timeout=10) == 0
-                wait_for(lambda: count.stat().st_size == 5)  # Target session follow.
+
+                def requests():
+                    return list((home/'desktop-gpui').rglob('activate-*'))
+
+                for outcome in ('cancel', 'timeout', 'accept'):
+                    drop.unlink()
+                    sleep(1.2)
+                    drop.touch()
+                    hold.touch()
+                    handshakes = count.stat().st_size + 1
+                    with subprocess.Popen([app, '--web'], cwd=home, env=env) as sender:
+                        try:
+                            wait_for(lambda: count.stat().st_size == handshakes)
+                            sleep(.4)
+                            assert sender.poll() is None, 'Acknowledged before interaction ready'
+                            assert [p.suffix for p in requests()] == ['.pending']
+                            if outcome == 'cancel':
+                                sender.send_signal(signal.SIGINT)
+                                assert sender.wait(timeout=5) == -signal.SIGINT
+                            elif outcome == 'timeout':
+                                assert sender.wait(timeout=10) == 1
+                            assert not opened.exists()
+                        finally:
+                            hold.unlink()
+                        if outcome == 'accept':
+                            assert sender.wait(timeout=10) == 0
+                        else:
+                            sleep(1)
+                            assert not opened.exists() and not requests()
+                            assert count.stat().st_size == handshakes, 'Replayed cancelled session'
+                        assert child(owner) == pid
+                wait_for(lambda: count.stat().st_size == handshakes + 1)  # Target session follow.
+                wait_for(opened.exists)
+                assert opened.read_text().splitlines() == ['opened'] and not requests()
                 assert child(owner) == pid and window(display).id == view.id
                 sleep(1)
                 click(view, 560, 710)
@@ -250,7 +277,51 @@ def run(app, home, model, output):
                     key(name)
                 wait_for(lambda: any('reconnected' in s and 'resumecheck' in s for s in model.received))
                 assert child(owner) == pid
-                print('Expired launch discarded, ordinary and targeted retries reused the same Host')
+                print('Interrupted and expired launches discarded, fresh launch opened the session and web once')
+
+                # Fail a permission change, then reconnect while browsing plugins.
+                sleep(1)
+                click(view, 560, 710)
+                for name in 'helddraft':
+                    key(name)
+                click(view, 411, 757)
+                sleep(.4)
+                reject_setting = home/'hold'
+                reject_setting.touch()
+                try:
+                    click(view, 370, 200)
+                    wait_for((home/'hold.waiting').exists)
+                finally:
+                    reject_setting.unlink()
+                sleep(.6)
+                click(view, 85, 139)
+                sleep(.8)
+
+                def heading():
+                    return view.get_image(305, 12, 250, 45, X.ZPixmap, 0xffffffff).data
+
+                plugins = heading()
+                drop.unlink()
+                sleep(1.5)
+                subprocess.run([app], cwd=home, env=plain, timeout=12, check=True)
+                wait_for(lambda: count.stat().st_size == handshakes + 3)
+                sleep(.8)
+                assert child(owner) == pid and heading() == plugins
+                subprocess.run([app], cwd=home, env=env, timeout=12, check=True)
+                wait_for(lambda: heading() != plugins)
+                click(view, 560, 710)
+                key('Return')
+                sleep(1)
+                assert not any('helddraft' in s for s in model.received)
+                click(view, 411, 757)
+                sleep(.4)
+                click(view, 370, 200)
+                sleep(.8)
+                click(view, 560, 710)
+                key('Return')
+                wait_for(lambda: any('helddraft' in s for s in model.received))
+                assert child(owner) == pid and count.stat().st_size == handshakes + 3
+                print('Reconnect preserved plugins and blocked the draft until read-only was confirmed')
             finally:
                 if owner.poll() is None:
                     close(view)

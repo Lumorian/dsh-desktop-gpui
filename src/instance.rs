@@ -171,11 +171,35 @@ pub struct Incoming {
 
 impl Incoming {
     pub fn accept(self, apply: impl FnOnce(Request)) -> Result<()> {
-        if self.path.try_exists()? {
+        // A handshake can outlive the process that requested it.
+        if sender_waiting(&self.path)? {
             apply(self.request);
             fs::rename(&self.path, self.path.with_extension("accepted"))?;
         }
         Ok(())
+    }
+}
+
+// sender.lock serializes *all* launches. Only the lock on this request proves
+// that its own sender is still waiting, even after a crash or Ctrl+C.
+fn sender_waiting(path: &Path) -> Result<bool> {
+    let file = match File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(e) => Err(e.into()),
+        Ok(()) => {
+            // The UUID is never reused. A new launch may also be cleaning up.
+            if let Err(e) = fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -277,6 +301,7 @@ fn listen(directory: PathBuf, external: bool) -> async_channel::Receiver<Incomin
             if (!external || elected.is_some())
                 && let Ok(Some(path)) = pending_request(&directory)
                 && offered.as_ref() != Some(&path)
+                && matches!(sender_waiting(&path), Ok(true))
                 && let Ok(request) = receive_request(path.clone())
             {
                 if tx.send_blocking(request).is_err() {
@@ -336,7 +361,11 @@ fn activate(dir: &Path, request: Request, external: bool) -> Result<Startup> {
     let path = dir.join(format!("activate-{}.pending", Uuid::new_v4()));
     let tmp = path.with_extension("tmp");
     let receipt = path.with_extension("accepted");
-    File::create_new(&tmp)?.write_all(message.as_bytes())?;
+    // Hold a shared lock from publication through acknowledgement. The owner
+    // must still be able to read the payload on Windows.
+    let mut pending = File::create_new(&tmp)?;
+    pending.write_all(message.as_bytes())?;
+    pending.lock_shared()?;
     fs::rename(tmp, &path)?;
     loop {
         if let Some(owner) = claim_bundled(dir)? {
@@ -622,6 +651,28 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_sender_cannot_navigate_or_open_the_browser_after_reconnect() {
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("activate-{}.pending", Uuid::new_v4()));
+        let mut sender = File::create_new(&path).unwrap();
+        sender.write_all(b"1target").unwrap();
+        sender.lock_shared().unwrap();
+        assert!(sender_waiting(&path).unwrap());
+        let incoming = receive_request(path.clone()).unwrap();
+        // SIGINT closes handles without unlinking the pending file. Another
+        // launcher owning sender.lock must not make this UUID valid again.
+        drop(sender);
+        let next = open_lock(&dir, "sender.lock").unwrap();
+        next.try_lock().unwrap();
+        incoming.accept(|_| panic!("cancelled launch")).unwrap();
+        assert!(!path.exists());
+        assert!(!path.with_extension("accepted").exists());
+        drop(next);
         fs::remove_dir_all(dir).unwrap();
     }
 

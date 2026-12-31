@@ -129,8 +129,7 @@ struct Desktop {
     restart_pending: bool,
     last_restart: Option<std::time::Instant>,
     workspace_ready: bool,
-    option_pending: Option<&'static str>,
-    failed_options: std::collections::HashSet<&'static str>,
+    options: delivery::SessionOptions,
     outbox: delivery::Outbox,
     sidebar: bool,
     bench: Option<perf::Bench>,
@@ -261,8 +260,7 @@ impl Desktop {
             restart_pending: false,
             last_restart: None,
             workspace_ready: false,
-            option_pending: None,
-            failed_options: Default::default(),
+            options: Default::default(),
             outbox: Default::default(),
             sidebar: true,
             bench: None,
@@ -348,7 +346,7 @@ impl Desktop {
         }
     }
     fn session_busy(&self) -> bool {
-        self.pending.is_some() || self.option_pending.is_some()
+        self.pending.is_some() || self.options.pending()
     }
     // A create response can immediately start the first prompt. Keep the target
     // until the entire write is settled and its draft belongs to the right session.
@@ -470,7 +468,8 @@ impl Desktop {
         self.loading_page = false;
         self.running = false;
         self.queue = 0;
-        self.option_pending = None;
+        // A lost response cannot confirm which setting the Host applied.
+        self.options.finish(false);
         self.error = if self.pending.take().is_some() {
             format!("{reason} · 提交结果未知，已保留草稿，请确认会话记录后重试")
         } else {
@@ -483,13 +482,13 @@ impl Desktop {
             self.error = "请等待会话同步或上一次提交完成，再选择设置".into();
             return;
         }
+        self.options.begin(&self.session, method);
         if self
             .jobs
             .as_ref()
             .is_some_and(|tx| tx.send(Job::Call(method, self.epoch, args)).is_ok())
         {
             self.error.clear();
-            self.option_pending = Some(method);
         } else {
             self.offline("无法提交会话设置".into());
         }
@@ -498,7 +497,7 @@ impl Desktop {
         self.demo
             || self.client.is_empty()
             || self.session_busy()
-            || !self.failed_options.is_empty()
+            || self.options.failed(&self.session).is_some()
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
@@ -601,7 +600,11 @@ impl Desktop {
         self.detail = None;
         self.confirm = None;
         self.panel = panel;
-        match panel {
+        self.refresh_panel();
+        cx.notify();
+    }
+    fn refresh_panel(&self) {
+        match self.panel {
             Panel::Tasks => self.call("schedule/list", json!({"request":{}})),
             Panel::Modes => self.call("agentPresets/list", json!({})),
             Panel::Permissions => self.call("permissionPresets/catalog", json!({})),
@@ -613,7 +616,6 @@ impl Desktop {
             }
             _ => (),
         }
-        cx.notify();
     }
     fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
         if self.session_busy() {
@@ -649,7 +651,6 @@ impl Desktop {
             );
             i.set_value(draft, w, cx);
         });
-        self.failed_options.clear();
         self.timeline = Timeline::default();
         self.wheel.clear();
         self.visible_text = Default::default();
@@ -791,10 +792,13 @@ impl Desktop {
                 let request = std::mem::take(&mut self.launch_request);
                 if !request.session.is_empty() {
                     self.select(request.session, w, cx);
-                } else if !first && !self.session.is_empty() {
-                    self.select(self.session.clone(), w, cx);
-                } else if !first && self.panel != Panel::Chat {
-                    self.panel(self.panel, cx);
+                } else if !first {
+                    // Restore subscriptions without navigating away from the
+                    // user's panel or replacing the composer.
+                    if !self.session.is_empty() {
+                        self.follow(cx);
+                    }
+                    self.refresh_panel();
                 }
                 if request.web {
                     cx.open_url(&self.url);
@@ -904,12 +908,7 @@ impl Desktop {
                     return false;
                 }
                 if harness::setting(method) {
-                    self.option_pending = None;
-                    if result.is_err() {
-                        self.failed_options.insert(method);
-                    } else {
-                        self.failed_options.remove(method);
-                    }
+                    self.options.finish(result.is_ok());
                 }
                 let data = match result {
                     Ok(v) => v,
