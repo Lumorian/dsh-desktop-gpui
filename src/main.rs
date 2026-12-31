@@ -69,6 +69,16 @@ impl Change {
     }
 }
 
+#[derive(Default)]
+struct Draft {
+    text: String,
+    // Only the home composer has local choices. Existing sessions get
+    // their settings from the subscription and keep their own write barrier.
+    model: Option<(String, String)>,
+    permission: String,
+    mode: String,
+}
+
 struct Desktop {
     detail: Option<timeline::Detail>,
     detail_list: ListState,
@@ -110,7 +120,7 @@ struct Desktop {
     title_input: Entity<InputState>,
     renaming: bool,
     composer: Entity<TextareaState>,
-    drafts: HashMap<String, String>,
+    drafts: HashMap<String, Draft>,
     attachments: HashMap<String, std::path::PathBuf>,
     pending: Option<String>,
     subscription: Subscription,
@@ -629,10 +639,18 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.drafts.insert(
-            self.session.clone(),
-            self.composer.read(cx).value().to_string(),
-        );
+        let mut draft = Draft {
+            text: self.composer.read(cx).value().to_string(),
+            ..Default::default()
+        };
+        if self.session.is_empty()
+            && (!draft.text.trim().is_empty() || self.attachments.contains_key(""))
+        {
+            draft.model = self.new_model.take();
+            draft.permission = std::mem::take(&mut self.permission);
+            draft.mode = std::mem::take(&mut self.mode);
+        }
+        self.drafts.insert(self.session.clone(), draft);
         self.session = id;
         self.selected_row = self
             .sessions
@@ -649,7 +667,7 @@ impl Desktop {
                 w,
                 cx,
             );
-            i.set_value(draft, w, cx);
+            i.set_value(draft.text, w, cx);
         });
         self.timeline = Timeline::default();
         self.wheel.clear();
@@ -657,9 +675,9 @@ impl Desktop {
         self.list.reset(0);
         self.dirty_tail = None;
         self.model.clear();
-        self.new_model = None;
-        self.permission.clear();
-        self.mode.clear();
+        self.new_model = draft.model;
+        self.permission = draft.permission;
+        self.mode = draft.mode;
         self.inspector = false;
         self.follow(cx);
     }

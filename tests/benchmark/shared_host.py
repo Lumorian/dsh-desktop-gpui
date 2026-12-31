@@ -39,6 +39,7 @@ def check(app, home):
         first = api.create(model, home, 1, 'First')
         second = api.create(model, home, 1, 'Second')
         third = api.create(model, home, 1, 'Third')
+        api.call('workspace/create', request=dict(path=str(home)))
         with client('gpui', home, env, display, api, first, 'Shared', app) as (w, proc):
             def activate(session=''):
                 subprocess.run([app], env=dict(env, DSH_SESSION=session), cwd=home, check=True, timeout=10)
@@ -51,8 +52,8 @@ def check(app, home):
                 display.sync()
                 sleep(.2)
 
-            def compose(text, submit=True):
-                click(460, 710)
+            def compose(text, submit=True, y=710):
+                click(460, y)
                 for name in [*text, 'Return'] if submit else text:
                     code = display.keysym_to_keycode(XK.string_to_keysym(name))
                     for event in (X.KeyPress, X.KeyRelease):
@@ -110,8 +111,45 @@ def check(app, home):
             check_reply(second)
             assert 'guardeddraft' in page(second) and 'guardeddraft' not in page(third)
             print('Only reconfirming read-only on Second released its original draft')
+
+            # A failed first send has no selected session yet. Restore its
+            # choices even if the owner has to visit an existing session first.
+            def sessions():
+                api.http.close()
+                return {s['sessionId'] for s in api.call('session/list', _request={})['items']}
+
+            previous = sessions()
+            click(42, 23)  # Restore the sidebar, then open the home composer.
+            click(104, 86)
+            sleep(.6)
+            compose('homedraft', submit=False, y=423)
+            click(403, 483)
+            sleep(.4)
+            click(370, 200)
+            model.answer = 'home-retry-reply'
+            mux = home/'count-mux'
+            mux.touch()
+            with hold_write(home, 'permissionPresets/set', lambda: compose('', y=423)):
+                activate(third)
+            wait_for(lambda: mux.stat().st_size == 1)  # Follow Third after the rejection.
+            sleep(.6)
+            click(104, 86)
+            sleep(.6)
+            assert all('homedraft' not in page(sid) and not replied(sid) for sid in sessions())
+            compose('', y=423)
+            wait_for(lambda: any(replied(sid) for sid in sessions() - previous))
+            submitted, = [sid for sid in sessions() if 'homedraft' in page(sid)]
+            assert submitted not in previous and replied(submitted) and not replied(third)
+            records = api.call('session/page', request=dict(
+                address=dict(kind='session', sessionId=submitted), maxMessages=10))['records']
+            events = [r['event'] for r in records if r['type'] == 'event']
+            start, = [e['seq'] for e in events if e['type'] == 'turn/start']
+            permissions = [e['data']['preset'] for e in events
+                           if e['type'] == 'permission/preset' and e['seq'] < start]
+            assert permissions[-1] == 'read-only', permissions
+            print('Home draft retried only after Enter, with read-only confirmed before the turn')
         assert proc.returncode == 0
-        assert replied(second), 'Desktop shutdown interrupted the external service'
+        assert replied(submitted), 'Desktop shutdown interrupted the external service'
         assert all(p.stat().st_size == 0 for p in (home/'desktop-gpui').rglob('*') if p.is_file())
         api.http.close()
         print('External host reused, correct session received reply, host survived desktop close')

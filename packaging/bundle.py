@@ -75,19 +75,16 @@ def stage(runtime, modules=HERE / "node_modules"):
     print("Runtime:", runtime, flush=True)
 
 
-def package(build):
-    DIST.mkdir(exist_ok=True)
+def write_archive(build, path):
     binary = build / ("dsh-desktop-gpui" + EXE)
     runtime = build / "runtime"
     if OS == "win":
-        path = DIST / (NAME + ".zip")
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as z:
             for file in [binary, *runtime.rglob("*")]:
                 if file.is_file():
                     z.write(file, NAME + "/" + file.relative_to(build).as_posix())
     elif OS == "darwin":
-        path = DIST / (NAME + ".zip")
-        with tempfile.TemporaryDirectory(dir=DIST) as temp:
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
             app = Path(temp) / "DSH Desktop.app"
             contents = app / "Contents"
             (contents / "MacOS").mkdir(parents=True)
@@ -100,12 +97,24 @@ def package(build):
             subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
             subprocess.run(["ditto", "-c", "-k", "--keepParent", str(app), str(path)], check=True)
     else:
-        path = DIST / (NAME + ".tar.gz")
         with tarfile.open(path, "w:gz", compresslevel=2) as t:
             t.add(binary, NAME + "/" + binary.name)
             t.add(runtime, NAME + "/runtime")
-    print(path)
-    return path
+
+
+def package(build, *, verify=None):
+    DIST.mkdir(exist_ok=True)
+    destination = DIST / (NAME + (".tar.gz" if OS == "linux" else ".zip"))
+    # Keep the expected basename for extraction and stay on the same filesystem
+    # for the final atomic replacement. Never truncate a known-good release.
+    with tempfile.TemporaryDirectory(dir=DIST) as temp:
+        candidate = Path(temp) / destination.name
+        write_archive(build, candidate)
+        if verify is not None:
+            verify(candidate)
+        candidate.replace(destination)
+    print(destination, flush=True)
+    return destination
 
 
 if __name__ == "__main__":

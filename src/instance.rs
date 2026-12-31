@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub struct Owner {
     lease: Option<File>,
     directory: PathBuf,
+    #[cfg(target_os = "linux")]
+    parent_thread: Option<std::sync::mpsc::Sender<()>>,
 }
 
 // An explicit URL always opens its own connection. Each connecting/online
@@ -143,6 +145,8 @@ fn claim(dir: &Path) -> Result<Option<Owner>> {
         Ok(()) => Ok(Some(Owner {
             lease: Some(lease),
             directory: dir.to_owned(),
+            #[cfg(target_os = "linux")]
+            parent_thread: None,
         })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
@@ -264,7 +268,54 @@ fn receive_request(path: PathBuf) -> Result<Incoming> {
 }
 
 impl Owner {
+    // Linux sends the parent-death signal when the *spawning thread* exits.
+    // A login worker can go away on reconnect while its Host is still healthy.
+    #[cfg(target_os = "linux")]
+    pub fn spawn(&mut self, mut command: std::process::Command) -> Result<std::process::Child> {
+        use std::{
+            io,
+            os::unix::{io::AsRawFd, process::CommandExt},
+            sync::mpsc,
+        };
+
+        let lease = self.lease.as_ref().context("缺少桌面实例锁")?.try_clone()?;
+        let desktop = std::process::id();
+        // SAFETY: Only use async-signal-safe operations between fork and exec.
+        // Clear CLOEXEC on the child's copy only. The shared flock then outlives
+        // a crashed desktop until the kernel closes the Host's descriptors.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                    || libc::fcntl(lease.as_raw_fd(), libc::F_SETFD, 0) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // The desktop could already have died between fork and prctl.
+                if libc::getppid() as u32 != desktop {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        let (ready, child) = mpsc::sync_channel(0);
+        let (parent, done) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let spawned = command.spawn();
+            drop(command);
+            if ready.send(spawned).is_ok() {
+                let _ = done.recv();
+            }
+        })?;
+        let child = child.recv()??;
+        self.parent_thread = Some(parent);
+        Ok(child)
+    }
+
     pub fn release(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.parent_thread = None;
+        }
         self.lease = None;
     }
 
@@ -545,6 +596,29 @@ mod tests {
             panic!("explicit URL was rerouted")
         };
         window
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn host_holds_lease_until_parent_death_stops_it() {
+        use std::{os::unix::process::ExitStatusExt, process::Command};
+
+        let dir = env::temp_dir().join(Uuid::new_v4().to_string());
+        let Startup::Primary(mut owner) = activate(&dir, Request::default(), false).unwrap() else {
+            panic!()
+        };
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5");
+        let mut host = owner.spawn(command).unwrap();
+        // Simulate the desktop losing its descriptor before the kernel
+        // delivers the parent-death signal. No other owner may take over yet.
+        owner.lease = None;
+        assert!(host.try_wait().unwrap().is_none());
+        assert!(claim_bundled(&dir).unwrap().is_none());
+        drop(owner);
+        assert_eq!(host.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(claim_bundled(&dir).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

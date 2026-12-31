@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -326,6 +327,46 @@ def run(app, home, model, output):
                 if owner.poll() is None:
                     close(view)
                 assert owner.wait(timeout=12) == 0
+
+        # Kill only the desktop. Pin the actual service so a recycled PID can
+        # neither satisfy the exit assertion nor receive a cleanup signal.
+        lease, = (home/'desktop-gpui').rglob('owner.lock')
+        for termination in (signal.SIGTERM, signal.SIGKILL):
+            with subprocess.Popen([app], env=env, cwd=home) as desktop:
+                fd = None
+                try:
+                    pid = wait_for(lambda: child(desktop))
+                    fd = os.pidfd_open(pid)
+                    subprocess.run([app], cwd=home, env=env, timeout=12, check=True)
+                    assert child(desktop) == pid
+                    assert any(f.resolve() == lease for f in Path(f'/proc/{pid}/fd').iterdir())
+                    desktop.send_signal(termination)
+                    assert desktop.wait(timeout=10) == -termination
+                    with subprocess.Popen([app], env=env, cwd=home) as replacement:
+                        view = None
+                        try:
+                            wait_for(lambda: child(replacement))
+                            assert select.select([fd], [], [], 0)[0], 'Old Host survived relaunch'
+                            subprocess.run([app], cwd=home, env=env, timeout=12, check=True)
+                            view = window(display)
+                            visible = [v.id for v in display.screen().root.query_tree().children
+                                       if v.get_attributes().map_state == X.IsViewable and v.get_geometry().width > 600]
+                            assert visible == [view.id] and child(replacement)
+                        finally:
+                            if replacement.poll() is None:
+                                if view is None:
+                                    replacement.kill()
+                                else:
+                                    close(view)
+                                    assert replacement.wait(timeout=12) == 0
+                finally:
+                    if desktop.poll() is None:
+                        desktop.kill()
+                    if fd is not None:
+                        if not select.select([fd], [], [], 1)[0]:
+                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        os.close(fd)
+            print(termination.name, 'stopped the old Host before its replacement started')
 
 
 if __name__ == '__main__':

@@ -172,10 +172,15 @@ impl Host {
             guard.child.take();
             guard.url = None;
         }
-        let mut child = cmd
-            .env("DSH_HOME", &guard.home)
-            .spawn()
-            .context("启动 Harness 失败，请检查应用文件和执行权限")?;
+        cmd.env("DSH_HOME", &guard.home);
+        #[cfg(target_os = "linux")]
+        let spawned = match &mut guard.owner {
+            Some(owner) => owner.spawn(cmd),
+            None => cmd.spawn().map_err(Into::into),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let spawned = cmd.spawn();
+        let mut child = spawned.context("启动 Harness 失败，请检查应用文件和执行权限")?;
         let (tx, rx) = mpsc::channel();
         fn drain(pipe: impl std::io::Read + Send + 'static, tx: mpsc::Sender<String>) {
             thread::spawn(move || {
@@ -645,6 +650,12 @@ fn execute(api: &Api, job: Job) -> Update {
             let begin = || -> Result<Value> {
                 let data = api.rpc("session/create", json!({"request":request}))?;
                 let id = data["sessionId"].as_str().context("未返回会话 ID")?;
+                if let Some(preset) = request.get("agentPreset") {
+                    ensure!(
+                        preset.is_string() && data["agentPreset"] == *preset,
+                        "服务未确认所选预设，消息未发送"
+                    );
+                }
                 if let Some((provider, model)) = model {
                     api.configure(
                         "session/selectModel",
