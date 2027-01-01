@@ -67,6 +67,9 @@ fn split(text: &str) -> Option<(&str, &str)> {
     let line = text.trim().strip_prefix('/')?;
     Some(line.split_at(line.find(char::is_whitespace).unwrap_or(line.len())))
 }
+pub fn name(text: &str) -> Option<&str> {
+    split(text).map(|(name, _)| name)
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Route {
@@ -201,6 +204,9 @@ pub struct Slash {
     waiting: Option<Draft>,
     /// Commands that have not finished, by the id of their request.
     running: HashMap<String, Sent>,
+    /// Every command that a session has had. A line that names one stays a
+    /// command when a plugin takes it away.
+    seen: HashMap<String, Vec<Value>>,
     pub notice: String,
     scroll: ScrollHandle,
 }
@@ -209,8 +215,26 @@ impl Slash {
     pub fn reset(&mut self) {
         *self = Self {
             running: std::mem::take(&mut self.running),
+            seen: std::mem::take(&mut self.seen),
             ..Self::default()
         };
+    }
+    fn loaded(&mut self, session: &str, list: Vec<Value>) {
+        let seen = self.seen.entry(session.to_owned()).or_default();
+        for command in &list {
+            // One that read a line takes more than one that does not.
+            let same = |old: &Value| old["name"] == command["name"];
+            if !seen.iter().any(|old| same(old) && old["input"].is_object()) {
+                seen.retain(|old| !same(old));
+                seen.push(command.clone());
+            }
+        }
+        self.commands = Some(list);
+    }
+    /// Whether a text was a command of the session at some time.
+    fn was_command(&self, session: &str, sent: &Draft) -> bool {
+        let seen = self.seen.get(session).map_or(&[][..], Vec::as_slice);
+        !sent.skill && route(seen, &sent.text, sent.file.is_some()) != Route::Message
     }
     pub fn busy(&self, session: &str) -> bool {
         self.routing() || self.held(session)
@@ -240,11 +264,13 @@ impl Desktop {
     }
     /// Nothing gets an answer any more. What was sent stays in its session.
     pub fn commands_disconnected(&mut self, reason: &str, cx: &App) {
-        let slash = std::mem::take(&mut self.slash);
-        if let Some(sent) = slash.waiting {
+        let waiting = self.slash.waiting.take();
+        let running = std::mem::take(&mut self.slash.running);
+        self.slash.reset();
+        if let Some(sent) = waiting {
             self.not_sent(sent, format!("{reason} · 指令未发送，已保留草稿"), cx);
         }
-        for sent in slash.running.into_values() {
+        for sent in running.into_values() {
             if let Some(draft) = sent.draft {
                 let note = format!("{reason} · {UNKNOWN}");
                 self.keep(&sent.session, Draft { note, ..draft }, cx);
@@ -281,7 +307,8 @@ impl Desktop {
         let waiting = self.slash.waiting.take();
         match result {
             Ok(list) => {
-                self.slash.commands = Some(list.as_array().cloned().unwrap_or_default());
+                let list = list.as_array().cloned().unwrap_or_default();
+                self.slash.loaded(&self.session, list);
                 if let Some(sent) = waiting {
                     self.submit(sent, w, cx);
                 }
@@ -378,6 +405,16 @@ impl Desktop {
     fn slash_take(&mut self, entry: Entry, run: bool, w: &mut Window, cx: &mut Context<Self>) {
         let run = run && !entry.input;
         let text = format!("/{}{}", entry.name, if run { "" } else { " " });
+        // The name means what was picked. The text before it is gone, and with
+        // it the reason why that was not sent.
+        if self.error == self.failed.note {
+            self.error.clear();
+        }
+        self.failed = Draft {
+            text: text.clone(),
+            skill: entry.skill,
+            ..Draft::default()
+        };
         self.composer.update(cx, |input, cx| {
             // Inserting leaves the caret behind the text.
             input.set_value("", w, cx);
@@ -398,13 +435,18 @@ impl Desktop {
         }
         let commands = self.slash.commands.as_deref().unwrap_or_default();
         let mut route = route(commands, &sent.text, sent.file.is_some());
-        // The commands can change until it is sent again.
+        // The commands can change while it is written, and until it is sent
+        // again.
         let command = route != Route::Message;
-        if *sent.command.get_or_insert(command) != command {
+        let before = self.slash.was_command(&self.session, &sent);
+        if *sent.command.get_or_insert(before) != command {
+            let named = |skill: &Value| name(&sent.text).is_some_and(|name| skill["name"] == name);
             let reason = if command {
-                "现在有同名的指令，消息未发送。要执行指令，请先修改文字"
+                "现在有同名的指令，消息未发送。要执行指令，请从列表里选择"
+            } else if self.slash.skills.iter().any(named) {
+                "当前会话没有这条指令，未发送。现在有同名的技能，要使用请从列表里选择"
             } else {
-                "当前会话没有这条指令，未发送。要作为消息发送，请先修改文字"
+                "当前会话没有这条指令，未发送。要作为消息发送，请去掉开头的 /"
             };
             route = Route::Refused(reason.into());
         }

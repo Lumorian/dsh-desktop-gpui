@@ -628,10 +628,15 @@ impl Desktop {
         draft
     }
     /// The draft in the composer is on its way, and what is known about it
-    /// went along. What is typed or chosen from now on is another one.
-    fn draft_sent(&mut self, text: &str) {
-        self.slash.closed = text.to_owned();
-        self.failed = Draft::default();
+    /// went along. What is typed or chosen from now on is another one. Only
+    /// the name of a skill goes on to be one.
+    fn draft_sent(&mut self, sent: &Draft) {
+        self.slash.closed = sent.text.clone();
+        self.failed = Draft {
+            text: sent.text.clone(),
+            skill: sent.skill,
+            ..Draft::default()
+        };
         self.switched += 1;
     }
     /// Put a draft into the composer, to go on at its end. Text before the
@@ -831,7 +836,7 @@ impl Desktop {
             if !self.mode.is_empty() {
                 request["agentPreset"] = json!(self.mode);
             }
-            self.draft_sent(&sent.text);
+            self.draft_sent(&sent);
             if self.jobs.as_ref().is_some_and(|tx| {
                 tx.send(Job::Begin(
                     self.epoch,
@@ -846,7 +851,7 @@ impl Desktop {
                 self.not_taken(sent, "无法创建会话", cx);
             }
         } else {
-            self.draft_sent(&sent.text);
+            self.draft_sent(&sent);
             self.submit(sent, w, cx);
         }
         cx.notify();
