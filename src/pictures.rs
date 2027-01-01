@@ -6,6 +6,7 @@ use crate::{calls::Picture, view::*};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::Cursor,
     sync::Arc,
 };
@@ -113,29 +114,52 @@ enum Slot {
 }
 
 /// A file that the next message takes along.
+#[derive(Clone)]
 pub struct Attached {
     /// Tells two choices of the same file apart.
     pub id: uuid::Uuid,
     pub path: std::path::PathBuf,
+    /// A hash of what it held when it was chosen.
+    content: Option<u64>,
     /// Set when the file is sent as an image, which can be checked before.
     preview: Option<Preview>,
+}
+/// Two choices of the same file are two attachments.
+impl PartialEq for Attached {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 impl Attached {
     /// Reads the file, so this belongs in the background.
     pub fn read(path: std::path::PathBuf) -> Self {
-        let preview = harness::read_file(&path).ok().and_then(|bytes| {
+        let bytes = harness::read_file(&path).ok();
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        let content = bytes.as_ref().map(|bytes| hasher.hash_one(bytes));
+        let preview = bytes.and_then(|bytes| {
             let format = harness::image_format(&bytes)?;
             Preview::read(format, bytes).ok()
         });
         Self {
             id: uuid::Uuid::new_v4(),
             path,
+            content,
             preview,
         }
+    }
+    /// The same for two choices, as long as the file did not change.
+    pub fn version(&self) -> (&std::path::Path, Option<u64>) {
+        (&self.path, self.content)
     }
     pub fn name(&self) -> String {
         let name = self.path.file_name().unwrap_or_default();
         name.to_string_lossy().into_owned()
+    }
+    /// Free the thumbnail of a file that is not needed any more.
+    pub fn release(self, w: &mut Window, cx: &mut App) {
+        if let Some(preview) = self.preview {
+            release(preview.small, w, cx);
+        }
     }
 }
 
@@ -251,11 +275,10 @@ impl Desktop {
             w.defer(cx, move |w, cx| release(old, w, cx));
         }
     }
-    /// Forget the attachment of a session.
-    pub fn detach(&mut self, session: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let file = self.attachments.remove(session);
-        if let Some(preview) = file.and_then(|file| file.preview) {
-            release(preview.small, w, cx);
+    /// Forget the attachment in the composer.
+    pub fn detach(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(file) = self.attachment.take() {
+            file.release(w, cx);
         }
     }
     pub fn thumbnails(
@@ -416,7 +439,7 @@ impl Desktop {
             .into_any_element()
     }
     fn preview_attached(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.attachments.get(&self.session) else {
+        let Some(file) = &self.attachment else {
             return;
         };
         let Some(preview) = &file.preview else { return };
@@ -807,9 +830,9 @@ mod tests {
             send(&mut stage, &["a"]);
             arrive(&mut stage, "a", &read(800));
             stage.click("picture-a");
-            stage.act(|app, _, _| {
+            stage.act(|app, _, cx| {
                 let jobs = app.jobs.take();
-                app.offline("测试".into());
+                app.offline("测试".into(), cx);
                 app.jobs = jobs;
                 let viewer = app.pictures.viewer.as_ref().unwrap();
                 assert!(!viewer.failed.is_empty(), "it looks as if it still loads");
@@ -818,15 +841,53 @@ mod tests {
             stage.tell(Update::Ready("http://127.0.0.1:1/?token=b".into()));
             assert_eq!(wanted(&jobs), [Arc::from("a")]);
         }
+        fn path() -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("dsh-{}.png", uuid::Uuid::new_v4()))
+        }
+        /// Attach an image. Returns its thumbnail.
+        fn attach(stage: &mut Stage, path: &std::path::Path, width: u32) -> Arc<Image> {
+            std::fs::write(path, file(width, 400, Kind::Png)).unwrap();
+            let attached = Attached::read(path.into());
+            std::fs::remove_file(path).unwrap();
+            let small = attached.preview.as_ref().unwrap().small.clone();
+            stage.act(|app, w, cx| app.add_file(attached, w, cx));
+            small
+        }
+        fn write(stage: &mut Stage, text: &'static str) {
+            stage.act(|app, w, cx| {
+                app.composer
+                    .update(cx, |input, cx| input.set_value(text, w, cx));
+            });
+        }
+        /// The reply can also come while another session is open.
+        #[test]
+        fn an_attachment_is_freed_once_a_command_used_it() {
+            for session in ["test", "other"] {
+                let (mut stage, jobs) = Stage::alone();
+                let list = json!([{"name":"goal","input":{"attachments":true}}]);
+                stage.tell(Update::Response("commands/list", 0, Ok(list)));
+                let small = attach(&mut stage, &path(), 600);
+                stage.shows("");
+                let cached = |stage: &mut Stage| stage.act(|_, _, cx| small.is_asset_cached(cx));
+                assert!(cached(&mut stage));
+                write(&mut stage, "/goal x");
+                stage.act(|app, w, cx| app.send(w, cx));
+                let id = jobs.try_iter().find_map(|job| match job {
+                    Job::Long(id, "commands/execute", ..) => Some(id),
+                    _ => None,
+                });
+                stage.act(|app, w, cx| app.select(session.into(), w, cx));
+                assert!(cached(&mut stage), "it is still needed if this fails");
+                let done = Ok(json!({"result":{"kind":"success"}}));
+                stage.tell(Update::Long(id.unwrap(), "commands/execute", done));
+                assert!(!cached(&mut stage));
+            }
+        }
         /// The Harness does not have an attachment before it is sent.
         #[test]
         fn arrows_keep_a_single_attachment() {
             let (mut stage, jobs) = Stage::alone();
-            let path = std::env::temp_dir().join(format!("dsh-{}.png", uuid::Uuid::new_v4()));
-            std::fs::write(&path, file(600, 400, Kind::Png)).unwrap();
-            let attached = Attached::read(path.clone());
-            std::fs::remove_file(path).unwrap();
-            stage.act(|app, w, cx| app.add_file(attached, w, cx));
+            attach(&mut stage, &path(), 600);
             stage.click("attached-image");
             for key in ["right", "left"] {
                 stage.key(key);

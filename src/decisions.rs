@@ -203,7 +203,7 @@ impl Desktop {
                         && Instant::now() >= end
                         && !this.desk.asks[at].busy
                     {
-                        this.settle_ask(at, rejection(true));
+                        this.settle_ask(at, rejection(true), cx);
                     }
                     cx.notify();
                     true
@@ -312,7 +312,7 @@ impl Desktop {
         })
         .detach();
     }
-    fn settle_ask(&mut self, at: usize, outcome: Value) {
+    fn settle_ask(&mut self, at: usize, outcome: Value, cx: &App) {
         let ask = &mut self.desk.asks[at];
         ask.busy = true;
         ask.error.clear();
@@ -331,13 +331,13 @@ impl Desktop {
             }
         };
         if !sent {
-            self.offline("连接已断开，回答未发送".into());
+            self.offline("连接已断开，回答未发送".into(), cx);
         }
     }
-    fn answer_ask(&mut self, at: usize, answer: Value) {
-        self.settle_ask(at, json!({"kind":"result","value":answer}));
+    fn answer_ask(&mut self, at: usize, answer: Value, cx: &App) {
+        self.settle_ask(at, json!({"kind":"result","value":answer}), cx);
     }
-    fn submit_ask(&mut self, at: usize) {
+    fn submit_ask(&mut self, at: usize, cx: &App) {
         if self.desk.asks[at].busy {
             return;
         }
@@ -345,12 +345,12 @@ impl Desktop {
         if self.desk.asks[at].next()
             && let Some(answer) = self.desk.asks[at].answer()
         {
-            self.answer_ask(at, answer);
+            self.answer_ask(at, answer, cx);
         }
     }
     pub fn ask_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(at) = self.ask_index() {
-            self.submit_ask(at);
+            self.submit_ask(at, cx);
             self.sync_ask(w, cx);
         }
     }
@@ -396,21 +396,28 @@ impl Desktop {
         }
         self.sync_ask(w, cx);
     }
-    /// Move what was typed for a question that ended into the composer.
+    /// Move what was typed for a question that ended into the composer. What
+    /// is already there stays as it is, and the text becomes another draft.
     fn keep_text(&mut self, ask: &Ask, w: &mut Window, cx: &mut Context<Self>) {
         let text = ask.leftover();
         if text.is_empty() {
             return;
         }
-        if ask.agent == self.session {
-            let draft = self.composer.read(cx).value().to_string();
-            let joined = [draft.trim_end(), &text].join("\n\n");
-            self.composer.update(cx, |input, cx| {
-                input.set_value(joined.trim_start().to_owned(), w, cx)
-            });
-        } else {
-            let draft = self.drafts.entry(ask.agent.clone()).or_default();
-            *draft = [draft.trim_end(), &text].join("\n\n").trim_start().into();
+        let open = ask.agent == self.session;
+        let editor = self.editor(&ask.agent, cx);
+        let mut typed = Draft {
+            text,
+            ..Draft::default()
+        };
+        if !editor.empty() {
+            typed.note = "提问已结束，填写的内容保留在这份草稿里".into();
+        } else if open {
+            self.show_draft(typed, w, cx);
+            return;
+        }
+        self.drafts.save(&ask.agent, typed);
+        if !open && !editor.empty() {
+            self.drafts.save(&ask.agent, editor);
         }
     }
     pub fn ask_answered(
@@ -526,12 +533,12 @@ impl Desktop {
             self.desk.lost.push(ask);
         }
     }
-    fn dismiss_ask(&mut self, at: usize) {
+    fn dismiss_ask(&mut self, at: usize, cx: &App) {
         let ask = &mut self.desk.asks[at];
         // A question of a tool call stays open, the session can come back to
         // it. Without a call nothing could, so closing ends the request.
         if ask.call.is_empty() {
-            self.settle_ask(at, rejection(false));
+            self.settle_ask(at, rejection(false), cx);
         } else {
             ask.folded = true;
         }
@@ -768,7 +775,7 @@ impl Desktop {
                         x.child(button("dismiss-ask", "close", "").on_click(on_ask(
                             ask,
                             cx,
-                            |this, at, _, _| this.dismiss_ask(at),
+                            |this, at, _, cx| this.dismiss_ask(at, cx),
                         )))
                     }),
             )
@@ -840,12 +847,12 @@ impl Desktop {
                         light("skip-question", "跳过")
                             .mark("skip-question")
                             .when(!busy, |x| {
-                                x.on_click(on_ask(ask, cx, |this, at, _, _| {
+                                x.on_click(on_ask(ask, cx, |this, at, _, cx| {
                                     this.engage_ask(at);
                                     if this.desk.asks[at].skip()
                                         && let Some(answer) = this.desk.asks[at].answer()
                                     {
-                                        this.answer_ask(at, answer);
+                                        this.answer_ask(at, answer, cx);
                                     }
                                 }))
                             }),
@@ -864,7 +871,7 @@ impl Desktop {
                         )
                         .mark("submit-answer")
                         .when(ready, |x| {
-                            x.on_click(on_ask(ask, cx, |this, at, _, _| this.submit_ask(at)))
+                            x.on_click(on_ask(ask, cx, |this, at, _, cx| this.submit_ask(at, cx)))
                         }),
                     ),
             )
@@ -908,7 +915,7 @@ impl Desktop {
                             .mark("change-plan")
                             .when(!busy, |x| {
                                 x.on_click(on_ask(ask, cx, |this, at, w, cx| {
-                                    this.settle_ask(at, rejection(false));
+                                    this.settle_ask(at, rejection(false), cx);
                                     this.composer.update(cx, |input, cx| input.focus(w, cx));
                                 }))
                             }),
@@ -917,9 +924,9 @@ impl Desktop {
                         dark("approve-plan", "同意执行", !busy && !waiting)
                             .mark("approve-plan")
                             .when(!busy && !waiting, |x| {
-                                x.on_click(on_ask(ask, cx, |this, at, _, _| {
+                                x.on_click(on_ask(ask, cx, |this, at, _, cx| {
                                     if let Some(answer) = this.desk.asks[at].decide(true) {
-                                        this.answer_ask(at, answer);
+                                        this.answer_ask(at, answer, cx);
                                     }
                                 }))
                             }),
@@ -937,10 +944,10 @@ impl Desktop {
         };
         let checked = ask.remember;
         let decide = |approved: bool| {
-            on_ask(ask, cx, move |this, at, _, _| {
+            on_ask(ask, cx, move |this, at, _, cx| {
                 if let Some(answer) = this.desk.asks[at].decide(approved) {
                     this.engage_ask(at);
-                    this.answer_ask(at, answer);
+                    this.answer_ask(at, answer, cx);
                 }
             })
         };
@@ -1008,7 +1015,7 @@ impl Desktop {
             .cloned();
         if let Some(pending) = pending {
             let decision = if allow { "allowed-once" } else { "rejected" };
-            self.answer(&pending, Some(decision));
+            self.answer(&pending, Some(decision), cx);
             cx.notify();
         }
     }

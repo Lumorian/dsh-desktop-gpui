@@ -612,8 +612,7 @@ mod tests {
 
         let picture = folder().join("demo/chart.png");
         stage.act(|app, w, cx| {
-            let session = app.session.clone();
-            app.attachments.insert(session, Attached::read(picture));
+            app.attachment = Some(Attached::read(picture));
             app.composer
                 .update(cx, |input, cx| input.set_value("回显这张图", w, cx));
         });
@@ -634,7 +633,7 @@ mod tests {
         });
         assert!(stage.act(|app, _, _| {
             let sent = |row: &crate::timeline::Row| matches!(row.content, Content::Pictures(_));
-            app.timeline.rows.iter().any(sent) && app.attachments.is_empty()
+            app.timeline.rows.iter().any(sent) && app.attachment.is_none()
         }));
         stage.shot("attached-sent");
     }

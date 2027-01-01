@@ -177,10 +177,11 @@ pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> 
 /// A command that was sent. A session can run several at a time.
 struct Sent {
     session: String,
-    /// Stays in the composer until the outcome is known. `None` for a command
-    /// that reads nothing.
-    line: Option<String>,
-    file: Option<uuid::Uuid>,
+    /// The line with the attachment that went along. A button writes none.
+    draft: Option<Draft>,
+    /// The command reads its line, which stays in the composer until the
+    /// outcome is known.
+    input: bool,
 }
 
 #[derive(Default)]
@@ -192,11 +193,12 @@ pub struct Slash {
     /// The commands changed after the request that is still running.
     outdated: bool,
     selected: usize,
-    /// The user closed the menu of the name being typed.
-    closed: bool,
-    /// Text that is sent once the commands are known. Until then it is not
+    /// The text whose menu stays closed. The user closed it, or this line is
+    /// complete. With the next change, the menu opens again.
+    pub closed: String,
+    /// A line that is sent once the commands are known. Until then it is not
     /// certain that it is a message.
-    waiting: Option<String>,
+    waiting: Option<Draft>,
     /// Commands that have not finished, by the id of their request.
     running: HashMap<String, Sent>,
     pub notice: String,
@@ -210,12 +212,6 @@ impl Slash {
             ..Self::default()
         };
     }
-    /// Returns whether the outcome of a line is unknown.
-    pub fn disconnected(&mut self, session: &str) -> bool {
-        let unknown = self.held(session);
-        *self = Self::default();
-        unknown
-    }
     pub fn busy(&self, session: &str) -> bool {
         self.routing() || self.held(session)
     }
@@ -225,11 +221,33 @@ impl Slash {
     }
     fn held(&self, session: &str) -> bool {
         let mut running = self.running.values();
-        running.any(|sent| sent.session == session && sent.line.is_some())
+        running.any(|sent| sent.session == session && sent.input)
     }
 }
 
 impl Desktop {
+    /// Keep what was sent from here. By now, the composer may hold something
+    /// else.
+    pub fn not_sent(&mut self, sent: Draft, note: String, cx: &App) {
+        self.keep(&self.session.clone(), Draft { note, ..sent }, cx);
+    }
+    /// Before another session opens. Its commands could differ, and a line
+    /// must not run there.
+    pub fn stop_routing(&mut self, cx: &App) {
+        if let Some(sent) = self.slash.waiting.take() {
+            self.not_sent(sent, "指令未发送，切换会话时还在读取指令列表".into(), cx);
+        }
+    }
+    /// Nothing gets an answer any more.
+    pub fn commands_disconnected(&mut self, reason: &str, cx: &App) {
+        if self.slash.held(&self.session) {
+            self.error = format!("{reason} · {UNKNOWN}");
+        }
+        let slash = std::mem::take(&mut self.slash);
+        if let Some(sent) = slash.waiting {
+            self.not_sent(sent, format!("{reason} · 指令未发送，已保留草稿"), cx);
+        }
+    }
     /// Commands follow plugins and the preset of a session.
     pub fn commands_changed(&mut self, cx: &App) {
         self.slash.commands = None;
@@ -261,15 +279,15 @@ impl Desktop {
         match result {
             Ok(list) => {
                 self.slash.commands = Some(list.as_array().cloned().unwrap_or_default());
-                if let Some(text) = waiting {
-                    self.submit(text, w, cx);
+                if let Some(sent) = waiting {
+                    self.submit(sent, w, cx);
                 }
             }
             Err(e) => {
-                // The composer may hold something else by now.
-                if let Some(text) = waiting {
-                    let text: String = text.trim().chars().take(500).collect();
-                    self.error = format!("无法读取指令列表，「{text}」未发送，请重试 · {e}");
+                if let Some(sent) = waiting {
+                    let line: String = sent.text.trim().chars().take(500).collect();
+                    let note = format!("无法读取指令列表，「{line}」未发送，请重试 · {e}");
+                    self.not_sent(sent, note, cx);
                 }
             }
         }
@@ -284,9 +302,10 @@ impl Desktop {
         self.slash.selected = 0;
         self.slash.scroll = ScrollHandle::new();
         let text = self.composer.read(cx).value();
-        if !text.starts_with('/') {
-            self.slash.closed = false;
-        } else if self.slash.commands.is_none() {
+        if self.slash.closed != text.as_ref() {
+            self.slash.closed.clear();
+        }
+        if text.starts_with('/') && self.slash.commands.is_none() {
             self.load_commands();
         }
     }
@@ -299,7 +318,7 @@ impl Desktop {
         let Some(commands) = &self.slash.commands else {
             return Vec::new();
         };
-        if self.slash.closed
+        if self.slash.closed == text.as_ref()
             || self.session.is_empty()
             || self.blocked()
             || query.contains(char::is_whitespace)
@@ -340,7 +359,7 @@ impl Desktop {
     }
     fn slash_close(&mut self, w: &Window, cx: &mut Context<Self>) {
         if !self.slash_entries(w, cx).is_empty() {
-            self.slash.closed = true;
+            self.slash.closed = self.composer.read(cx).value().to_string();
             cx.stop_propagation();
             cx.notify();
         }
@@ -359,64 +378,70 @@ impl Desktop {
         self.composer.update(cx, |input, cx| {
             // Inserting leaves the caret behind the text.
             input.set_value("", w, cx);
-            input.insert(text.clone(), w, cx);
+            input.insert(text, w, cx);
             input.focus(w, cx);
         });
         if run {
-            self.submit(text, w, cx);
+            self.send(w, cx);
         }
         cx.notify();
     }
     /// Send a message, or run the command it names.
-    pub fn submit(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        if !text.trim_start().starts_with('/') {
-            self.prompt(text);
-            return;
-        }
-        let Some(commands) = &self.slash.commands else {
-            self.slash.waiting = Some(text);
+    pub fn submit(&mut self, mut sent: Draft, w: &mut Window, cx: &mut Context<Self>) {
+        if sent.text.trim_start().starts_with('/') && self.slash.commands.is_none() {
+            self.slash.waiting = Some(sent);
             self.load_commands();
             return;
-        };
-        let file = self.attachments.contains_key(&self.session);
-        match route(commands, &text, file) {
-            Route::Message => self.prompt(text),
-            Route::Refused(reason) => self.error = reason,
+        }
+        let commands = self.slash.commands.as_deref().unwrap_or_default();
+        let mut route = route(commands, &sent.text, sent.file.is_some());
+        // The commands can change until it is sent again.
+        let command = route != Route::Message;
+        if *sent.command.get_or_insert(command) != command {
+            let reason = if command {
+                "现在有同名的指令，消息未发送。要执行指令，请先修改文字"
+            } else {
+                "当前会话没有这条指令，未发送。要作为消息发送，请先修改文字"
+            };
+            route = Route::Refused(reason.into());
+        }
+        match route {
+            Route::Message => self.prompt(sent, cx),
+            Route::Refused(reason) => self.not_sent(sent, reason, cx),
             Route::Access => {
-                self.clear_draft(&text, w, cx);
+                self.used_up(&self.session.clone(), &sent, w, cx);
                 self.panel(Panel::Permissions, cx);
             }
             Route::Export => {
-                self.clear_draft(&text, w, cx);
+                self.used_up(&self.session.clone(), &sent, w, cx);
                 self.pick_archive(cx);
             }
             Route::Run { line, input } => {
-                if !self.execute(&line, input.then(|| text.clone())) {
-                    self.offline("指令未发送，已保留草稿".into());
+                if !self.execute(&line, Some(sent.clone()), input) {
+                    self.not_taken(sent, "指令未发送，已保留草稿", cx);
                 } else if !input {
-                    self.clear_draft(&text, w, cx);
+                    self.used_up(&self.session.clone(), &sent, w, cx);
                 }
                 self.wheel.clear();
                 self.list.set_follow_mode(FollowMode::Tail);
             }
         }
     }
-    /// `draft` stays in the composer and holds it until the command ended.
-    fn execute(&mut self, line: &str, draft: Option<String>) -> bool {
+    /// `draft` is what the user wrote. With `input`, nothing else is sent until
+    /// the command ended.
+    fn execute(&mut self, line: &str, draft: Option<Draft>, input: bool) -> bool {
         let id = uuid::Uuid::new_v4().to_string();
         let args = json!({"agentId":self.session,"line":line,"submittedAttachments":[]});
-        let file = self
-            .attachments
-            .get(&self.session)
-            .filter(|_| draft.as_ref().is_some_and(|draft| !draft.is_empty()));
-        let sent = Sent {
-            session: self.session.clone(),
-            line: draft,
-            file: file.map(|file| file.id),
-        };
+        let file = draft.as_ref().and_then(|draft| draft.file.as_ref());
         let path = file.map(|file| file.path.clone());
         let started = self.start(id.clone(), "commands/execute", args, path);
         if started {
+            let session = self.session.clone();
+            let sent = Sent {
+                session,
+                draft,
+                input,
+            };
             self.slash.running.insert(id, sent);
         }
         started
@@ -434,15 +459,6 @@ impl Desktop {
             .as_ref()
             .is_some_and(|jobs| jobs.send(job).is_ok())
     }
-    /// Empty the composer, unless it holds something else than what was sent.
-    fn clear_draft(&mut self, sent: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let same = self.composer.read(cx).value().as_ref() == sent;
-        if same {
-            self.composer
-                .update(cx, |input, cx| input.set_value("", w, cx));
-        }
-        same
-    }
     /// The conversation shows what a command did. Here only its line is kept
     /// or cleared.
     pub fn command_done(
@@ -459,30 +475,23 @@ impl Desktop {
             Err(e) => Some(format!("无法确认指令结果，请查看会话记录 · {e}")),
             Ok(done) if done.is_null() => Some("当前会话没有这条指令".into()),
             // The line can be corrected, and the attachment is not used up.
-            // Without a line, only the conversation tells what went wrong.
-            Ok(done) if sent.line.is_some() && done["result"]["kind"] == "error" => {
+            // If it read nothing, only the conversation tells what went wrong.
+            Ok(done) if sent.input && done["result"]["kind"] == "error" => {
                 Some(s(&done["result"]["text"]).to_owned())
             }
             Ok(_) => None,
         };
-        let session = &sent.session;
-        let open = *session == self.session;
-        if let Some(problem) = problem {
-            if open {
-                self.error = problem;
+        let (session, draft, input) = (sent.session, sent.draft, sent.input);
+        if let Some(note) = problem {
+            if session == self.session {
+                self.error = note;
             }
             return;
         }
-        // Another file may have been attached since.
-        let attached = self.attachments.get(session).map(|file| file.id);
-        if sent.file.is_some() && attached == sent.file {
-            self.detach(session, w, cx);
-        }
-        if let Some(line) = sent.line {
-            let cleared = open && self.clear_draft(&line, w, cx);
-            if !cleared && self.drafts.get(session) == Some(&line) {
-                self.drafts.remove(session);
-            }
+        if let Some(sent) = draft
+            && input
+        {
+            self.used_up(&session, &sent, w, cx);
         }
     }
     fn pick_archive(&mut self, cx: &mut Context<Self>) {
@@ -604,8 +613,8 @@ impl Desktop {
             .text_color(rgb(BLUE))
             .child(icon("x").size(px(11.)).text_color(rgb(BLUE)))
             .on_click(cx.listener(|this, _, _, cx| {
-                // Nothing is sent in between, so it counts as a draft.
-                if !this.execute("/plan off", Some(String::new())) {
+                // Nothing is sent in between, as if it were typed.
+                if !this.execute("/plan off", None, true) {
                     this.error = "未连接 Harness，计划模式未关闭".into();
                 }
                 cx.notify();

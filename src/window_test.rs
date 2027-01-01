@@ -348,9 +348,9 @@ fn text_for_a_question_that_ended_is_kept() {
                 "wait":{"callId":"call","timed":false}}}),
         ));
         typed(&mut stage);
-        stage.act(|app, _, _| {
+        stage.act(|app, _, cx| {
             let jobs = app.jobs.take();
-            app.offline("测试".into());
+            app.offline("测试".into(), cx);
             (app.jobs, app.client) = (jobs, "window".into());
         });
         let went_on = rows["active"][0]["state"] == "continued";
@@ -374,9 +374,9 @@ fn an_early_start_stops_the_clock() {
     let waits = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks[0].wait.clone());
     assert_eq!(waits(&mut stage), Wait::Held);
     // A new connection asks again. The user is still at it.
-    stage.act(|app, _, _| {
+    stage.act(|app, _, cx| {
         let jobs = app.jobs.take();
-        app.offline("测试".into());
+        app.offline("测试".into(), cx);
         (app.jobs, app.client) = (jobs, "window".into());
     });
     stage.tell(question("f", "call", "?"));
@@ -401,9 +401,9 @@ fn a_draft_returns_to_its_own_question() {
     let (mut stage, jobs) = Stage::alone();
     stage.tell(question("e", "answered", "?"));
     stage.click("choice-1");
-    stage.act(|app, _, _| {
+    stage.act(|app, _, cx| {
         let jobs = app.jobs.take();
-        app.offline("测试".into());
+        app.offline("测试".into(), cx);
         (app.jobs, app.client) = (jobs, "window".into());
     });
     stage.tell(question("f", "other", "?"));
@@ -440,9 +440,9 @@ fn a_draft_is_not_given_to_a_question_that_looks_the_same() {
             stage.tell(ask(&format!("old-{i}"), *timeout));
             stage.act(|app, _, _| app.desk.asks[i].engage());
         }
-        stage.act(|app, _, _| {
+        stage.act(|app, _, cx| {
             let jobs = app.jobs.take();
-            app.offline("测试".into());
+            app.offline("测试".into(), cx);
             (app.jobs, app.client) = (jobs, "window".into());
         });
         stage.tell(ask("new", after));
@@ -1212,7 +1212,7 @@ fn unsaved_settings_survive_a_reconnect() {
     retype(&mut stage, "field-size", "2");
     stage.click("save-form");
     let (jobs, requests) = std::sync::mpsc::channel();
-    stage.act(|app, _, _| app.offline("测试".into()));
+    stage.act(|app, _, cx| app.offline("测试".into(), cx));
     stage.click("save-form");
     let message = |stage: &mut Stage| {
         let form = stage.act(|app, _, _| app.form.as_ref().unwrap().message.clone());
@@ -1230,9 +1230,9 @@ fn unsaved_settings_survive_a_reconnect() {
     assert_eq!(sent["ops"][0]["value"], 2);
     // The Harness did save, but the connection was lost before it could say
     // so. Only settings from the new connection can tell.
-    let jobs = stage.act(|app, _, _| {
+    let jobs = stage.act(|app, _, cx| {
         let jobs = app.jobs.clone();
-        app.offline("测试".into());
+        app.offline("测试".into(), cx);
         jobs
     });
     stage.act(|app, _, _| app.jobs = jobs);
@@ -1314,13 +1314,12 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
     };
     let attach = |stage: &mut Stage, name: &str| {
         stage.act(|app, _, _| {
-            let file = Attached::read(name.into());
-            app.attachments.insert(app.session.clone(), file);
+            app.attachment = Some(Attached::read(name.into()));
         });
     };
     let state = |stage: &mut Stage| {
         stage.act(|app, _, cx| {
-            let file = app.attachments.get(&app.session);
+            let file = app.attachment.as_ref();
             (
                 app.composer.read(cx).value().to_string(),
                 file.map(|file| file.path.display().to_string()),
@@ -1364,7 +1363,7 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
     }
     // Without a file, a line that was refused can be corrected as well. The
     // reason stays beside it when another command fails.
-    stage.act(|app, _, _| app.attachments.clear());
+    stage.act(|app, _, _| app.attachment = None);
     let compact = send(&mut stage, "/compact");
     let plan = send(&mut stage, "/plan fourth");
     done(&mut stage, &plan, failure());
@@ -1385,7 +1384,7 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
 }
 
 /// A plugin can add a command while the list is read. Its line must not
-/// reach the model, and nothing may be added to what was sent.
+/// reach the model.
 #[test]
 fn a_line_waits_for_the_current_commands() {
     let (mut stage, jobs) = Stage::alone();
@@ -1400,10 +1399,6 @@ fn a_line_waits_for_the_current_commands() {
             .count()
     };
     assert_eq!(reads(&jobs), 1);
-    stage.act(|app, w, cx| {
-        app.add_file(Attached::read("late.txt".into()), w, cx);
-        assert!(app.attachments.is_empty() && !app.error.is_empty());
-    });
     let changed = json!({"type":"emit","event":"commands/change","args":[]});
     stage.tell(Update::Interaction(changed));
     let before = json!([{"name":"compact"}]);
@@ -1417,6 +1412,16 @@ fn a_line_waits_for_the_current_commands() {
         (sent[0].0, &sent[0].1["line"]),
         ("commands/execute", &json!("/new x"))
     );
+    // Another session has its own.
+    enter(&mut stage, "other");
+    compose(&mut stage, "/new y");
+    stage.act(|app, w, cx| app.send(w, cx));
+    assert_eq!(reads(&jobs), 1);
+    stage.tell(Update::Response("commands/list", 1, Ok(json!([]))));
+    assert!(jobs.try_iter().any(|job| match job {
+        Job::Prompt(_, session, text, ..) => (&*session, &*text) == ("other", "/new y"),
+        _ => false,
+    }));
 }
 
 /// The user can go on with the next message while a line waits.
@@ -1460,6 +1465,415 @@ fn what_is_typed_after_a_waiting_line_stays() {
     stage.key("enter");
     assert_eq!(requests(&jobs)[0].1["line"], "/compact");
     assert_eq!(draft(&mut stage), "");
+}
+
+/// Text, file and error, as the user sees them.
+fn composed(stage: &mut Stage) -> (String, String, String) {
+    stage.act(|app, _, cx| {
+        let file = app.attachment.as_ref().map(Attached::name);
+        let text = app.composer.read(cx).value().to_string();
+        (text, file.unwrap_or_default(), app.error.clone())
+    })
+}
+fn compose(stage: &mut Stage, text: &str) {
+    let text = text.to_owned();
+    stage.act(|app, w, cx| {
+        app.composer
+            .update(cx, |input, cx| input.set_value(text, w, cx));
+    });
+}
+/// Open a session and get its content.
+fn enter(stage: &mut Stage, session: &str) {
+    let epoch = stage.act(|app, w, cx| {
+        app.select(session.into(), w, cx);
+        app.epoch
+    });
+    let state = json!({"asOf":0});
+    stage.tell(Update::Snapshot(epoch, Default::default(), state));
+}
+/// What is said about the draft that can be brought back.
+fn hint(stage: &mut Stage) -> String {
+    let hint = stage.act(|app, _, _| app.drafts.next(&app.session).unwrap().hint());
+    assert!(stage.shows(&format!("text {hint}")));
+    hint
+}
+/// Commands of the open session, all with room for a line.
+fn commands(stage: &mut Stage) {
+    let epoch = stage.act(|app, _, _| app.epoch);
+    let list = json!([{"name":"compact"},{"name":"goal","input":{"attachments":true}},
+        {"name":"note","input":{}}]);
+    stage.tell(Update::Response("commands/list", epoch, Ok(list)));
+}
+/// Commands that were sent, as request, session, line and file.
+fn executed(jobs: &Receiver<Job>) -> Vec<(String, String, String, String)> {
+    jobs.try_iter()
+        .filter_map(|job| match job {
+            Job::Long(id, "commands/execute", args, file) => {
+                let text = |key: &str| args[key].as_str().unwrap().to_owned();
+                let file = file.map(|file| file.display().to_string());
+                Some((id, text("agentId"), text("line"), file.unwrap_or_default()))
+            }
+            Job::Prompt(..) => panic!("a command was sent as a message"),
+            _ => None,
+        })
+        .collect()
+}
+const LINE: &str = "/goal edit original";
+
+/// A line is never sent from another session. It was not sent from its own
+/// one either, so it has to say so and wait there.
+#[test]
+fn a_line_that_waits_for_the_commands_stays_in_its_session() {
+    for next in ["next", "", LINE] {
+        let (mut stage, jobs) = Stage::alone();
+        compose(&mut stage, LINE);
+        stage.act(|app, w, cx| {
+            app.add_file(Attached::read("a.txt".into()), w, cx);
+            app.send(w, cx);
+            assert!(app.slash.routing());
+        });
+        compose(&mut stage, next);
+        enter(&mut stage, "other");
+        let list = json!([{"name":"goal","input":{"attachments":true}}]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+        commands(&mut stage);
+        assert!(executed(&jobs).is_empty());
+        let empty = (String::new(), String::new(), String::new());
+        assert_eq!(composed(&mut stage), empty, "this is another session");
+        assert!(!stage.shows("switch-draft"));
+        enter(&mut stage, "test");
+        if next != LINE {
+            let edit = (next.to_owned(), String::new(), String::new());
+            assert_eq!(composed(&mut stage), edit);
+            assert!(hint(&mut stage).contains("未发送"));
+            stage.click("switch-draft");
+        }
+        let (text, file, error) = composed(&mut stage);
+        assert_eq!((&*text, &*file), (LINE, "a.txt"));
+        assert!(error.contains("未发送"), "{error}");
+        // Only the user sends it.
+        commands(&mut stage);
+        assert!(executed(&jobs).is_empty());
+        stage.act(|app, w, cx| app.send(w, cx));
+        commands(&mut stage);
+        let sent = executed(&jobs);
+        let (id, session, line, file) = &sent[0];
+        assert_eq!((&**session, &**line, &**file), ("test", LINE, "a.txt"));
+        let done = Ok(json!({"result":{"kind":"success"}}));
+        stage.tell(Update::Long(id.clone(), "commands/execute", done));
+        assert_eq!(composed(&mut stage), empty);
+        // The next text is still there as well.
+        if next == "next" {
+            stage.click("switch-draft");
+            assert_eq!(composed(&mut stage).0, next);
+        }
+        assert!(!stage.shows("switch-draft"));
+    }
+}
+
+/// The same holds for everything else that can keep it from being sent.
+#[test]
+fn a_line_that_was_not_sent_can_be_found_again() {
+    let unread = |stage: &mut Stage| {
+        let failed = Err(anyhow::anyhow!("closed"));
+        stage.tell(Update::Response("commands/list", 0, failed));
+    };
+    let refused = |stage: &mut Stage| {
+        let list = json!([{"name":"goal","input":{}}]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+    };
+    let lost = |stage: &mut Stage| {
+        stage.act(|app, _, cx| app.offline("测试".into(), cx));
+    };
+    let closed = |stage: &mut Stage| {
+        stage.act(|app, _, _| app.jobs = Some(std::sync::mpsc::channel().0));
+        commands(stage);
+    };
+    type Way<'a> = (&'a str, &'a dyn Fn(&mut Stage));
+    let ways: [Way; 4] = [
+        ("「/goal edit original」未发送", &unread),
+        ("不接受附件", &refused),
+        ("未发送", &lost),
+        ("未发送", &closed),
+    ];
+    for (reason, fail) in ways {
+        for next in ["next", LINE] {
+            let (mut stage, jobs) = Stage::alone();
+            compose(&mut stage, LINE);
+            stage.act(|app, w, cx| {
+                app.add_file(Attached::read("a.txt".into()), w, cx);
+                app.send(w, cx);
+            });
+            compose(&mut stage, next);
+            fail(&mut stage);
+            assert!(executed(&jobs).is_empty());
+            let (text, file, error) = composed(&mut stage);
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(text, next);
+            if next != LINE {
+                assert_eq!(file, "", "it belongs to the other text");
+                stage.click("switch-draft");
+                assert_eq!(composed(&mut stage), (LINE.into(), "a.txt".into(), error));
+                stage.click("switch-draft");
+                let (text, file, error) = composed(&mut stage);
+                assert_eq!((&*text, &*file, &*error), (next, "", ""));
+            } else {
+                assert_eq!(file, "a.txt");
+                assert!(!stage.shows("switch-draft"));
+            }
+        }
+    }
+}
+
+/// Without a reply, the connection is lost and then there again.
+fn end(stage: &mut Stage, id: &str, result: Option<anyhow::Result<Value>>) {
+    if let Some(result) = result {
+        stage.tell(Update::Long(id.into(), "commands/execute", result));
+        return;
+    }
+    stage.act(|app, _, cx| {
+        app.url = "http://127.0.0.1:1/?token=a".into();
+        let jobs = app.jobs.take();
+        app.offline("测试".into(), cx);
+        app.jobs = jobs;
+    });
+    stage.tell(Update::Ready("http://127.0.0.1:1/?token=b".into()));
+    stage.act(|app, _, _| app.client = "window".into());
+}
+
+/// Send a line, with a file if it has a name. Returns the request.
+fn run(stage: &mut Stage, jobs: &Receiver<Job>, line: &str, file: &str) -> String {
+    compose(stage, line);
+    stage.act(|app, w, cx| {
+        if !file.is_empty() {
+            app.add_file(Attached::read(file.into()), w, cx);
+        }
+        app.send(w, cx);
+    });
+    let mut sent = executed(jobs);
+    assert_eq!(sent.len(), 1, "{line} was not sent");
+    sent.remove(0).0
+}
+
+/// A button writes nothing into the composer, and takes nothing out of it.
+#[test]
+fn a_button_leaves_the_composer_alone() {
+    for away in [false, true] {
+        for (reason, result) in [
+            ("timeout", Some(Err(anyhow::anyhow!("timeout")))),
+            ("", Some(Ok(json!({"result":{"kind":"success"}})))),
+            ("", None),
+        ] {
+            let (mut stage, jobs) = Stage::alone();
+            let planning = json!({"plan":{"active":true}});
+            stage.tell(Update::Projections(0, 11, planning));
+            compose(&mut stage, "/plan off");
+            stage.act(|app, w, cx| app.add_file(Attached::read("a.txt".into()), w, cx));
+            stage.click("plan-mode");
+            let (id, _, line, file) = executed(&jobs).remove(0);
+            assert_eq!((&*line, &*file), ("/plan off", ""));
+            if away {
+                enter(&mut stage, "other");
+            }
+            end(&mut stage, &id, result);
+            let error = composed(&mut stage).2;
+            if away {
+                assert_eq!(error, "", "this is another session");
+            } else {
+                assert!(error.contains(reason), "{error}");
+            }
+            enter(&mut stage, "test");
+            let draft = ("/plan off".into(), "a.txt".into(), String::new());
+            assert_eq!(composed(&mut stage), draft);
+            assert!(!stage.shows("switch-draft"));
+        }
+    }
+}
+
+/// The reply can come while another session is open.
+#[test]
+fn a_command_uses_up_its_line_in_its_own_session() {
+    for (next, file) in [(LINE, ""), ("next", ""), (LINE, "b.txt"), ("next", "b.txt")] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, LINE, "a.txt");
+        compose(&mut stage, next);
+        if !file.is_empty() {
+            stage.act(|app, w, cx| app.add_file(Attached::read(file.into()), w, cx));
+        }
+        let held = |stage: &mut Stage| stage.act(|app, _, _| app.blocked());
+        assert!(held(&mut stage));
+        enter(&mut stage, "other");
+        assert!(!held(&mut stage), "another session has to wait");
+        compose(&mut stage, LINE);
+        let done = Ok(json!({"result":{"kind":"success"}}));
+        end(&mut stage, &id, Some(done));
+        assert_eq!(composed(&mut stage).0, LINE, "this is another session");
+        enter(&mut stage, "test");
+        let left = if next == LINE { "" } else { next };
+        let left = (left.to_owned(), file.to_owned(), String::new());
+        assert_eq!(composed(&mut stage), left);
+        assert!(!stage.shows("switch-draft"));
+    }
+    // A bare command left the composer at once. The same text is a new line.
+    for away in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, "/compact", "");
+        assert_eq!(composed(&mut stage).0, "");
+        compose(&mut stage, "/compact");
+        if away {
+            enter(&mut stage, "other");
+        }
+        let done = Ok(json!({"result":{"kind":"success"}}));
+        end(&mut stage, &id, Some(done));
+        enter(&mut stage, "test");
+        assert_eq!(composed(&mut stage).0, "/compact");
+    }
+}
+
+/// Open the page on which a session starts, with all that it needs.
+fn home(stage: &mut Stage) {
+    enter(stage, "");
+    stage.act(|app, _, _| {
+        let workspace = json!({"type":"upsert","workspace":{"workspaceId":"w"}});
+        app.registry.apply(workspace);
+        app.registry.selected = "w".into();
+        app.default_model = "a/b".into();
+    });
+}
+fn send(stage: &mut Stage) {
+    stage.act(|app, w, cx| app.send(w, cx));
+}
+
+/// The first message creates its session. Its text and its file go there.
+#[test]
+fn the_first_message_moves_into_its_session() {
+    for text in ["hello", LINE] {
+        let (mut stage, jobs) = Stage::alone();
+        home(&mut stage);
+        compose(&mut stage, text);
+        stage.act(|app, w, cx| {
+            app.add_file(Attached::read("a.txt".into()), w, cx);
+            let chosen = app.switched;
+            app.send(w, cx);
+            app.file_read(Attached::read("late.txt".into()), chosen, w, cx);
+            app.error.clear();
+        });
+        assert_eq!(composed(&mut stage).1, "a.txt", "only this one is sent");
+        let created = Ok(json!({"sessionId":"new"}));
+        stage.tell(Update::Response("session/create", 1, created));
+        commands(&mut stage);
+        let sent = jobs.try_iter().find_map(|job| match job {
+            Job::Prompt(epoch, session, text, file, _) => {
+                let done = Update::Response("session/prompt", epoch, Ok(json!({})));
+                Some(((session, text, file), done))
+            }
+            Job::Long(id, method @ "commands/execute", args, file) => {
+                let text = |key: &str| args[key].as_str().unwrap().to_owned();
+                let done = Ok(json!({"result":{"kind":"success"}}));
+                let done = Update::Long(id, method, done);
+                Some(((text("agentId"), text("line"), file), done))
+            }
+            _ => None,
+        });
+        let (sent, done) = sent.unwrap();
+        assert_eq!(sent, ("new".into(), text.into(), Some("a.txt".into())));
+        let shown = (text.to_owned(), "a.txt".to_owned(), String::new());
+        assert_eq!(composed(&mut stage), shown, "it is not certain yet");
+        stage.tell(done);
+        assert_eq!(composed(&mut stage), Default::default());
+        enter(&mut stage, "");
+        assert_eq!(composed(&mut stage), Default::default());
+    }
+}
+
+/// So does what was typed since. It is complete, so Enter sends it and not the
+/// first name that fits.
+#[test]
+fn the_next_line_moves_into_the_session_as_it_is() {
+    let (mut stage, jobs) = Stage::alone();
+    home(&mut stage);
+    compose(&mut stage, LINE);
+    send(&mut stage);
+    compose(&mut stage, "/compact");
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    let created = Ok(json!({"sessionId":"new"}));
+    stage.tell(Update::Response("session/create", 1, created));
+    let epoch = stage.act(|app, _, _| app.epoch);
+    let state = json!({"asOf":0});
+    stage.tell(Update::Snapshot(epoch, Default::default(), state));
+    let list = json!([{"name":"compact-all"},{"name":"compact"},{"name":"goal","input":{}}]);
+    stage.tell(Update::Response("commands/list", epoch, Ok(list)));
+    let (id, session, line, _) = executed(&jobs).remove(0);
+    assert_eq!((&*session, &*line), ("new", LINE));
+    let done = Ok(json!({"result":{"kind":"success"}}));
+    end(&mut stage, &id, Some(done));
+    assert_eq!(composed(&mut stage).0, "/compact");
+    stage.key("enter");
+    assert_eq!(executed(&jobs).remove(0).2, "/compact");
+}
+
+/// The client handles these itself. Their lines are done at once.
+#[test]
+fn a_command_of_the_client_leaves_the_composer() {
+    for (id, line, panel) in [
+        (
+            "permission-presets",
+            "/permission",
+            crate::Panel::Permissions,
+        ),
+        ("session-log-export", "/export", crate::Panel::Chat),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        let list = json!([{"name":line[1..],"definitionId":format!("@deepseek-ai/dsh-{id}")}]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+        compose(&mut stage, line);
+        send(&mut stage);
+        assert_eq!(composed(&mut stage), Default::default());
+        assert!(stage.act(|app, _, _| app.panel == panel));
+        assert!(executed(&jobs).is_empty());
+    }
+}
+
+/// The menu helps to write a name. It leaves a line alone that is complete,
+/// and is back with the next change.
+#[test]
+fn the_menu_opens_for_what_is_typed() {
+    let (mut stage, _jobs) = Stage::alone();
+    commands(&mut stage);
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/co");
+    assert!(stage.shows("slash-compact"));
+    stage.key("escape");
+    assert!(!stage.shows("slash-compact"));
+    stage.write("m");
+    stage.key("backspace");
+    assert!(stage.shows("slash-compact"), "the user typed since");
+    stage.write("m");
+    // A draft goes on at its end.
+    enter(&mut stage, "other");
+    enter(&mut stage, "test");
+    commands(&mut stage);
+    assert!(!stage.shows("slash-compact"));
+    stage.write("p");
+    assert_eq!(composed(&mut stage).0, "/comp");
+    assert!(stage.shows("slash-compact"));
+    // A name that was picked is complete as well. This one takes no file.
+    stage.act(|app, w, cx| app.add_file(Attached::read("a.txt".into()), w, cx));
+    stage.key("enter");
+    let refused = composed(&mut stage);
+    assert_eq!((&*refused.0, &*refused.1), ("/compact", "a.txt"));
+    assert!(refused.2.contains("不接受附件"));
+    assert!(!stage.shows("slash-compact"));
+    enter(&mut stage, "other");
+    enter(&mut stage, "test");
+    assert_eq!(composed(&mut stage), refused, "the reason is gone");
+    // Without the file, the line is another one.
+    stage.act(|app, w, cx| app.detach(w, cx));
+    enter(&mut stage, "other");
+    enter(&mut stage, "test");
+    assert_eq!(composed(&mut stage).2, "");
 }
 
 /// Leaving plan mode puts a notice for the model into the queue.

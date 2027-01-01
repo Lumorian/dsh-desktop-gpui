@@ -700,8 +700,7 @@ impl Desktop {
             &self.permission
         };
         let disabled = self.blocked()
-            || (self.composer.read(cx).text().len() == 0
-                && !self.attachments.contains_key(&self.session));
+            || (self.composer.read(cx).text().len() == 0 && self.attachment.is_none());
         col()
             .w_full()
             .flex_shrink_0()
@@ -712,6 +711,31 @@ impl Desktop {
                 col()
                     .w_full()
                     .max_w(px(712.))
+                    .when_some(
+                        self.drafts.next(&self.session).filter(|_| !self.sending()),
+                        |x, draft| {
+                            let hint = draft.hint();
+                            x.child(
+                                row()
+                                    .gap_2()
+                                    .mb_1()
+                                    .child(
+                                        button("switch-draft", "refresh", "切换草稿")
+                                            .mark("switch-draft")
+                                            .text_color(rgb(BLUE))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.switch_draft(w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        small(hint.clone())
+                                            .mark(format!("text {hint}"))
+                                            .flex_1()
+                                            .min_w_0(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(home, |x| {
                         x.child(
                             row()
@@ -782,7 +806,7 @@ impl Desktop {
                                     spread_radius: px(0.),
                                 }])
                                 .p_2()
-                                .when_some(self.attachments.get(&self.session), |x, file| {
+                                .when_some(self.attachment.as_ref(), |x, file| {
                                     x.child(
                                         row()
                                             .bg(rgb(PAPER))
@@ -795,8 +819,7 @@ impl Desktop {
                                                     if this.pending.is_none()
                                                         && !this.slash.busy(&this.session)
                                                     {
-                                                        let session = this.session.clone();
-                                                        this.detach(&session, w, cx);
+                                                        this.detach(w, cx);
                                                         cx.notify();
                                                     }
                                                 }),
@@ -1247,11 +1270,13 @@ impl Desktop {
                         this.change_option(
                             "agentPresets/select",
                             json!({"agentId":this.session,"agentPreset":id}),
+                            cx,
                         );
                     } else {
                         this.change_option(
                             "permissionPresets/set",
                             json!({"request":{"sessionId":this.session,"preset":id}}),
+                            cx,
                         );
                     }
                     this.panel(Panel::Chat, cx);
@@ -1278,6 +1303,7 @@ impl Desktop {
                         json!({"request":{
                             "sessionId":this.session, "provider":provider, "model":model
                         }}),
+                        cx,
                     );
                 }
                 this.panel(Panel::Chat, cx);
