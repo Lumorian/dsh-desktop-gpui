@@ -2848,6 +2848,78 @@ fn the_menu_opens_for_what_is_typed() {
     assert_eq!(composed(&mut stage).2, "");
 }
 
+/// The commands can change while the menu is open. The keys go by what it
+/// shows, and the highlight stays on its command.
+#[test]
+fn the_highlighted_command_is_the_one_that_runs() {
+    let list = |stage: &mut Stage, names: &[&str]| {
+        let list = names.iter().map(|name| json!({"name":name}));
+        let list = Ok(list.collect());
+        stage.tell(Update::Response("commands/list", 0, list));
+    };
+    for (names, kept, next) in [
+        (&["compact"][..], "compact", "compact"),
+        (&["code", "compact"], "code", "compact"),
+        (&["code", "compact", "copy"], "copy", "code"),
+        (&["copy", "compact"], "copy", "compact"),
+    ] {
+        for moved in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            list(&mut stage, &["compact", "copy"]);
+            stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+            stage.write("/co");
+            stage.key("down");
+            assert!(stage.shows("highlight-copy"));
+            commands_changed(&mut stage);
+            list(&mut stage, names);
+            let mut expected = kept;
+            if moved {
+                stage.key("down");
+                expected = next;
+            }
+            for name in names {
+                let shown = stage.shows(&format!("highlight-{name}"));
+                assert_eq!(shown, *name == expected, "{name} of {names:?}");
+            }
+            stage.key("enter");
+            assert_eq!(executed(&jobs)[0].2, format!("/{expected}"));
+        }
+    }
+    // Entries move, also while the button is held.
+    let (mut stage, jobs) = Stage::alone();
+    list(&mut stage, &["compact", "copy"]);
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/co");
+    let at = stage.place("slash-copy").center();
+    stage.press_at(at);
+    list(&mut stage, &["code", "compact"]);
+    stage.release_at(at);
+    assert!(executed(&jobs).is_empty());
+    stage.click_at(at);
+    assert_eq!(executed(&jobs)[0].2, "/compact");
+    // A command can also take the place of a skill that has its name.
+    let (mut stage, jobs) = Stage::alone();
+    list(&mut stage, &[]);
+    let skills = json!({"skills":[{"name":"note","description":""}]});
+    stage.tell(Update::Response("skills/list", 0, Ok(skills)));
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/no");
+    let at = stage.place("slash-note").center();
+    stage.press_at(at);
+    list(&mut stage, &["note"]);
+    stage.release_at(at);
+    assert!(executed(&jobs).is_empty());
+    // For another text, the first one is the best.
+    let (mut stage, _jobs) = Stage::alone();
+    list(&mut stage, &["compact", "copy"]);
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/c");
+    stage.key("down");
+    assert!(stage.shows("highlight-copy"));
+    stage.write("o");
+    assert!(stage.shows("highlight-compact"));
+}
+
 /// A plugin can take its command away. Its line does not turn into a message
 /// by being sent again.
 #[test]

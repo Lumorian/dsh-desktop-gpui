@@ -195,7 +195,8 @@ pub struct Slash {
     loading: bool,
     /// The commands changed after the request that is still running.
     outdated: bool,
-    selected: usize,
+    /// The entry that the user moved to, by its name.
+    selected: Option<String>,
     /// The text whose menu stays closed. The user closed it, or this line is
     /// complete. With the next change, the menu opens again.
     pub closed: String,
@@ -329,7 +330,7 @@ impl Desktop {
     }
     pub fn slash_typed(&mut self, cx: &App) {
         self.slash.notice.clear();
-        self.slash.selected = 0;
+        self.slash.selected = None;
         self.slash.scroll = ScrollHandle::new();
         let text = self.composer.read(cx).value();
         if self.slash.closed != text.as_ref() {
@@ -376,13 +377,20 @@ impl Desktop {
             }))
             .children(self.slash_menu(w, cx))
     }
+    /// The entry that is highlighted, which Enter takes. The list can be read
+    /// again while it is open.
+    fn highlighted(&self, entries: &[Entry]) -> usize {
+        let named = |entry: &Entry| self.slash.selected.as_ref() == Some(&entry.name);
+        entries.iter().position(named).unwrap_or(0)
+    }
     fn slash_move(&mut self, by: isize, w: &Window, cx: &mut Context<Self>) {
-        let count = self.slash_entries(w, cx).len() as isize;
-        if count == 0 {
+        let entries = self.slash_entries(w, cx);
+        if entries.is_empty() {
             return;
         }
-        let next = (self.slash.selected as isize + by).rem_euclid(count) as usize;
-        self.slash.selected = next;
+        let at = self.highlighted(&entries) as isize + by;
+        let next = at.rem_euclid(entries.len() as isize) as usize;
+        self.slash.selected = Some(entries[next].name.clone());
         self.slash.scroll.scroll_to_item(next);
         cx.stop_propagation();
         cx.notify();
@@ -397,7 +405,7 @@ impl Desktop {
     /// Enter runs a command that reads nothing, Tab only completes its name.
     fn slash_pick(&mut self, run: bool, w: &mut Window, cx: &mut Context<Self>) {
         let entries = self.slash_entries(w, cx);
-        if let Some(entry) = entries.get(self.slash.selected).cloned() {
+        if let Some(entry) = entries.get(self.highlighted(&entries)).cloned() {
             cx.stop_propagation();
             self.slash_take(entry, run, w, cx);
         }
@@ -585,11 +593,12 @@ impl Desktop {
         if entries.is_empty() {
             return None;
         }
-        let selected = self.slash.selected.min(entries.len() - 1);
+        let selected = self.highlighted(&entries);
         let rows = entries.into_iter().enumerate().map(|(i, entry)| {
             let name = format!("/{}", entry.name);
+            let kind = if entry.skill { "skill" } else { "command" };
             row()
-                .id(("slash", i))
+                .id(SharedString::from(format!("{kind}-{}", entry.name)))
                 .mark(format!("slash-{}", entry.name))
                 .h(px(34.))
                 .flex_shrink_0()
@@ -597,7 +606,9 @@ impl Desktop {
                 .gap_2()
                 .rounded_md()
                 .cursor_pointer()
-                .when(i == selected, |x| x.bg(rgb(TINT)))
+                .when(i == selected, |x| {
+                    x.bg(rgb(TINT)).mark(format!("highlight-{}", entry.name))
+                })
                 .hover(|x| x.bg(rgb(PAPER)))
                 .child(icon(entry.icon).size(px(14.)).text_color(rgb(MUTED)))
                 .child(div().flex_shrink_0().text_size(px(13.)).child(name))
