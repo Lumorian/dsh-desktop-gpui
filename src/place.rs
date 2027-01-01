@@ -6,6 +6,7 @@ use std::{
     ffi::OsString,
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::SystemTime,
 };
 use uuid::Uuid;
@@ -44,12 +45,22 @@ impl Place {
                 folder.is_some_and(|path| self.folder.is_at(path)),
                 "所选文件夹已被移动或替换"
             );
-            let now = state(&self.path)?;
-            ensure!(
-                now.is_none() || now == self.before,
-                "选好位置后，同名文件有变化，没有覆盖"
-            );
-            self.folder.rename(&part, &self.name)?;
+            // Of two exports that replace one file, the second has to see that
+            // the first one did.
+            static NAMING: Mutex<()> = Mutex::new(());
+            let _naming = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+            let agreed = self.before.is_some() && state(&self.path)? == self.before;
+            let named = if agreed {
+                self.folder.rename(&part, &self.name)
+            } else {
+                self.folder.rename_new(&part, &self.name)
+            };
+            match named {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    bail!("选好位置后，同名文件有变化，没有覆盖")
+                }
+                named => named?,
+            }
             Ok(bytes)
         })();
         if saved.is_err() {
@@ -79,8 +90,20 @@ fn state(path: &Path) -> io::Result<Option<(u64, SystemTime, u64)>> {
 use unix::Folder;
 #[cfg(unix)]
 mod unix {
-    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
-    use std::{ffi::OsStr, fs::File, io, os::unix::fs::MetadataExt, path::Path};
+    use rustix::{
+        fs::{
+            AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat, renameat_with, statat,
+            unlinkat,
+        },
+        io::Errno,
+    };
+    use std::{
+        ffi::OsStr,
+        fs::File,
+        io::{self, ErrorKind},
+        os::unix::fs::MetadataExt,
+        path::Path,
+    };
 
     pub struct Folder(File);
     impl Folder {
@@ -108,15 +131,56 @@ mod unix {
         }
         /// A new file that nobody else can read, like the session that it is
         /// for.
-        pub fn create(&self, name: &str) -> io::Result<File> {
+        pub fn create(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-            Ok(openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+            Ok(openat(&self.0, name.as_ref(), flags, Mode::RUSR | Mode::WUSR)?.into())
         }
+        /// Replaces the file that has the name.
         pub fn rename(&self, from: &str, to: &OsStr) -> io::Result<()> {
             Ok(renameat(&self.0, from, &self.0, to)?)
         }
-        pub fn remove(&self, name: &str) -> io::Result<()> {
-            Ok(unlinkat(&self.0, name, AtFlags::empty())?)
+        /// Fails if there is a file of that name.
+        pub fn rename_new(&self, from: &str, to: &OsStr) -> io::Result<()> {
+            match renameat_with(&self.0, from, &self.0, to, RenameFlags::NOREPLACE) {
+                // Not every file system can do that. An empty file takes the
+                // name first, which fails as well if there is one.
+                Err(Errno::NOTSUP | Errno::INVAL | Errno::NOSYS) => {
+                    self.fill(&self.create(to)?, from, to)
+                }
+                done => Ok(done?),
+            }
+        }
+        /// Replaces the empty file that holds the name. Another program can
+        /// have written to it, or have put its own there.
+        pub fn fill(&self, own: &File, from: &str, to: &OsStr) -> io::Result<()> {
+            if !self.holds(own, to)? {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            let named = self.rename(from, to);
+            if named.is_err() {
+                self.free(own, to);
+            }
+            named
+        }
+        /// Removes the empty file, unless it is used by now.
+        pub fn free(&self, own: &File, name: &OsStr) {
+            if matches!(self.holds(own, name), Ok(true)) {
+                let _ = self.remove(name);
+            }
+        }
+        fn holds(&self, own: &File, name: &OsStr) -> io::Result<bool> {
+            let own = own.metadata()?;
+            let there = match statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => return Ok(false),
+                there => there?,
+            };
+            // The types differ between systems.
+            #[allow(clippy::unnecessary_cast)]
+            let there = (there.st_dev as u64, there.st_ino as u64);
+            Ok(own.len() == 0 && (own.dev(), own.ino()) == there)
+        }
+        pub fn remove(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+            Ok(unlinkat(&self.0, name.as_ref(), AtFlags::empty())?)
         }
     }
 }
@@ -158,6 +222,10 @@ mod windows {
         pub fn rename(&self, from: &str, to: &OsStr) -> io::Result<()> {
             fs::rename(self.path.join(from), self.path.join(to))
         }
+        pub fn rename_new(&self, from: &str, to: &OsStr) -> io::Result<()> {
+            let from = tempfile::TempPath::try_from_path(self.path.join(from))?;
+            Ok(from.persist_noclobber(self.path.join(to))?)
+        }
         pub fn remove(&self, name: &str) -> io::Result<()> {
             fs::remove_file(self.path.join(name))
         }
@@ -167,7 +235,7 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::Duration};
+    use std::{ffi::OsStr, fs, sync::Barrier, thread, time::Duration};
 
     /// A log that takes a while. Until it is there, others go on.
     struct Log<'a>(&'static [u8], &'a dyn Fn());
@@ -284,6 +352,92 @@ mod tests {
                 }
                 let text = kept.unwrap_or("log").to_owned();
                 assert_eq!(files(folder), [("log.zip".into(), text)]);
+            });
+        }
+    }
+    /// Each of them has found the place as it was chosen.
+    #[test]
+    fn one_of_several_exports_at_once_gets_the_name() {
+        const LOGS: [&[u8]; 8] = [b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7"];
+        for (round, before) in [None, Some("old")].into_iter().cycle().take(24).enumerate() {
+            with_folder(|folder| {
+                let file = folder.join("log.zip");
+                if let Some(text) = before {
+                    fs::write(&file, text).unwrap();
+                }
+                let places = LOGS.map(|_| Place::choose(file.clone()).unwrap());
+                let (read, wait) = (&Barrier::new(LOGS.len()), &places);
+                let saved = thread::scope(|scope| {
+                    let save = |at: usize| {
+                        let all = move || {
+                            read.wait();
+                        };
+                        scope.spawn(move || wait[at].save(&mut Log(LOGS[at], &all)))
+                    };
+                    let all: [_; 8] = std::array::from_fn(save);
+                    all.map(|one| one.join().unwrap())
+                });
+                let done: Vec<_> = (0..LOGS.len()).filter(|at| saved[*at].is_ok()).collect();
+                assert_eq!(done.len(), 1, "round {round}: {saved:?}");
+                let log = done[0].to_string();
+                assert_eq!(files(folder), [("log.zip".into(), log)]);
+            });
+        }
+    }
+    /// Whoever takes it between the last look and the end keeps it.
+    #[test]
+    fn a_new_name_replaces_nothing() {
+        with_folder(|path| {
+            let folder = Folder::open(path).unwrap();
+            fs::write(path.join("log.zip"), "of the user").unwrap();
+            drop(folder.create("part").unwrap());
+            let taken = folder.rename_new("part", OsStr::new("log.zip"));
+            assert_eq!(taken.unwrap_err().kind(), ErrorKind::AlreadyExists);
+            let _ = folder.remove("part");
+            assert_eq!(files(path), [("log.zip".into(), "of the user".into())]);
+        });
+    }
+    /// Where nothing can refuse to replace a file, an empty one takes the name.
+    /// It can be gone, or be the file of somebody else, when it is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_file_holds_the_name() {
+        const NAME: &str = "log.zip";
+        let replace = |path: &Path| {
+            fs::write(path.join("new"), "").unwrap();
+            fs::rename(path.join("new"), path.join(NAME)).unwrap();
+        };
+        let write = |path: &Path| fs::write(path.join(NAME), "theirs").unwrap();
+        let remove = |path: &Path| fs::remove_file(path.join(NAME)).unwrap();
+        let lose = |path: &Path| fs::remove_file(path.join("part")).unwrap();
+        let others: [&dyn Fn(&Path); 5] = [&|_| {}, &replace, &write, &remove, &lose];
+        let results = [
+            (Ok(()), Some("log")),
+            (Err(ErrorKind::AlreadyExists), Some("")),
+            (Err(ErrorKind::AlreadyExists), Some("theirs")),
+            (Err(ErrorKind::AlreadyExists), None),
+            (Err(ErrorKind::NotFound), None),
+        ];
+        let all = others.into_iter().zip(results);
+        for ((others, (result, left)), given_up) in
+            all.flat_map(|case| [(case, false), (case, true)])
+        {
+            with_folder(|path| {
+                let folder = Folder::open(path).unwrap();
+                fs::write(path.join("part"), "log").unwrap();
+                let own = folder.create(NAME).unwrap();
+                others(path);
+                let left = if given_up {
+                    folder.free(&own, OsStr::new(NAME));
+                    left.filter(|text| *text != "log")
+                } else {
+                    let filled = folder.fill(&own, "part", OsStr::new(NAME));
+                    assert_eq!(filled.map_err(|e| e.kind()), result);
+                    left
+                };
+                let _ = folder.remove("part");
+                let left = left.map(|text| (NAME.into(), text.into()));
+                assert_eq!(files(path), Vec::from_iter(left));
             });
         }
     }

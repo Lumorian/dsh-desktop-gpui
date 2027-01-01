@@ -1487,6 +1487,7 @@ dependencies = [
  "serde_json",
  "similar",
  "syntect",
+ "tempfile",
  "tungstenite",
  "two-face",
  "url",

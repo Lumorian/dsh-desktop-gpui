@@ -32,6 +32,10 @@ jiff = "1"
 # Files in a folder that stays the same one. GPUI uses the same crate.
 rustix = { version = "1.1", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# Rename a file without replacing another one.
+tempfile = "3"
+
 [dev-dependencies]
 # Draw real windows without a display in tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }
