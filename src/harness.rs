@@ -1234,7 +1234,13 @@ mod tests {
             let (api, target) = (api.clone(), target.clone());
             move || api.export("slow", &target)
         });
+        let started = std::time::Instant::now();
         while !folder.files().iter().any(|(_, text)| text == "AAAA") {
+            if slow.is_finished() {
+                panic!("the slow export has ended: {:?}", slow.join().unwrap());
+            }
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(20), "{:?}", folder.files());
             thread::sleep(Duration::from_millis(2));
         }
         api.export("quick", &target).unwrap();
@@ -1350,10 +1356,10 @@ mod tests {
         };
         result.unwrap();
         assert_eq!(subject, "request");
-        let upload = calls.recv().unwrap();
+        let upload = calls.try_recv().unwrap();
         assert_eq!(upload.0, "/api/fileUploads/upload");
         assert_eq!(upload.1["agentId"], "session");
-        let sent = calls.recv().unwrap().1;
+        let sent = calls.try_recv().unwrap().1;
         assert_eq!(sent["submittedAttachments"][0]["receiptId"], "receipt");
     }
     #[test]
