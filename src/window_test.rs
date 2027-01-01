@@ -2605,6 +2605,13 @@ fn send(stage: &mut Stage) {
 /// The first message creates its session. Its text and its file go there.
 #[test]
 fn the_first_message_moves_into_its_session() {
+    let submitted = |jobs: &Receiver<Job>| {
+        let submits = |job: &Job| {
+            let execute = matches!(job, Job::Long(_, "commands/execute", ..));
+            execute || matches!(job, Job::Begin(..) | Job::Prompt(..))
+        };
+        jobs.try_iter().filter(submits).collect::<Vec<_>>()
+    };
     for text in ["hello", LINE] {
         let (mut stage, jobs) = Stage::alone();
         home(&mut stage);
@@ -2617,31 +2624,36 @@ fn the_first_message_moves_into_its_session() {
             app.error.clear();
         });
         assert_eq!(composed(&mut stage).1, "a.txt", "only this one is sent");
+        assert!(matches!(submitted(&jobs)[..], [Job::Begin(..)]));
         let created = Ok(json!({"sessionId":"new"}));
         stage.tell(Update::Response("session/create", 1, created));
+        let mut sent = submitted(&jobs);
+        // Only a line waits for the commands of its session.
+        assert_eq!(sent.len(), usize::from(text != LINE));
         commands(&mut stage);
-        let sent = jobs.try_iter().find_map(|job| match job {
-            Job::Prompt(epoch, session, text, file, _) => {
-                let done = Update::Response("session/prompt", epoch, Ok(json!({})));
-                Some(((session, text, file), done))
+        sent.extend(submitted(&jobs));
+        let (session, line, file, done) = match (text, &sent[..]) {
+            ("hello", [Job::Prompt(epoch, session, line, file, _)]) => {
+                let done = Update::Response("session/prompt", *epoch, Ok(json!({})));
+                (&**session, &**line, file, done)
             }
-            Job::Long(id, method @ "commands/execute", args, file) => {
-                let text = |key: &str| args[key].as_str().unwrap().to_owned();
+            (LINE, [Job::Long(id, method @ "commands/execute", args, file)]) => {
+                let text = |key: &str| args[key].as_str().unwrap();
                 let done = Ok(json!({"result":{"kind":"success"}}));
-                let done = Update::Long(id, method, done);
-                Some(((text("agentId"), text("line"), file), done))
+                let done = Update::Long(id.clone(), method, done);
+                (text("agentId"), text("line"), file, done)
             }
-            _ => None,
-        });
-        let ((session, line, file), done) = sent.unwrap();
-        assert_eq!((&*session, &*line), ("new", text));
-        assert_eq!(file.unwrap().name(), "a.txt");
+            _ => panic!("{text} was not sent as what it is, and once"),
+        };
+        assert_eq!((session, line), ("new", text));
+        assert_eq!(file.as_ref().unwrap().name(), "a.txt");
         let shown = (text.to_owned(), "a.txt".to_owned(), String::new());
         assert_eq!(composed(&mut stage), shown, "it is not certain yet");
         stage.tell(done);
         assert_eq!(composed(&mut stage), Default::default());
         enter(&mut stage, "");
         assert_eq!(composed(&mut stage), Default::default());
+        assert!(submitted(&jobs).is_empty(), "it was sent twice");
     }
 }
 
