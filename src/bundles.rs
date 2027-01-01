@@ -33,6 +33,8 @@ pub struct Bundles {
     /// What the Harness is working on. Package changes run one at a time.
     busy: Option<String>,
     request: String,
+    /// What the running installation was asked for.
+    target: Value,
     outcome: Option<Outcome>,
 }
 
@@ -43,8 +45,8 @@ struct Outcome {
     output: String,
     /// Packages whose install scripts need permission.
     builds: Vec<String>,
-    /// The address whose installation this was.
-    spec: String,
+    /// What was to be installed, for another try.
+    target: Value,
 }
 impl Outcome {
     /// Words for a finished change, from what the Harness reports.
@@ -73,6 +75,7 @@ impl Outcome {
             ("incompatible-version", _) => "与当前 DSH 版本不兼容。",
             ("bundle-in-use", _) => "仍被其他配置使用。",
             ("unsupported-platform", _) => "不支持当前系统。",
+            ("unexpected-package", _) => "包名或版本与检查时不同，请重新检查。",
             (_, "network") => "无法连接插件源，请检查网络。",
             (_, "not-found" | "no-matching-version") => "未找到相关插件。",
             (_, "timeout") => "操作超时。",
@@ -91,7 +94,7 @@ impl Outcome {
             "applied" | "restart-required" | "overridden"
         );
         let diagnostic = s(&v["error"]["diagnostic"]);
-        let text = match s(&v["application"]) {
+        let mut text = match s(&v["application"]) {
             "applied" => format!("已{verb} {target}"),
             "restart-required" => format!("已保存 {target} 的更改，重启 DSH 后生效。"),
             "overridden" => format!("{target} 已保存，但被更高优先级的配置覆盖，当前未生效。"),
@@ -99,21 +102,62 @@ impl Outcome {
             _ if reason.is_empty() => format!("{verb}失败 · {diagnostic}"),
             _ => format!("{verb}失败 · {reason}"),
         };
+        // No option keeps the Harness from asking the next one it knows.
+        if let Some([_, .., used]) = v["registries"].as_array().map(Vec::as_slice) {
+            let used = used.as_str().unwrap_or("默认安装源");
+            let end = if text.ends_with('。') { "" } else { "。" };
+            text += &format!("{end}首选源不可用，已改用 {used}");
+        }
         Self {
-            text,
+            text: public(&text),
             failed,
-            output: s(&v["packageResult"]["output"]).trim().into(),
+            output: public(s(&v["packageResult"]["output"]).trim()),
             builds,
-            spec: String::new(),
+            target: Value::Null,
         }
     }
     fn failure(text: String) -> Self {
         Self {
-            text,
+            text: public(&text),
             failed: true,
             ..Self::default()
         }
     }
+}
+
+/// A text as it can be shown: its web addresses without a login. The Harness
+/// records them in the same way.
+fn public(text: &str) -> String {
+    let (mut shown, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("://") {
+        let (scheme, address) = rest.split_at(at + 3);
+        let before = scheme.to_ascii_lowercase();
+        let web = before.ends_with("http://") || before.ends_with("https://");
+        let mut parts = address.split(|c: char| c == '/' || c.is_whitespace());
+        let host = parts.next().filter(|_| web).unwrap_or("");
+        let login = host.rfind('@').map_or(0, |at| at + 1);
+        shown += scheme;
+        rest = &address[login..];
+    }
+    shown + rest
+}
+
+/// What to install: the version that the user saw. By then, the address can
+/// name another one. The registry that knew it is asked first.
+fn target(spec: &str, found: &Value) -> Value {
+    let (name, version) = (s(&found["name"]), s(&found["version"]));
+    let known = !name.is_empty() && !version.is_empty();
+    let mut target = json!({"spec":spec,"options":{"enabled":true,"registry":found["registry"]}});
+    match s(&found["kind"]) {
+        "registry" if known => target["spec"] = json!(format!("{name}@{version}")),
+        // A folder has just one version. The Harness undoes the installation
+        // if it is not this one.
+        "path" if known => {
+            target["options"]["expected"] = json!({"name":name,"version":version});
+        }
+        _ => (),
+    }
+    target
 }
 
 /// Whether a package belongs on the screen, and in which part of it.
@@ -169,6 +213,7 @@ impl Bundles {
             confirm: None,
             busy: None,
             request: String::new(),
+            target: Value::Null,
             outcome: None,
         }
     }
@@ -265,17 +310,19 @@ impl Desktop {
         self.bundle_job("正在检查…".into(), spec, "pluginManager/inspect", args);
         cx.notify();
     }
-    pub fn install(&mut self, spec: String, builds: Vec<String>, cx: &mut Context<Self>) {
+    pub fn install(&mut self, target: Value, builds: Vec<String>, cx: &mut Context<Self>) {
         // The running one needs its id to be cancelled.
         if self.bundles.busy.is_some() {
             return;
         }
         self.bundles.request = uuid::Uuid::new_v4().to_string();
-        let mut options = json!({"enabled":true,"requestId":self.bundles.request});
+        let mut args = target.clone();
+        args["options"]["requestId"] = json!(self.bundles.request);
         if !builds.is_empty() {
-            options["approvedBuilds"] = json!(builds);
+            args["options"]["approvedBuilds"] = json!(builds);
         }
-        let args = json!({"spec":spec,"options":options});
+        let spec = s(&target["spec"]).to_owned();
+        self.bundles.target = target;
         self.bundle_job(
             "插件安装中…".into(),
             spec,
@@ -330,7 +377,11 @@ impl Desktop {
                     Ok(change) => Outcome::read(change),
                     Err(e) => Outcome::failure(format!("无法确认结果，请刷新列表查看 · {e}")),
                 };
-                outcome.spec = subject.into();
+                outcome.target = self.bundles.target.take();
+                let changed = |change: &Value| change["error"]["code"] == "unexpected-package";
+                if result.as_ref().is_ok_and(changed) {
+                    self.bundles.inspection = None;
+                }
                 if !outcome.failed {
                     self.bundles.adding = false;
                     self.bundles.inspection = None;
@@ -475,13 +526,19 @@ impl Desktop {
             );
         }
         let outcome = self.bundles.outcome.as_ref()?;
-        let (builds, spec) = (outcome.builds.clone(), outcome.spec.clone());
+        let (builds, target) = (outcome.builds.clone(), outcome.target.clone());
         let output: Vec<_> = outcome.output.lines().rev().take(12).collect();
         Some(
             base(if outcome.failed { 0xffeeee } else { 0xeaf7ee })
                 .child(
                     row()
-                        .child(div().flex_1().min_w_0().child(outcome.text.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .mark(format!("text {}", outcome.text))
+                                .child(outcome.text.clone()),
+                        )
                         .child(button("close-outcome", "x", "").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.bundles.outcome = None;
@@ -503,7 +560,7 @@ impl Desktop {
                                     .border_1()
                                     .border_color(rgb(LINE_COLOR))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.install(spec.clone(), builds.clone(), cx);
+                                        this.install(target.clone(), builds.clone(), cx);
                                     })),
                             ),
                         )
@@ -562,14 +619,25 @@ impl Desktop {
                 "invalid-spec" => "无法识别这个包名或地址。",
                 _ => s(&found["reason"]),
             };
-            return card.child(small(reason.to_owned()).text_color(rgb(RED)));
+            let reason = public(reason);
+            return card.child(
+                small(reason.clone())
+                    .mark(format!("text {reason}"))
+                    .text_color(rgb(RED)),
+            );
         }
-        let version = s(&found["version"]);
+        let version = match (s(&found["version"]), s(&found["registry"])) {
+            ("", _) => String::new(),
+            (version, registry) if found["kind"] == "registry" && !registry.is_empty() => {
+                format!("v{version} · 首选源 {}", public(registry))
+            }
+            (version, _) => format!("v{version}"),
+        };
         let title = match s(&found["name"]) {
-            "" => spec.clone(),
+            "" => public(spec),
             name => name.to_owned(),
         };
-        let spec = spec.clone();
+        let target = target(spec, found);
         card.child(
             row()
                 .child(
@@ -578,9 +646,14 @@ impl Desktop {
                         .min_w_0()
                         .child(
                             row()
-                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .mark(format!("text {title}"))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(title),
+                                )
                                 .when(!version.is_empty(), |x| {
-                                    x.child(small(format!("v{version}")))
+                                    x.child(small(version.clone()).mark(format!("text {version}")))
                                 }),
                         )
                         .child(small(s(&found["description"]).to_owned()))
@@ -593,7 +666,7 @@ impl Desktop {
                         primary("apply", "check", "安装")
                             .mark("install-bundle")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.install(spec.clone(), Vec::new(), cx);
+                                this.install(target.clone(), Vec::new(), cx);
                             })),
                     )
                 }),
@@ -909,6 +982,58 @@ mod tests {
             json!({"application":"failed","error":{"code":"operation-error","diagnostic":"EIO"}}),
         );
         assert!(odd.text.ends_with("EIO"));
+        // The Harness can turn to another registry than that on the card.
+        let (first, second) = ("https://a.example/", "https://b.example/");
+        let from = |registries| {
+            read(
+                json!({"application":"applied","stage":"install","target":"a",
+                "registries":registries}),
+            )
+            .text
+        };
+        assert_eq!(from(json!([first])), "已安装 a");
+        for (used, name) in [(json!(second), second), (json!(null), "默认安装源")] {
+            let told = format!("已安装 a。首选源不可用，已改用 {name}");
+            assert_eq!(from(json!([first, used])), told);
+        }
+        let blocked = read(
+            json!({"application":"failed","stage":"install","pendingBuilds":["x@1"],
+            "packageResult":{"kind":"build-blocked"},"registries":[first, second]}),
+        );
+        assert!(blocked.text.ends_with(second), "{}", blocked.text);
+    }
+    /// Who may read a registry is part of its address, also in what pnpm says.
+    #[test]
+    fn a_login_in_an_address_is_not_shown() {
+        let (own, next) = ("https://me:secret@a.example/", "HTTPS://token@b.example");
+        let git = "git+https://me:p@ss@c.example/x.git";
+        let done = Outcome::read(
+            &json!({"application":"applied","stage":"install","target":git,
+            "registries":[own, next]}),
+        );
+        let told = "已安装 git+https://c.example/x.git。首选源不可用，已改用 HTTPS://b.example";
+        assert_eq!(done.text, told);
+        let pnpm = format!("GET {own}x: 401\nsee http://me@b.example, or a@b.example\n");
+        let failed = Outcome::read(
+            &json!({"application":"failed","stage":"install","target":"x",
+            "error":{"diagnostic":pnpm},"packageResult":{"output":pnpm}}),
+        );
+        let told = "GET https://a.example/x: 401\nsee http://b.example, or a@b.example";
+        assert!(failed.text.trim().ends_with(told), "{}", failed.text);
+        assert_eq!(failed.output, told);
+        assert_eq!(
+            Outcome::failure(format!("x {own}")).text,
+            "x https://a.example/"
+        );
+        // These name no login, or one without a secret.
+        for address in [
+            "x@1",
+            "github:a/x",
+            "ssh://git@a.example/x",
+            "http://a.example/@x/y",
+        ] {
+            assert_eq!(Outcome::failure(address.into()).text, address);
+        }
     }
     #[test]
     fn only_packages_a_user_can_manage_are_listed() {

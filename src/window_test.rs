@@ -844,6 +844,129 @@ fn plugins_with_one_title_can_be_told_apart() {
     assert_eq!(asked(&mut stage), [false, true, false]);
 }
 
+/// The address can name another package by the time it is installed. That of a
+/// registry is asked for by the version on screen, and a folder is checked.
+#[test]
+fn the_version_on_the_card_is_the_one_that_is_installed() {
+    const INSTALL: &str = "pluginManager/installBundle";
+    // It is needed there, and nobody else has to see it.
+    let registry = "https://me:secret@npm.example.com/";
+    let found = |kind: &str, rest: Value| {
+        let mut found = json!({"status":"accepted","kind":kind,"bundle":true,
+            "registry":registry,"name":"real","version":"1.2.3"});
+        found
+            .as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        found
+    };
+    let expected = json!({"name":"real","version":"1.2.3"});
+    let unknown = json!({"bundle":null,"name":null,"version":null});
+    for (typed, found, spec, expected) in [
+        (
+            "real@^1",
+            found("registry", json!({})),
+            "real@1.2.3",
+            Value::Null,
+        ),
+        ("/real", found("path", json!({})), "/real", expected),
+        (
+            "/real",
+            found("path", json!({"version":null})),
+            "/real",
+            Value::Null,
+        ),
+        (
+            "github:a/real",
+            found("git", unknown.clone()),
+            "github:a/real",
+            Value::Null,
+        ),
+        (
+            "git+https://me:secret@example.com/real",
+            found("git", unknown),
+            "git+https://me:secret@example.com/real",
+            Value::Null,
+        ),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        open_plugins(&mut stage);
+        stage.click("add-bundle");
+        stage.write(typed);
+        stage.click("inspect-spec");
+        plugins(&mut stage, (typed, "pluginManager/inspect", found));
+        let shown = stage.shows("text v1.2.3 · 首选源 https://npm.example.com/");
+        assert_eq!(shown, typed == "real@^1", "only a registry is a source");
+        let address = stage.shows("text git+https://example.com/real");
+        assert_eq!(address, typed.starts_with("git+"), "this is its title");
+        for approved in [Value::Null, json!(["dep@1"])] {
+            requests(&jobs);
+            let retry = !approved.is_null();
+            stage.click(if retry {
+                "approve-builds"
+            } else {
+                "install-bundle"
+            });
+            let (method, mut args) = requests(&jobs).remove(0);
+            assert_eq!(method, INSTALL);
+            args["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("requestId")
+                .unwrap();
+            let mut wanted = json!({"spec":spec,"options":{"enabled":true,"registry":registry}});
+            for (key, value) in [("expected", &expected), ("approvedBuilds", &approved)] {
+                if !value.is_null() {
+                    wanted["options"][key] = value.clone();
+                }
+            }
+            assert_eq!(args, wanted);
+            let blocked = json!({"application":"failed","stage":"install","target":typed,
+                "packageResult":{"kind":"build-blocked"},"pendingBuilds":["dep@1"]});
+            plugins(&mut stage, (spec, INSTALL, blocked));
+        }
+    }
+}
+
+/// What pnpm says about a registry can name who reads it.
+#[test]
+fn a_refusal_shows_no_login() {
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write("x");
+    stage.click("inspect-spec");
+    let why = json!({"status":"refused","problem":"unknown",
+        "reason":"GET https://me:secret@npm.example.com/x: 500"});
+    plugins(&mut stage, ("x", "pluginManager/inspect", why));
+    assert!(stage.shows("text GET https://npm.example.com/x: 500"));
+}
+
+/// What is no longer there has to be checked again.
+#[test]
+fn a_plugin_that_changed_is_checked_again() {
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write("/real");
+    let changed = "包名或版本与检查时不同，请重新检查。";
+    for (code, reason, again) in [
+        ("operation-error", "no space", false),
+        ("unexpected-package", changed, true),
+    ] {
+        stage.click("inspect-spec");
+        let found = json!({"status":"accepted","kind":"path","bundle":true,"registry":null,
+            "name":"real","version":"1.2.3"});
+        plugins(&mut stage, ("/real", "pluginManager/inspect", found));
+        stage.click("install-bundle");
+        let failed = json!({"application":"failed","stage":"install",
+            "error":{"code":code,"diagnostic":"no space"}});
+        plugins(&mut stage, ("/real", "pluginManager/installBundle", failed));
+        assert_eq!(stage.shows("install-bundle"), !again);
+        assert!(stage.shows(&format!("text 安装失败 · {reason}")), "{code}");
+    }
+}
+
 /// What is installed is what was checked and shown.
 #[test]
 fn the_plugin_on_the_card_is_the_one_that_is_installed() {
@@ -869,7 +992,8 @@ fn the_plugin_on_the_card_is_the_one_that_is_installed() {
     // The list stays on screen while the package is checked.
     stage.click("get-other");
     assert!(requests(&jobs).is_empty());
-    let found = json!({"status":"ready","name":"mine","version":"1","bundle":{}});
+    let found = json!({"status":"accepted","kind":"registry","bundle":true,
+        "registry":"https://registry.npmjs.org","name":"mine","version":"1"});
     plugins(&mut stage, ("mine", "pluginManager/inspect", found));
     let retyped = |stage: &mut Stage| {
         stage.act(|app, w, cx| {
@@ -879,13 +1003,16 @@ fn the_plugin_on_the_card_is_the_one_that_is_installed() {
     };
     retyped(&mut stage);
     let sent = installs(&mut stage, "install-bundle");
-    assert_eq!(sent, [(json!("mine"), Value::Null)]);
-    let blocked = json!({"application":"failed","stage":"install","target":"mine",
+    assert_eq!(sent, [(json!("mine@1"), Value::Null)]);
+    let blocked = json!({"application":"failed","stage":"install","target":"mine@1",
         "packageResult":{"kind":"build-blocked"},"pendingBuilds":["dep"]});
-    plugins(&mut stage, ("mine", "pluginManager/installBundle", blocked));
+    plugins(
+        &mut stage,
+        ("mine@1", "pluginManager/installBundle", blocked),
+    );
     retyped(&mut stage);
     let sent = installs(&mut stage, "approve-builds");
-    assert_eq!(sent, [(json!("mine"), json!(["dep"]))]);
+    assert_eq!(sent, [(json!("mine@1"), json!(["dep"]))]);
 }
 
 /// Without a connection nothing starts, so nothing may wait for a reply.
@@ -915,7 +1042,8 @@ fn plugins_change_one_at_a_time() {
     requests(&jobs);
     stage.act(|app, _, cx| app.change_bundle(cx));
     assert!(requests(&jobs).is_empty());
-    let found = json!({"status":"ready","name":"other","bundle":{}});
+    let found = json!({"status":"accepted","kind":"registry","bundle":true,
+        "registry":"https://registry.npmjs.org","name":"other","version":"2"});
     plugins(&mut stage, ("other@2", "pluginManager/inspect", found));
     stage.click("confirm-bundle");
     assert_eq!(requests(&jobs)[0].0, "pluginManager/setBundleEnabled");
@@ -924,8 +1052,8 @@ fn plugins_change_one_at_a_time() {
     open_plugins(&mut stage);
     requests(&jobs);
     stage.act(|app, _, cx| {
-        app.install("mine".into(), Vec::new(), cx);
-        app.install("mine".into(), Vec::new(), cx);
+        app.install(json!({"spec":"mine"}), Vec::new(), cx);
+        app.install(json!({"spec":"mine"}), Vec::new(), cx);
     });
     let sent = requests(&jobs);
     assert_eq!(sent.len(), 1);
