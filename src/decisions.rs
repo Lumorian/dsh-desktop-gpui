@@ -16,6 +16,10 @@ const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 }
 /// from another stream, and can be on a page of the history that is not loaded.
 const READING: Duration = Duration::from_secs(3);
 
+/// How long an answer that was taken can turn out to be late. That news and
+/// the reply to the answer come over two connections.
+const LATE: Duration = Duration::from_secs(60);
+
 /// What an approval shows of its call. A call can hold a whole file, so it is
 /// only read once.
 #[derive(Clone)]
@@ -37,8 +41,8 @@ pub struct Desk {
     request: Option<Request>,
     /// The approval whose call is not known, and whether it took too long.
     unread: Option<(String, bool, Task<()>)>,
-    /// The last question that this client answered.
-    answered: Option<Ask>,
+    /// Questions that this client answered, and when.
+    answered: Vec<(Instant, Ask)>,
     /// Calls of the open session whose question is not settled.
     listed: HashSet<String>,
     /// The approval that the user selected. The focus alone stays where it
@@ -377,11 +381,14 @@ impl Desktop {
         // The Harness withdraws a question from every client but the one whose
         // answer it took. An answer that came too late gets the same reply, in
         // front of this news or after it.
+        self.desk.answered.retain(|(at, _)| at.elapsed() < LATE);
         if answered {
-            self.desk.answered = at.map(|at| self.take_ask(at));
+            let done = at.map(|at| (Instant::now(), self.take_ask(at)));
+            self.desk.answered.extend(done);
         } else {
-            let same = |ask: &mut Ask| ask.event.as_deref() == Some(event);
-            let late = self.desk.answered.take_if(same);
+            let mut answered = self.desk.answered.iter();
+            let late = answered.position(|(_, ask)| ask.event.as_deref() == Some(event));
+            let late = late.map(|at| self.desk.answered.remove(at).1);
             if let Some(mut ask) = at.map(|at| self.take_ask(at)).or(late) {
                 // The session may go on without an answer, and lists that in a
                 // moment. Then the card returns with all that was chosen.
@@ -1239,6 +1246,7 @@ fn strip(label: &'static str, busy: bool) -> Div {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
+    use super::LATE;
     use crate::{
         harness::{Job, Update},
         screens::{Stage, record},
@@ -1387,6 +1395,38 @@ mod tests {
         blocked(&mut stage, "unread-call");
         stage.key("escape");
         assert_eq!(sent(&jobs), ["rejected"]);
+    }
+    /// Nobody waits forever for the news that an answer came too late.
+    #[test]
+    fn an_answer_is_settled_after_a_while() {
+        let (mut stage, _jobs) = Stage::alone();
+        let answer = |stage: &mut Stage, event: &str| {
+            stage.tell(Update::Interaction(
+                json!({"type":"waterfall","event":"user-questions/request","eventId":event,
+                "agentId":"test","request":{"questions":[{"id":"q","question":event}],
+                    "wait":{"callId":event}}}),
+            ));
+            stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+            let taken = Update::Answered("window".into(), event.into(), Ok(Value::Null));
+            stage.tell(taken);
+        };
+        let wait = |stage: &mut Stage| {
+            stage.act(|app, _, _| app.desk.answered.iter_mut().for_each(|(at, _)| *at -= LATE));
+        };
+        let kept = |stage: &mut Stage| stage.act(|app, _, _| app.desk.answered.len());
+        let ended = |stage: &mut Stage, event: &str| {
+            let ended = json!({"type":"cancel","eventId":event});
+            stage.tell(Update::Interaction(ended));
+            stage.act(|app, _, cx| app.composer.read(cx).value().to_string())
+        };
+        answer(&mut stage, "a");
+        wait(&mut stage);
+        answer(&mut stage, "b");
+        assert_eq!(kept(&mut stage), 1);
+        answer(&mut stage, "c");
+        wait(&mut stage);
+        assert_eq!(ended(&mut stage, "c"), "");
+        assert_eq!(kept(&mut stage), 0);
     }
     /// Some models write nothing at all for a tool that takes nothing. The
     /// reply of the model has the call before it starts.

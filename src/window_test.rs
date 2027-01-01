@@ -399,6 +399,33 @@ fn text_for_a_question_that_ended_is_kept() {
     }
 }
 
+/// The user can answer the next question before the Harness tells that the
+/// answer to the last one came too late.
+#[test]
+fn each_answer_can_be_too_late() {
+    for order in [["a", "b"], ["b", "a"]] {
+        let (mut stage, _jobs) = Stage::alone();
+        for event in ["a", "b"] {
+            stage.tell(question(event, event, event));
+            stage.click("answer-text");
+            stage.write("typed");
+            stage.click("submit-answer");
+            let taken = Update::Answered("window".into(), event.into(), Ok(Value::Null));
+            stage.tell(taken);
+        }
+        assert_eq!(composed(&mut stage), Default::default());
+        for event in [order, order].concat() {
+            let ended = json!({"type":"cancel","eventId":event});
+            stage.tell(Update::Interaction(ended));
+        }
+        assert_eq!(composed(&mut stage).0, format!("{}\ntyped", order[0]));
+        compose(&mut stage, "");
+        stage.click("switch-draft");
+        assert_eq!(composed(&mut stage).0, format!("{}\ntyped", order[1]));
+        assert!(!stage.shows("switch-draft"), "each one is kept once");
+    }
+}
+
 /// An answer can be started before the Harness says how long it waits.
 #[test]
 fn an_early_start_stops_the_clock() {
