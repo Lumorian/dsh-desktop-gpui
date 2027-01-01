@@ -2165,10 +2165,10 @@ fn run(stage: &mut Stage, jobs: &Receiver<Job>, line: &str, file: &str) -> Strin
     sent.remove(0).0
 }
 
-/// A command that reads nothing leaves the composer at once. When nobody
-/// knows whether it ran, its session still says so.
+/// A command that reads nothing leaves the composer at once. Its line comes
+/// back with the reason, as that of any other command.
 #[test]
-fn a_bare_command_is_found_again_unless_the_conversation_tells() {
+fn a_bare_command_that_failed_is_found_again() {
     for (at, (reason, _)) in failures().iter().enumerate() {
         let (mut stage, jobs) = Stage::alone();
         commands(&mut stage);
@@ -2178,10 +2178,6 @@ fn a_bare_command_is_found_again_unless_the_conversation_tells() {
         end(&mut stage, &id, failures()[at].1.take());
         enter(&mut stage, "test");
         assert_eq!(composed(&mut stage).0, "next");
-        if *reason == "refused" {
-            assert!(!stage.shows("switch-draft"));
-            continue;
-        }
         stage.click("switch-draft");
         let (text, _, error) = composed(&mut stage);
         assert_eq!(text, "/compact");

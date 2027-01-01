@@ -521,8 +521,7 @@ impl Desktop {
             Err(e) => Some(format!("无法确认指令结果，请查看会话记录 · {e}")),
             Ok(done) if done.is_null() => Some("当前会话没有这条指令".into()),
             // The line can be corrected, and the attachment is not used up.
-            // If it read nothing, only the conversation tells what went wrong.
-            Ok(done) if sent.input && done["result"]["kind"] == "error" => {
+            Ok(done) if done["result"]["kind"] == "error" => {
                 Some(s(&done["result"]["text"]).to_owned())
             }
             Ok(_) => None,
