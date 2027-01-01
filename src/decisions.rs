@@ -1337,7 +1337,10 @@ mod tests {
                 stage.act(|app, w, cx| app.select(session.into(), w, cx));
             }
         };
-        for (next, late) in [("b", false), ("c", true)] {
+        // It arrives in time or late, and is allowed at once or after its
+        // history was read again, with the button or the key.
+        for case in 0..8 {
+            let [late, reread, key] = [1, 2, 4].map(|bit| case & bit > 0);
             blocked(&mut stage, "laying-out");
             if late {
                 wait(&mut stage);
@@ -1347,19 +1350,20 @@ mod tests {
             assert!(stage.shows("full-request") && stage.shows("approval-lines"));
             assert!(!stage.shows("laying-out") && !stage.shows("unread-call"));
             assert!(stage.shows(BOTH) && !stage.shows(DENY));
-            // The same one, while its history is read again.
-            again(&mut stage);
-            blocked(&mut stage, "laying-out");
-            arrives(&mut stage);
-            if late {
+            if reread {
+                again(&mut stage);
+                blocked(&mut stage, "laying-out");
+                arrives(&mut stage);
+            }
+            if key {
                 stage.key("enter");
             } else {
                 stage.click("allow");
             }
-            assert_eq!(sent(&jobs), ["allowed-once"]);
+            assert_eq!(sent(&jobs), ["allowed-once"], "case {case}");
             stage.act(|app, _, _| app.approvals.items.clear());
             again(&mut stage);
-            stage.tell(approval(next));
+            stage.tell(approval(&format!("after {case}")));
         }
         // It can be refused at any time.
         wait(&mut stage);
