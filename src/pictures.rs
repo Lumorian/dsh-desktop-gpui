@@ -282,8 +282,9 @@ impl Desktop {
             w.defer(cx, move |w, cx| release(old, w, cx));
         }
     }
-    /// Forget the attachment in the composer.
+    /// Forget the attachment in the composer, and what is still read for it.
     pub fn detach(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.choice += 1;
         if let Some(file) = self.attachment.take() {
             file.release(w, cx);
         }

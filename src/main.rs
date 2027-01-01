@@ -155,6 +155,8 @@ struct Desktop {
     failed: Draft,
     /// How often the draft in the composer was sent or exchanged.
     switched: usize,
+    /// How often a file was chosen for the draft, or taken out of it.
+    choice: usize,
     /// The message that is on its way.
     pending: Option<Draft>,
     loaded: bool,
@@ -338,6 +340,7 @@ impl Desktop {
             attachment: None,
             failed: Draft::default(),
             switched: 0,
+            choice: 0,
             pending: None,
             loaded: false,
             loading_page: false,
@@ -498,31 +501,53 @@ impl Desktop {
             if let Ok(Ok(Some(paths))) = path.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let file = cx
-                    .background_spawn(async move { pictures::Attached::read(path) })
-                    .await;
                 let _ = view.update_in(cx, |this, w, cx| {
-                    if this.epoch == epoch {
-                        this.file_read(file, switched, w, cx);
-                    }
+                    this.file_chosen(path, epoch, switched, w, cx);
                 });
             }
         })
         .detach();
     }
-    /// A chosen file is there. It is only for the draft that it was chosen for.
-    fn file_read(
+    /// Read a file that was chosen for a draft. It takes a while, in which
+    /// another one can be chosen.
+    fn file_chosen(
         &mut self,
-        file: pictures::Attached,
+        path: std::path::PathBuf,
+        epoch: u64,
         switched: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.switched == switched {
-            self.add_file(file, w, cx);
-        } else {
+            self.choice += 1;
+        }
+        let choice = self.choice;
+        let file = cx.background_spawn(async move { pictures::Attached::read(path) });
+        cx.spawn_in(w, async move |view, cx| {
+            let file = file.await;
+            let _ = view.update_in(cx, |this, w, cx| {
+                if this.epoch == epoch {
+                    this.file_read(file, switched, choice, w, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    /// A chosen file is there. It is only for the draft that it was chosen
+    /// for, and only as long as it is the last choice.
+    fn file_read(
+        &mut self,
+        file: pictures::Attached,
+        switched: usize,
+        choice: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.switched != switched {
             self.error = format!("原来的草稿已发送或切换，没有添加「{}」", file.name());
             cx.notify();
+        } else if self.choice == choice {
+            self.add_file(file, w, cx);
         }
     }
     /// Take a file along with the next message.

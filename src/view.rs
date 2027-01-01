@@ -814,16 +814,18 @@ impl Desktop {
                                             .pl_2()
                                             .child(self.attached(file, cx))
                                             .child(fill().truncate().child(file.name()))
-                                            .child(button("remove-file", "close", "").on_click(
-                                                cx.listener(|this, _, w, cx| {
-                                                    if this.pending.is_none()
-                                                        && !this.slash.busy(&this.session)
-                                                    {
-                                                        this.detach(w, cx);
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )),
+                                            .child(
+                                                button("remove-file", "close", "")
+                                                    .mark("remove-file")
+                                                    .on_click(cx.listener(|this, _, w, cx| {
+                                                        if this.pending.is_none()
+                                                            && !this.slash.busy(&this.session)
+                                                        {
+                                                            this.detach(w, cx);
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            ),
                                     )
                                 })
                                 .child(
