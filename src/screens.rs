@@ -197,6 +197,15 @@ impl Stage {
         assert!(self.shows(name), "{name} is not on screen");
         view::MARKS.with_borrow(|marks| marks[name])
     }
+    /// Fail unless each text can be read above this button.
+    pub fn above(&mut self, button: &str, texts: &[&str]) {
+        let button = self.place(button);
+        for text in texts {
+            let shown = self.place(&format!("text {text}"));
+            let inside = shown.top() >= px(0.) && shown.bottom() <= button.top();
+            assert!(inside && shown.size.height > px(0.), "{text}: {shown:?}");
+        }
+    }
     /// Click the middle of an element drawn with `mark()`.
     pub fn click(&mut self, name: &str) {
         view::MARKS.with_borrow_mut(HashMap::clear);

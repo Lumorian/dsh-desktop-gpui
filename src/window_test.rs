@@ -1109,14 +1109,19 @@ fn the_plugin_on_the_card_is_the_one_that_is_installed() {
     let sent = installs(&mut stage, "install-bundle");
     assert_eq!(sent, [(json!("mine@1"), Value::Null)]);
     let blocked = json!({"application":"failed","stage":"install","target":"mine@1",
-        "packageResult":{"kind":"build-blocked"},"pendingBuilds":["dep"]});
+        "packageResult":{"kind":"build-blocked"},"pendingBuilds":["dep@1","@a/b@2"]});
     plugins(
         &mut stage,
         ("mine@1", "pluginManager/installBundle", blocked),
     );
     retyped(&mut stage);
+    // The scripts that are allowed are those on screen, and the user knows
+    // what they can do.
+    let risk = "允许后，脚本会以你的权限在本机运行，授权保存在当前 profile，\
+                之后不再询问。只在信任这些包时允许。";
+    stage.above("approve-builds", &["dep@1", "@a/b@2", risk]);
     let sent = installs(&mut stage, "approve-builds");
-    assert_eq!(sent, [(json!("mine@1"), json!(["dep"]))]);
+    assert_eq!(sent, [(json!("mine@1"), json!(["dep@1", "@a/b@2"]))]);
 }
 
 /// Without a connection nothing starts, so nothing may wait for a reply.

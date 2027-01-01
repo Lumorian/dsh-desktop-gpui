@@ -547,12 +547,15 @@ impl Desktop {
                         ))),
                 )
                 .when(!builds.is_empty(), |x| {
+                    let risk = "允许后，脚本会以你的权限在本机运行，授权保存在当前 profile，之后不再询问。\
+                                只在信任这些包时允许。";
                     x.child("以下包声明了安装脚本，pnpm 默认不运行：")
-                        .child(div().font_family(chat::mono(cx)).child(builds.join("\n")))
-                        .child(small(
-                            "允许后，脚本会以你的权限在本机运行，授权保存在当前 profile，之后不再询问。\
-                             只在信任这些包时允许。",
+                        .child(col().font_family(chat::mono(cx)).children(
+                            builds
+                                .iter()
+                                .map(|name| div().mark(format!("text {name}")).child(name.clone())),
                         ))
+                        .child(small(risk).mark(format!("text {risk}")))
                         .child(
                             row().child(
                                 button("approve-builds", "check", "允许这些脚本并重试")

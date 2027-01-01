@@ -630,17 +630,19 @@ impl Desktop {
             })
             .children(face.notes.into_iter().map(|note| {
                 div()
+                    .mark(format!("text {note}"))
                     .text_xs()
                     .line_height(px(18.))
                     .text_color(rgb(MUTED))
                     .child(note)
             }))
             .when(!face.builds.is_empty(), |x| {
+                let names = face.builds.into_iter();
                 x.child(
-                    div()
+                    col()
                         .font_family(chat::mono(cx))
                         .text_xs()
-                        .child(face.builds.join("\n")),
+                        .children(names.map(|name| div().mark(format!("text {name}")).child(name))),
                 )
             })
             .children(face.problems.into_iter().map(|problem| {
@@ -924,6 +926,34 @@ mod tests {
             asked();
             stage.tell(Update::Interaction(changed));
             assert!(asked().is_empty());
+        }
+        /// The scripts are on screen when the user allows them, and so is what
+        /// they can do. The Harness kept their names with the card, and allows
+        /// no others.
+        #[test]
+        fn scripts_are_allowed_where_they_are_named() {
+            let (mut stage, jobs) = Stage::alone();
+            reply(&mut stage);
+            let data = json!({"pendingBuilds":["native@1","@a/b@2"]});
+            let decision = json!({"cardId":"m","phase":"failed","data":data});
+            let proposals = json!({"m":super::plugin()});
+            let cards = json!({"proposals":proposals,"decisions":{"m":decision}});
+            stage.tell(Update::Projections(0, 0, json!({"actionCards":cards})));
+            let method = "pluginRecommendations/describe";
+            let found = json!({"status":"installable","title":"邮箱","description":"收发"});
+            let asked = sent(&jobs, method).remove(0);
+            stage.tell(Update::Long(asked, method, Ok(found)));
+            stage.act(|app, _, _| app.list.scroll_to_end());
+            let risk = "以下包声明了安装脚本。允许后，脚本会以你的权限在本机运行，\
+                        之后不再询问。只在信任这些包时允许。";
+            stage.above("card-approve", &["native@1", "@a/b@2", risk]);
+            stage.click("card-approve");
+            let acts = jobs.try_iter().filter_map(|job| match job {
+                Job::Long(_, ACT, args, _) => Some(args),
+                _ => None,
+            });
+            let approved = json!({"agentId":"test","cardId":"m","verb":"approve"});
+            assert_eq!(acts.collect::<Vec<_>>(), [approved]);
         }
         /// The Harness takes one card of a message.
         #[test]
