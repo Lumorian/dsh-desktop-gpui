@@ -3865,6 +3865,133 @@ fn a_name_means_what_was_picked_in_its_own_draft() {
     }
 }
 
+/// Another plugin can take a name while its line is written. What follows the
+/// name is not for that one, until the user writes or picks the name again.
+#[test]
+fn a_line_goes_only_to_what_its_name_stood_for() {
+    type Lists = (Value, Value);
+    let command = |id: &str, about: &str| -> Lists {
+        let mut command = json!({"name":"note","description":about,"input":{}});
+        if !id.is_empty() {
+            command["definitionId"] = json!(id);
+        }
+        (json!([command]), Value::Null)
+    };
+    let skill = |path: &str, about: &str| -> Lists {
+        let skill = json!({"name":"note","path":path,"description":about});
+        (json!([]), json!([skill]))
+    };
+    let nothing = (json!([]), json!([]));
+    let cases = [
+        (
+            command("a", "x"),
+            command("b", "x"),
+            "不再是写下时的那条指令",
+        ),
+        (command("", "x"), command("", "y"), "不再是写下时的那条指令"),
+        (
+            command("", "x"),
+            command("a", "x"),
+            "不再是写下时的那条指令",
+        ),
+        (skill("a", "x"), skill("b", "x"), "不再是写下时的那个技能"),
+        (skill("a", "x"), nothing.clone(), "不再是写下时的那个技能"),
+        (nothing.clone(), command("a", "x"), "现在有同名的指令"),
+        // It only says something else about itself.
+        (command("a", "x"), command("a", "y"), ""),
+        (skill("a", "x"), skill("a", "y"), ""),
+    ];
+    let list = |stage: &mut Stage, (commands, skills): &Lists| {
+        let epoch = stage.act(|app, _, _| app.epoch);
+        let list = Ok(commands.clone());
+        stage.tell(Update::Response("commands/list", epoch, list));
+        let list = match skills {
+            Value::Null => Err(anyhow::anyhow!("no skills in this session")),
+            _ => Ok(json!({"skills":skills})),
+        };
+        stage.tell(Update::Response("skills/list", epoch, list));
+    };
+    let sent = |jobs: &Receiver<Job>| {
+        let line =
+            |job: &Job| matches!(job, Job::Prompt(..) | Job::Long(_, "commands/execute", ..));
+        jobs.try_iter().find(line)
+    };
+    for (before, after, reason) in &cases {
+        for way in ["", "picked", "early", "away", "failed"] {
+            if way == "picked" && *before == nothing {
+                continue;
+            }
+            let case = format!("{before:?} {after:?} {way}");
+            let (mut stage, jobs) = Stage::alone();
+            if way != "early" {
+                list(&mut stage, before);
+            }
+            stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+            if way == "picked" {
+                stage.write("/no");
+                stage.key("enter");
+                stage.write("example");
+            } else {
+                stage.write("/note example");
+            }
+            if way == "early" {
+                list(&mut stage, before);
+            }
+            if matches!(way, "early" | "away") {
+                enter(&mut stage, "other");
+                enter(&mut stage, "test");
+            } else if way == "failed" {
+                send(&mut stage);
+                match sent(&jobs).unwrap() {
+                    Job::Long(id, ..) => {
+                        end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+                    }
+                    _ => reply(&mut stage, false),
+                }
+            }
+            commands_changed(&mut stage);
+            list(&mut stage, after);
+            send(&mut stage);
+            assert_eq!(sent(&jobs).is_some(), reason.is_empty(), "{case}");
+            if reason.is_empty() {
+                continue;
+            }
+            let (text, _, error) = composed(&mut stage);
+            assert_eq!(text, "/note example");
+            assert!(error.contains(reason), "{case}: {error}");
+            // What follows the name stays.
+            stage.act(|app, w, cx| {
+                app.composer.update(cx, |input, cx| {
+                    input.set_selected_range(1..5, cx);
+                    input.focus(w, cx);
+                });
+            });
+            stage.write("note");
+            assert_eq!(composed(&mut stage).0, "/note example");
+            send(&mut stage);
+            assert!(sent(&jobs).is_some(), "{case}");
+        }
+    }
+    // A command that reads nothing does not run with text behind it. This is
+    // a message, whatever has the name.
+    let (mut stage, jobs) = Stage::alone();
+    let bare = |id: &str| (json!([{"name":"note","definitionId":id}]), Value::Null);
+    list(&mut stage, &bare("a"));
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/note example");
+    list(&mut stage, &bare("b"));
+    send(&mut stage);
+    assert_eq!(messages(&jobs)[0].0, "/note example");
+    // What was picked says nothing about another name.
+    let (mut stage, jobs) = Stage::alone();
+    list(&mut stage, &skill("a", "x"));
+    pick_note(&mut stage);
+    commands(&mut stage);
+    compose(&mut stage, LINE);
+    send(&mut stage);
+    assert_eq!(executed(&jobs)[0].2, LINE);
+}
+
 /// A plugin can also add a command with that name. A message is not run by
 /// being sent again.
 #[test]
@@ -3884,7 +4011,13 @@ fn a_message_is_not_run_when_it_is_sent_again() {
         assert_eq!(text, LINE);
         assert!(error.contains("消息未发送"), "{error}");
     }
+    // Only when the name is written again, it is that of the command.
     compose(&mut stage, "/goal more");
+    send(&mut stage);
+    assert!(executed(&jobs).is_empty());
+    compose(&mut stage, "");
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("/goal more");
     send(&mut stage);
     assert_eq!(executed(&jobs).remove(0).2, "/goal more");
 }

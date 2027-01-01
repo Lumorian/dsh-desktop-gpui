@@ -67,8 +67,29 @@ fn split(text: &str) -> Option<(&str, &str)> {
     let line = text.trim().strip_prefix('/')?;
     Some(line.split_at(line.find(char::is_whitespace).unwrap_or(line.len())))
 }
-pub fn name(text: &str) -> Option<&str> {
+fn name(text: &str) -> Option<&str> {
     split(text).map(|(name, _)| name)
+}
+
+/// What a name after the slash stands for. Another plugin can take the name
+/// while its line is written, and the line is not for that one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meaning {
+    pub name: String,
+    pub what: What,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum What {
+    /// Nothing has this name, so the line is a message like any other.
+    Text,
+    Command(String),
+    Skill(String),
+}
+/// Tells a command or a skill from another one of its name. Not every plugin
+/// gives its command an id. Then all that is told about it counts.
+fn definition(listed: &Value) -> String {
+    let id = listed["definitionId"].as_str().or(listed["path"].as_str());
+    id.map_or_else(|| listed.to_string(), str::to_owned)
 }
 
 #[derive(Debug, PartialEq)]
@@ -119,8 +140,22 @@ pub struct Entry {
     text: String,
     icon: &'static str,
     skill: bool,
+    definition: String,
     /// Picking it leaves room for what the command reads.
     input: bool,
+}
+impl Entry {
+    fn meaning(&self) -> Meaning {
+        let kind = if self.skill {
+            What::Skill
+        } else {
+            What::Command
+        };
+        Meaning {
+            name: self.name.clone(),
+            what: kind(self.definition.clone()),
+        }
+    }
 }
 /// Entries for the text after the slash, commands before skills.
 pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> {
@@ -146,6 +181,7 @@ pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> 
                 .into(),
             icon: face.map_or("terminal", |(_, face)| face.4),
             skill: false,
+            definition: definition(command),
             input: command["input"].is_object(),
         };
         // Plugins follow the first-party commands in catalog order.
@@ -169,6 +205,7 @@ pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> 
             text: format!("{private}{}", s(&skill["description"])),
             icon: "sparkles",
             skill: true,
+            definition: definition(skill),
             input: true,
         };
         found.push((2, base + at, entry));
@@ -193,7 +230,10 @@ struct Sent {
 pub struct Slash {
     /// Commands of the open session. `None` until they are known.
     commands: Option<Vec<Value>>,
-    skills: Vec<Value>,
+    skills: Option<Vec<Value>>,
+    /// What the name in the composer stands for. It stays that until the user
+    /// writes the name again, or picks another one.
+    pub meant: Option<Meaning>,
     loading: bool,
     /// The commands changed after the request that is still running.
     outdated: bool,
@@ -236,10 +276,54 @@ impl Slash {
         }
         self.commands = Some(list);
     }
-    /// Whether a text was a command of the session at some time.
+    fn seen(&self, session: &str) -> &[Value] {
+        self.seen.get(session).map_or(&[], Vec::as_slice)
+    }
+    /// What the name in a text stands for at the moment, as far as that is
+    /// known. A skill with the name of a command that was taken away is only
+    /// meant when it is picked.
+    fn find(&self, session: &str, text: &str) -> Option<Meaning> {
+        let name = name(text)?;
+        let what = if let Some(command) = find(self.commands.as_ref()?, name) {
+            What::Command(definition(command))
+        } else if find(self.seen(session), name).is_some() {
+            return None;
+        } else {
+            let mut skills = self.skills.iter().flatten();
+            let skill = skills.find(|skill| skill["name"] == name);
+            skill.map_or(What::Text, |skill| What::Skill(definition(skill)))
+        };
+        let name = name.into();
+        Some(Meaning { name, what })
+    }
+    /// What is known about the name in a text that is in the composer.
+    pub fn meant(&self, text: &str) -> Option<&Meaning> {
+        let named = |meant: &&Meaning| name(text) == Some(&*meant.name);
+        self.meant.as_ref().filter(named)
+    }
+    /// Whether a line is for a command, as far as the user knew.
     fn was_command(&self, session: &str, sent: &Draft) -> bool {
-        let seen = self.seen.get(session).map_or(&[][..], Vec::as_slice);
-        !sent.skill && route(seen, &sent.text, sent.file.is_some()) != Route::Message
+        let meant = sent.meant.as_ref().map(|meant| &meant.what);
+        !matches!(meant, Some(What::Text | What::Skill(_)))
+            && route(self.seen(session), &sent.text, sent.file.is_some()) != Route::Message
+    }
+    /// What a line was written for, if its name stands for something else by
+    /// now. `command` tells whether it would run one.
+    fn replaced(&self, sent: &Draft, command: bool) -> Option<&'static str> {
+        let Meaning { name, what } = sent.meant.as_ref()?;
+        let other = |now: &Value, own: &String| definition(now) != *own;
+        match what {
+            What::Command(own) if command => {
+                let now = find(self.commands.as_ref()?, name)?;
+                other(now, own).then_some("那条指令")
+            }
+            What::Skill(own) => {
+                let skills = self.skills.as_ref()?.iter();
+                let mut named = skills.filter(|skill| skill["name"] == **name);
+                named.all(|now| other(now, own)).then_some("那个技能")
+            }
+            _ => None,
+        }
     }
     pub fn busy(&self, session: &str) -> bool {
         self.routing() || self.held(session)
@@ -317,6 +401,7 @@ impl Desktop {
             Ok(list) => {
                 let list = list.as_array().cloned().unwrap_or_default();
                 self.slash.loaded(&self.session, list);
+                self.name_written(cx);
                 if let Some(sent) = waiting {
                     self.submit(sent, w, cx);
                 }
@@ -330,12 +415,27 @@ impl Desktop {
             }
         }
     }
-    pub fn skills_loaded(&mut self, result: anyhow::Result<Value>) {
+    pub fn skills_loaded(&mut self, result: anyhow::Result<Value>, cx: &App) {
         if let Ok(list) = result {
-            self.slash.skills = list["skills"].as_array().cloned().unwrap_or_default();
+            let list = list["skills"].as_array().cloned().unwrap_or_default();
+            self.slash.skills = Some(list);
+            self.name_written(cx);
+        }
+    }
+    /// A name stands for what has it while it is written, or for the first
+    /// one that is known.
+    fn name_written(&mut self, cx: &App) {
+        let text = self.composer.read(cx).value();
+        let found = self.slash.find(&self.session, &text);
+        let skill = matches!(&found, Some(found) if matches!(found.what, What::Skill(_)));
+        // The skills are there after the commands.
+        let open = |meant: &Meaning| meant.what == What::Text && skill;
+        if self.slash.meant(&text).is_none_or(open) {
+            self.slash.meant = found;
         }
     }
     pub fn slash_typed(&mut self, cx: &App) {
+        self.name_written(cx);
         self.slash.saved.remove(&self.session);
         self.slash.selected = None;
         self.slash.scroll = ScrollHandle::new();
@@ -364,7 +464,8 @@ impl Desktop {
         {
             return Vec::new();
         }
-        matches(commands, &self.slash.skills, query)
+        let skills = self.slash.skills.as_deref().unwrap_or_default();
+        matches(commands, skills, query)
     }
     /// Surrounds the composer. An open menu takes the keys that would move the
     /// caret or send the message.
@@ -425,11 +526,8 @@ impl Desktop {
         if self.error == self.failed.note {
             self.error.clear();
         }
-        self.failed = Draft {
-            text: text.clone(),
-            skill: entry.skill,
-            ..Draft::default()
-        };
+        self.failed = Draft::default();
+        self.slash.meant = Some(entry.meaning());
         self.composer.update(cx, |input, cx| {
             // Inserting leaves the caret behind the text.
             input.set_value("", w, cx);
@@ -456,14 +554,28 @@ impl Desktop {
         let before = self.slash.was_command(&self.session, &sent);
         if *sent.command.get_or_insert(before) != command {
             let named = |skill: &Value| name(&sent.text).is_some_and(|name| skill["name"] == name);
+            let mut skills = self.slash.skills.iter().flatten();
             let reason = if command {
                 "现在有同名的指令，消息未发送。要执行指令，请从列表里选择"
-            } else if self.slash.skills.iter().any(named) {
+            } else if skills.any(named) {
                 "当前会话没有这条指令，未发送。现在有同名的技能，要使用请从列表里选择"
             } else {
                 "当前会话没有这条指令，未发送。要作为消息发送，请去掉开头的 /"
             };
             route = Route::Refused(reason.into());
+        } else if let Some(own) = self.slash.replaced(&sent, command) {
+            let name = name(&sent.text).unwrap_or_default();
+            route = Route::Refused(format!(
+                "「/{name}」不再是写下时的{own}，未发送。要继续，请重新输入名字，或从列表里选择"
+            ));
+        } else if sent.meant.is_none() {
+            // From here on, it is what it is sent as.
+            let text = |name: &str| Meaning {
+                name: name.into(),
+                what: What::Text,
+            };
+            let found = self.slash.find(&self.session, &sent.text);
+            sent.meant = found.or(name(&sent.text).map(text));
         }
         match route {
             Route::Message => self.prompt(sent, cx),

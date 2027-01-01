@@ -627,8 +627,10 @@ impl Desktop {
         cx.notify();
     }
     fn written(&self, cx: &App) -> Draft {
+        let text = self.composer.read(cx).value().to_string();
         let mut draft = Draft {
-            text: self.composer.read(cx).value().to_string(),
+            meant: self.slash.meant(&text).cloned(),
+            text,
             file: self.attachment.clone(),
             ..Draft::default()
         };
@@ -637,14 +639,10 @@ impl Desktop {
     }
     /// The draft in the composer is on its way, and what is known about it
     /// went along. What is typed or chosen from now on is another one. Only
-    /// the name of a skill goes on to be one.
+    /// its name goes on to stand for the same.
     fn draft_sent(&mut self, sent: &Draft) {
         self.slash.closed = sent.text.clone();
-        self.failed = Draft {
-            text: sent.text.clone(),
-            skill: sent.skill,
-            ..Draft::default()
-        };
+        self.failed = Draft::default();
         self.switched += 1;
     }
     /// Put a draft into the composer, to go on at its end. Text before the
@@ -653,6 +651,7 @@ impl Desktop {
     fn show_draft(&mut self, draft: Draft, w: &mut Window, cx: &mut Context<Self>) {
         self.switched += 1;
         self.slash.closed = draft.text.clone();
+        self.slash.meant.clone_from(&draft.meant);
         self.attachment = draft.file.clone();
         self.composer.update(cx, |input, cx| {
             input.set_value(draft.text.clone(), w, cx);
@@ -704,6 +703,7 @@ impl Desktop {
                 self.error = note;
             }
             self.attachment = editor.file.clone();
+            self.slash.meant.clone_from(&editor.meant);
             self.failed = editor;
         } else {
             self.drafts.save(session, editor);
@@ -1077,7 +1077,7 @@ impl Desktop {
                     return true;
                 }
                 if method == "skills/list" {
-                    self.skills_loaded(result);
+                    self.skills_loaded(result, cx);
                     return true;
                 }
                 if method.starts_with("pluginManager/") {

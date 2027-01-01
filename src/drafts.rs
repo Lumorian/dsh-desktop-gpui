@@ -13,9 +13,9 @@ pub struct Draft {
     /// Whether it was sent as a command or as a message. Sent again, it does
     /// not turn into the other one.
     pub command: Option<bool>,
-    /// The name after the slash is one of a skill, which was picked. A command
-    /// of that name does not get this line.
-    pub skill: bool,
+    /// What the name after the slash stood for. Another command or skill of
+    /// that name does not get this line.
+    pub meant: Option<slash::Meaning>,
     /// The number that a message was sent with. It may have arrived, so a
     /// retry gets the same one, whatever else was sent in between.
     pub request: Option<Uuid>,
@@ -29,15 +29,16 @@ impl Draft {
         self.text.trim().is_empty() && self.file.is_none()
     }
     /// Take over what is known about an earlier draft, as far as it holds for
-    /// this one. A skill is one by its name, and a command by its text. The
-    /// reason and the number are for the same file as well, which can be
-    /// chosen again.
+    /// this one. The reason and the number are for the same file as well,
+    /// which can be chosen again.
     pub fn recall(&mut self, earlier: &Self) {
-        self.skill = earlier.skill && slash::name(&self.text) == slash::name(&earlier.text);
         if self.text != earlier.text {
             return;
         }
-        self.command = earlier.command;
+        // Written again, the name can stand for something else.
+        if self.meant == earlier.meant {
+            self.command = earlier.command;
+        }
         let file = self.file.as_ref().map(Attached::version);
         if file == earlier.file.as_ref().map(Attached::version) {
             self.note = earlier.note.clone();
@@ -56,7 +57,7 @@ impl Draft {
             note: String::new(),
             command: None,
             request: None,
-            skill: self.skill && other.skill,
+            meant: self.meant.as_ref().and(other.meant.clone()),
             ..other.clone()
         };
         *self == *other || *self == unsent
@@ -208,20 +209,26 @@ mod tests {
         assert!(drafts.next("a") == Some(&first));
     }
 
-    /// Without its mark, the line of a skill can run as a command.
+    /// Without what its name stands for, a line can go to something else.
     #[test]
-    fn the_line_of_a_skill_goes_only_for_another_one() {
-        let (first, skill) = (sent("timeout", false, 1), |draft| Draft {
-            skill: true,
+    fn a_line_goes_only_for_one_that_means_the_same() {
+        let first = sent("timeout", false, 1);
+        let to = |id: &str, draft| Draft {
+            meant: Some(slash::Meaning {
+                name: "sent".into(),
+                what: slash::What::Skill(id.into()),
+            }),
             ..draft
-        });
+        };
         for (copy, mut editor, back) in [
-            (true, draft("sent"), skill(first.clone())),
-            (true, skill(draft("sent")), skill(first.clone())),
-            (false, skill(draft("sent")), first),
+            (true, draft("sent"), to("a", first.clone())),
+            (true, to("a", draft("sent")), to("a", first.clone())),
+            (false, to("a", draft("sent")), to("b", first.clone())),
+            (false, to("a", draft("sent")), first),
         ] {
+            let before = editor.clone();
             assert_eq!(editor.give_back(back.clone()).is_none(), copy);
-            assert!(editor.skill && copy == (editor == back));
+            assert!(editor == if copy { back } else { before });
         }
     }
 
@@ -272,24 +279,6 @@ mod tests {
         }
         let nothing = Default::default();
         assert_eq!(recall("other", first.file.clone()), nothing);
-    }
-
-    /// What follows the name is still written.
-    #[test]
-    fn a_skill_is_known_by_its_name() {
-        for (text, same) in [
-            ("/note", true),
-            (" /note\nmore", true),
-            ("/notes", false),
-            ("note", false),
-            ("", false),
-        ] {
-            for skill in [true, false] {
-                let (mut line, picked) = (draft(text), draft("/note "));
-                line.recall(&Draft { skill, ..picked });
-                assert_eq!(line.skill, skill && same, "{text}");
-            }
-        }
     }
 
     #[test]
