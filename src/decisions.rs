@@ -1,0 +1,1345 @@
+//! Cards for the decisions of ask.rs and for tool approvals. They take the
+//! place of the composer until the session can go on.
+use super::*;
+use crate::{
+    ask::{Ask, Form, Wait, rejection},
+    markdown::{self, Block},
+    view::*,
+};
+use gpui_component::input::Textarea;
+use std::{collections::HashSet, time::Instant};
+
+/// Pause before a subscription that broke off is started again.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
+
+/// How long an approval waits for its call. It comes from another stream, and
+/// can be on a page of the history that is not loaded.
+const READING: Duration = Duration::from_secs(3);
+
+/// What an approval shows of its call. A call can hold a whole file, so it is
+/// only read once.
+#[derive(Clone)]
+struct Request {
+    event: String,
+    /// The tool and what it works on, never shortened.
+    tool: String,
+    lines: chat::Laid<sheet::Sheet>,
+}
+
+#[derive(Default)]
+pub struct Desk {
+    pub asks: Vec<Ask>,
+    /// Requests that were withdrawn, or cut off by a lost connection. Their
+    /// drafts return when the Harness names the same questions again.
+    pub lost: Vec<Ask>,
+    /// Prepared text of the visible card, by request.
+    detail: Option<(String, chat::Laid<Vec<Block>>)>,
+    request: Option<Request>,
+    /// The approval whose call is not known, and whether it took too long.
+    unread: Option<(String, bool, Task<()>)>,
+    /// The last question that this client answered.
+    answered: Option<Ask>,
+    /// Calls of the open session whose question is not settled.
+    listed: HashSet<String>,
+    /// The approval that the user selected. The focus alone stays where it
+    /// is when the next request takes the place of an answered one.
+    selected: Option<Value>,
+    /// The question that `scroll` belongs to.
+    shown: Option<(String, usize)>,
+    scroll: ScrollHandle,
+}
+
+impl Desk {
+    /// Another session is opened. Its history has to be read first.
+    pub fn leave(&mut self) {
+        self.unread = None;
+        self.listed.clear();
+    }
+}
+
+/// Names a question among those of all sessions. The id of a call is only
+/// unique within its session.
+fn key(ask: &Ask) -> String {
+    match &ask.event {
+        Some(event) => event.clone(),
+        None => format!("call:{}:{}", ask.agent, ask.call),
+    }
+}
+/// A click on the card of one question. When it arrives, another question may
+/// have taken the place of the card.
+fn on_ask<F>(
+    ask: &Ask,
+    cx: &Context<Desktop>,
+    act: F,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<F>
+where
+    F: Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
+{
+    let (id, view) = (key(ask), cx.weak_entity());
+    move |_, w, cx| {
+        let _ = view.update(cx, |this, cx| {
+            let at = this.desk.asks.iter().position(|ask| key(ask) == id);
+            if let Some(at) = at {
+                act(this, at, w, cx);
+                this.sync_ask(w, cx);
+            }
+        });
+    }
+}
+/// Text that a test can look for.
+fn text(text: String) -> Div {
+    div().mark(format!("text {text}")).child(text)
+}
+fn card() -> Div {
+    col()
+        .w_full()
+        .max_w(px(712.))
+        .bg(white())
+        .rounded(px(20.))
+        .border_1()
+        .border_color(rgb(0xe0e2e6))
+        .overflow_hidden()
+        .shadow(vec![BoxShadow {
+            inset: false,
+            color: rgba(0x00000012).into(),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(14.),
+            spread_radius: px(0.),
+        }])
+}
+fn dark(id: &'static str, label: &str, enabled: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(34.))
+        .px_4()
+        .rounded(px(10.))
+        .justify_center()
+        .bg(rgb(if enabled { INK } else { 0xa9adb4 }))
+        .text_color(white())
+        .when(enabled, |x| {
+            x.cursor_pointer().hover(|x| x.bg(rgb(0x30343a)))
+        })
+        .child(label.to_owned())
+}
+fn light(id: &'static str, label: &str) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(34.))
+        .px_4()
+        .rounded(px(10.))
+        .justify_center()
+        .border_1()
+        .border_color(rgb(LINE_COLOR))
+        .cursor_pointer()
+        .hover(|x| x.bg(rgb(PAPER)))
+        .child(label.to_owned())
+}
+
+impl Desktop {
+    /// The question on screen. One that the user is answering stays, and one
+    /// that the session waits for comes before those it went on without.
+    pub fn ask_index(&self) -> Option<usize> {
+        let asks = self.desk.asks.iter().enumerate();
+        asks.filter(|(_, ask)| ask.agent == self.session)
+            .max_by_key(|(i, ask)| (!ask.folded, ask.engaged, ask.event.is_some(), *i))
+            .map(|(i, _)| i)
+    }
+    /// The decision that a session waits for, for its row in the sidebar.
+    pub fn waiting_for(&self, session: &str) -> Option<&'static str> {
+        if self
+            .approvals
+            .items
+            .iter()
+            .any(|item| item["agentId"] == session)
+        {
+            return Some("待审批");
+        }
+        self.desk
+            .asks
+            .iter()
+            .any(|ask| ask.agent == session && ask.event.is_some())
+            .then_some("待回答")
+    }
+    pub fn add_ask(&mut self, mut ask: Ask, w: &mut Window, cx: &mut Context<Self>) {
+        let id = key(&ask);
+        if self.desk.asks.iter().any(|other| key(other) == id) {
+            return;
+        }
+        // Two calls can ask the same, so the text alone is no identity.
+        let same = |old: &Ask| {
+            let deadline = !ask.call.is_empty() || old.timeout == ask.timeout;
+            (&old.agent, &old.call) == (&ask.agent, &ask.call)
+                && deadline
+                && old.questions == ask.questions
+        };
+        let lost = self.desk.lost.iter().position(same);
+        let named = !ask.call.is_empty() || !ask.timeout.is_empty();
+        let certain = named || {
+            let mut others = self.desk.lost.iter().filter(|old| same(old));
+            others.nth(1).is_none()
+        };
+        if let Some(at) = lost.filter(|_| certain) {
+            let old = self.desk.lost.remove(at);
+            (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
+        }
+        if let Some((key, method, args)) = ask.watch()
+            && let Some(jobs) = &self.jobs
+        {
+            let _ = jobs.send(Job::Watch(key, method, args));
+            self.count_down(id, cx);
+        }
+        self.desk.asks.push(ask);
+        self.sync_ask(w, cx);
+    }
+    /// Redraw the remaining seconds, and end a wait this client owns.
+    fn count_down(&self, id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            loop {
+                async_io::Timer::after(Duration::from_millis(500)).await;
+                let open = view.update(cx, |this, cx| {
+                    let at = this.desk.asks.iter().position(|ask| key(ask) == id);
+                    let Some(at) = at else { return false };
+                    if let Wait::Continue(end) = this.desk.asks[at].wait
+                        && Instant::now() >= end
+                        && !this.desk.asks[at].busy
+                    {
+                        this.settle_ask(at, rejection(true));
+                    }
+                    cx.notify();
+                    true
+                });
+                if !open.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    /// Show the text of the current question in the input field.
+    pub fn sync_ask(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .ask_index()
+            .map(|at| self.desk.asks[at].draft().custom.clone())
+            .unwrap_or_default();
+        if self.ask_input.read(cx).value().as_ref() != text {
+            self.ask_input
+                .update(cx, |input, cx| input.set_value(text, w, cx));
+        }
+        let shown = self
+            .ask_index()
+            .map(|at| (key(&self.desk.asks[at]), self.desk.asks[at].index));
+        // Choosing an answer must not move a long list back to its start.
+        if shown != self.desk.shown {
+            let id = |shown: &Option<(String, usize)>| shown.as_ref().map(|(id, _)| id.clone());
+            // Keys that were meant for another question must not answer this
+            // one, which may come with a choice that is already selected.
+            if id(&shown) != id(&self.desk.shown) && self.ask_input.focus_handle(cx).is_focused(w) {
+                w.blur(cx);
+            }
+            self.desk.scroll = ScrollHandle::new();
+            self.desk.shown = shown;
+        }
+        cx.notify();
+    }
+    pub fn ask_typed(&mut self, cx: &mut Context<Self>) {
+        let text = self.ask_input.read(cx).value().to_string();
+        if let Some(at) = self.ask_index()
+            && self.desk.asks[at].draft().custom != text
+        {
+            self.engage_ask(at);
+            self.desk.asks[at].write(&text);
+            cx.notify();
+        }
+    }
+    fn engage_ask(&mut self, at: usize) {
+        let ask = &mut self.desk.asks[at];
+        if ask.engage()
+            && let Some((watch, ..)) = ask.watch()
+        {
+            let args = json!({"agentId":ask.agent,"id":ask.timeout});
+            let sent = self.start(watch, "userQuestions/holdTimeout", args, None);
+            self.desk.asks[at].holding = sent;
+        }
+    }
+    fn watched(&self, watch: &str) -> Option<usize> {
+        let mut asks = self.desk.asks.iter();
+        asks.position(|ask| ask.watch().is_some_and(|(key, ..)| key == watch))
+    }
+    /// If the Harness did not agree, its clock is still running, and the next
+    /// thing that the user does asks again.
+    pub fn hold_replied(&mut self, watch: &str, result: anyhow::Result<Value>) {
+        if let Some(at) = self.watched(watch) {
+            let ask = &mut self.desk.asks[at];
+            ask.holding = false;
+            if matches!(result, Ok(Value::Bool(true))) {
+                ask.wait = Wait::Held;
+            }
+        }
+    }
+    /// News about the deadline of a question.
+    pub fn ask_frame(&mut self, watch: &str, frame: &Value) {
+        let Some(at) = self.watched(watch) else {
+            return;
+        };
+        self.desk.asks[at].frame(frame, Instant::now());
+        // The user was faster than the first news.
+        if self.desk.asks[at].engaged {
+            self.engage_ask(at);
+        }
+    }
+    /// The news about a deadline ended. Unless it was lifted, the question is
+    /// about to be withdrawn, or the connection broke. Then ask again.
+    pub fn ask_unwatched(&mut self, watch: &str, cx: &mut Context<Self>) {
+        let Some(at) = self.watched(watch) else {
+            return;
+        };
+        let ask = &mut self.desk.asks[at];
+        if ask.wait == Wait::Held && !ask.timed {
+            return;
+        }
+        ask.wait = Wait::None;
+        let watch = watch.to_owned();
+        cx.spawn(async move |view, cx| {
+            async_io::Timer::after(AGAIN).await;
+            let _ = view.update(cx, |this, _| {
+                if let Some(at) = this.watched(&watch)
+                    && let Some((key, method, args)) = this.desk.asks[at].watch()
+                    && let Some(jobs) = &this.jobs
+                {
+                    let _ = jobs.send(Job::Watch(key, method, args));
+                }
+            });
+        })
+        .detach();
+    }
+    fn settle_ask(&mut self, at: usize, outcome: Value) {
+        let ask = &mut self.desk.asks[at];
+        ask.busy = true;
+        ask.error.clear();
+        let ask = &self.desk.asks[at];
+        let sent = match &ask.event {
+            Some(event) => {
+                let args = json!({"clientId":self.client,"eventId":event,"outcome":outcome});
+                let job = Job::Call("$events/result", self.epoch, args);
+                self.jobs
+                    .as_ref()
+                    .is_some_and(|jobs| jobs.send(job).is_ok())
+            }
+            None => {
+                let args = json!({"agentId":ask.agent,"callId":ask.call,"answer":outcome["value"]});
+                self.start(key(ask), "userQuestions/answer", args, None)
+            }
+        };
+        if !sent {
+            self.offline("连接已断开，回答未发送".into());
+        }
+    }
+    fn answer_ask(&mut self, at: usize, answer: Value) {
+        self.settle_ask(at, json!({"kind":"result","value":answer}));
+    }
+    fn submit_ask(&mut self, at: usize) {
+        if self.desk.asks[at].busy {
+            return;
+        }
+        self.engage_ask(at);
+        if self.desk.asks[at].next()
+            && let Some(answer) = self.desk.asks[at].answer()
+        {
+            self.answer_ask(at, answer);
+        }
+    }
+    pub fn ask_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.ask_index() {
+            self.submit_ask(at);
+            self.sync_ask(w, cx);
+        }
+    }
+    /// Take a question away, and stop its clock.
+    fn take_ask(&mut self, at: usize) -> Ask {
+        let ask = self.desk.asks.remove(at);
+        if let (Some((key, ..)), Some(jobs)) = (ask.watch(), &self.jobs) {
+            let _ = jobs.send(Job::Unwatch(key));
+        }
+        ask
+    }
+    /// Remove a request that is done. `answered` tells whether by this client.
+    pub fn close_ask(
+        &mut self,
+        event: &str,
+        answered: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asks = &self.desk.asks;
+        let at = asks
+            .iter()
+            .position(|ask| ask.event.as_deref() == Some(event));
+        // The Harness withdraws a question from every client but the one whose
+        // answer it took. An answer that came too late gets the same reply, in
+        // front of this news or after it.
+        if answered {
+            self.desk.answered = at.map(|at| self.take_ask(at));
+        } else {
+            let same = |ask: &mut Ask| ask.event.as_deref() == Some(event);
+            let late = self.desk.answered.take_if(same);
+            if let Some(mut ask) = at.map(|at| self.take_ask(at)).or(late) {
+                // The session may go on without an answer, and lists that in a
+                // moment. Then the card returns with all that was chosen.
+                let open = ask.agent != self.session || self.desk.listed.contains(&ask.call);
+                if open && !ask.call.is_empty() {
+                    ask.busy = false;
+                    self.desk.lost.push(ask);
+                } else {
+                    self.keep_text(&ask, w, cx);
+                }
+            }
+        }
+        self.sync_ask(w, cx);
+    }
+    /// Move what was typed for a question that ended into the composer.
+    fn keep_text(&mut self, ask: &Ask, w: &mut Window, cx: &mut Context<Self>) {
+        let text = ask.leftover();
+        if text.is_empty() {
+            return;
+        }
+        if ask.agent == self.session {
+            let draft = self.composer.read(cx).value().to_string();
+            let joined = [draft.trim_end(), &text].join("\n\n");
+            self.composer.update(cx, |input, cx| {
+                input.set_value(joined.trim_start().to_owned(), w, cx)
+            });
+        } else {
+            let draft = self.drafts.entry(ask.agent.clone()).or_default();
+            *draft = [draft.trim_end(), &text].join("\n\n").trim_start().into();
+        }
+    }
+    pub fn ask_answered(
+        &mut self,
+        event: &str,
+        error: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match error {
+            None => self.close_ask(event, true, w, cx),
+            Some(error) => {
+                let ask = self
+                    .desk
+                    .asks
+                    .iter_mut()
+                    .find(|ask| ask.event.as_deref() == Some(event));
+                if let Some(ask) = ask {
+                    ask.busy = false;
+                    ask.error = format!("回答未送达，请重试 · {error}");
+                }
+            }
+        }
+    }
+    /// The reply to an answer that came after the session went on.
+    pub fn late_answered(
+        &mut self,
+        id: &str,
+        result: anyhow::Result<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self
+            .desk
+            .asks
+            .iter()
+            .position(|ask| ask.event.is_none() && key(ask) == id);
+        let Some(at) = at else { return };
+        match result {
+            Ok(Value::Bool(true)) => {
+                self.desk.asks.remove(at);
+                self.sync_ask(w, cx);
+            }
+            _ if self.desk.asks[at].over => {
+                let ask = self.desk.asks.remove(at);
+                self.keep_text(&ask, w, cx);
+                self.sync_ask(w, cx);
+            }
+            other => {
+                let ask = &mut self.desk.asks[at];
+                ask.busy = false;
+                ask.error = match other {
+                    Err(e) => format!("回答未送达，请重试 · {e}"),
+                    Ok(_) => "这道问题已无法回答。".into(),
+                };
+            }
+        }
+    }
+    /// Follow the questions a session continued without.
+    pub fn continued_questions(&mut self, view: &Value, w: &mut Window, cx: &mut Context<Self>) {
+        let rows = view["active"].as_array().map_or(&[][..], Vec::as_slice);
+        let calls = rows.iter().map(|row| s(&row["callId"]).to_owned());
+        self.desk.listed = calls.collect();
+        let session = self.session.clone();
+        let active: Vec<_> = rows
+            .iter()
+            .filter_map(|row| Ask::continued(&session, row))
+            .collect();
+        // What is not listed any more was answered elsewhere, or its plugin
+        // is gone. An answer on its way may still count.
+        let asks = std::mem::take(&mut self.desk.asks).into_iter();
+        let (ended, open): (Vec<_>, _) = asks.partition(|ask| {
+            ask.event.is_none()
+                && ask.agent == session
+                && !active.iter().any(|other| other.call == ask.call)
+        });
+        self.desk.asks = open;
+        // The same for those that were withdrawn, or open when the connection
+        // was lost.
+        let lost = std::mem::take(&mut self.desk.lost).into_iter();
+        let (missed, lost): (Vec<_>, _) = lost.partition(|ask| {
+            ask.agent == session
+                && !ask.call.is_empty()
+                && !rows.iter().any(|row| row["callId"] == *ask.call)
+        });
+        self.desk.lost = lost;
+        for mut ask in ended.into_iter().chain(missed) {
+            if ask.busy {
+                ask.over = true;
+                self.desk.asks.push(ask);
+            } else {
+                self.keep_text(&ask, w, cx);
+            }
+        }
+        for mut ask in active {
+            // Move the draft over when the foreground wait just ended.
+            let open = self.desk.asks.iter().position(|other| {
+                other.event.is_some() && other.agent == session && other.call == ask.call
+            });
+            if let Some(at) = open {
+                let old = self.take_ask(at);
+                if old.questions.len() == ask.questions.len() {
+                    (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
+                }
+            }
+            self.add_ask(ask, w, cx);
+        }
+        self.sync_ask(w, cx);
+    }
+    pub fn asks_disconnected(&mut self) {
+        for mut ask in self.desk.asks.drain(..) {
+            ask.busy = false;
+            self.desk.lost.push(ask);
+        }
+    }
+    fn dismiss_ask(&mut self, at: usize) {
+        let ask = &mut self.desk.asks[at];
+        // A question of a tool call stays open, the session can come back to
+        // it. Without a call nothing could, so closing ends the request.
+        if ask.call.is_empty() {
+            self.settle_ask(at, rejection(false));
+        } else {
+            ask.folded = true;
+        }
+    }
+    fn detail_blocks(&mut self, at: usize, cx: &mut Context<Self>) -> chat::Laid<Vec<Block>> {
+        let ask = &self.desk.asks[at];
+        let id = format!("{}#{}", key(ask), ask.index);
+        if let Some((ready, blocks)) = &self.desk.detail
+            && *ready == id
+        {
+            return blocks.clone();
+        }
+        let text = ask.question().detail.clone();
+        let read = move || markdown::colored(&text, usize::MAX);
+        let blocks = Self::lay_out(None, read, |_| (), cx);
+        self.desk.detail = Some((id, blocks.clone()));
+        blocks
+    }
+    /// The card for the visible session, if it waits for a decision.
+    pub fn decision(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let seat = |body: Div| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px_4()
+                .pt_3()
+                .pb_4()
+                .flex()
+                .justify_center()
+                .child(body)
+        };
+        let approval = self
+            .approvals
+            .items
+            .iter()
+            .find(|item| item["agentId"] == self.session)
+            .cloned();
+        if let Some(approval) = approval {
+            return Some(seat(self.approval_card(&approval, cx)));
+        }
+        let at = self.ask_index()?;
+        let ask = &self.desk.asks[at];
+        if ask.folded {
+            return None;
+        }
+        Some(seat(match &ask.form {
+            Form::Questions => self.question_card(at, cx),
+            Form::Plan { .. } => self.plan_card(at, cx),
+            Form::Consent { .. } => self.consent_card(at, cx),
+        }))
+    }
+    /// Each folded question leaves one line above the composer.
+    pub fn folded_asks(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let mine = |ask: &&Ask| ask.folded && ask.agent == self.session;
+        let folded = self.desk.asks.iter().filter(mine).enumerate();
+        let line = |(i, ask): (usize, &Ask)| {
+            row()
+                .id(("unfold-ask", i))
+                .mark(format!("unfold-{}", ask.call))
+                .mx_auto()
+                .mb_1()
+                .w_full()
+                .max_w(px(680.))
+                .h(px(36.))
+                .px_4()
+                .rounded(px(12.))
+                .bg(rgb(0xfff8eb))
+                .cursor_pointer()
+                .child(icon("circle-question-mark").text_color(rgb(ORANGE)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(ask.question().text.clone()),
+                )
+                .child(icon("chevron-up").size(px(14.)))
+                .on_click(on_ask(ask, cx, |this, at, _, _| {
+                    // One card is open at a time.
+                    let session = this.session.clone();
+                    for (i, ask) in this.desk.asks.iter_mut().enumerate() {
+                        ask.folded = if ask.agent == session {
+                            i != at
+                        } else {
+                            ask.folded
+                        };
+                    }
+                }))
+        };
+        folded.map(line).collect()
+    }
+    fn wait_label(ask: &Ask) -> Option<String> {
+        let seconds = ask.seconds(Instant::now());
+        match ask.wait {
+            Wait::Continue(_) => Some(format!("{} 秒后继续工作", seconds?)),
+            Wait::Reject(_) => Some(format!("{} 秒后超时拒绝", seconds?)),
+            Wait::Held => Some("会一直等你回答".into()),
+            Wait::None if ask.event.is_none() => Some("已继续工作，仍可回答".into()),
+            Wait::None => None,
+        }
+    }
+    fn question_card(&mut self, at: usize, cx: &mut Context<Self>) -> Div {
+        let detail = (!self.desk.asks[at].question().detail.is_empty()).then(|| {
+            self.detail_blocks(at, cx)
+                .get()
+                .cloned()
+                .unwrap_or_default()
+        });
+        let ask = &self.desk.asks[at];
+        let (question, draft) = (ask.question(), ask.draft());
+        let busy = ask.busy;
+        let (index, count) = (ask.index, ask.questions.len());
+        let ticking = matches!(ask.wait, Wait::Continue(_) | Wait::Reject(_));
+        let choices: Vec<_> = question
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, choice)| {
+                let selected = draft.selected.contains(&i);
+                let mark = if question.multiple {
+                    div()
+                        .size(px(18.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if selected { INK } else { 0xb8bdc5 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |x| {
+                            x.bg(rgb(INK))
+                                .child(icon("check").size(px(12.)).text_color(white()))
+                        })
+                } else {
+                    div()
+                        .size(px(20.))
+                        .rounded_md()
+                        .bg(rgb(0xf0f1f3))
+                        .text_xs()
+                        .text_color(rgb(0x5a616b))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child((i + 1).to_string())
+                };
+                div()
+                    .id(("choice", i))
+                    .mark(format!("choice-{i}"))
+                    .flex()
+                    .gap_3()
+                    .px_3()
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(if selected && !question.multiple {
+                        0xc8cdd5
+                    } else {
+                        0xffffff
+                    }))
+                    .when(selected && !question.multiple, |x| x.bg(rgb(0xf3f4f6)))
+                    .child(div().pt(px(1.)).child(mark))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(choice.label.clone()),
+                                    )
+                                    .when(choice.recommended, |x| {
+                                        x.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .rounded_sm()
+                                                .bg(rgb(0xe6eeff))
+                                                .text_xs()
+                                                .text_color(rgb(BLUE))
+                                                .child("推荐"),
+                                        )
+                                    }),
+                            )
+                            .when(!choice.description.is_empty(), |x| {
+                                x.child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(MUTED))
+                                        .child(choice.description.clone()),
+                                )
+                            }),
+                    )
+                    .when(!busy, |x| {
+                        x.cursor_pointer()
+                            .hover(|x| x.bg(rgb(PAPER)))
+                            .on_click(on_ask(ask, cx, move |this, at, _, _| {
+                                this.engage_ask(at);
+                                this.desk.asks[at].choose(i);
+                            }))
+                    })
+            })
+            .collect();
+        let ready = !busy && (!draft.selected.is_empty() || !draft.custom.trim().is_empty());
+        let status = Self::wait_label(ask);
+        let step = |by: isize| on_ask(ask, cx, move |this, at, _, _| this.desk.asks[at].go(by));
+        let (back, forward) = (step(-1), step(1));
+        let last = ask.is_last();
+        card()
+            .child(
+                row()
+                    .pt_3()
+                    .pl_5()
+                    .pr_3()
+                    .child(small(question.header.clone()).flex_1())
+                    .children(status.map(small))
+                    .when(ticking, |x| {
+                        x.child(
+                            light("take-time", "慢慢回答")
+                                .h(px(26.))
+                                .text_xs()
+                                .on_click(on_ask(ask, cx, |this, at, _, _| this.engage_ask(at))),
+                        )
+                    })
+                    .child(
+                        button("fold-ask", "chevron-down", "")
+                            .mark("fold-ask")
+                            .on_click(on_ask(ask, cx, |this, at, _, _| {
+                                this.desk.asks[at].folded = true;
+                            })),
+                    )
+                    .when(!busy, |x| {
+                        x.child(button("dismiss-ask", "close", "").on_click(on_ask(
+                            ask,
+                            cx,
+                            |this, at, _, _| this.dismiss_ask(at),
+                        )))
+                    }),
+            )
+            .child(
+                col()
+                    .id("ask-body")
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.desk.scroll)
+                    .px_3()
+                    .pb_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_2()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(question.text.clone()),
+                    )
+                    .children(detail.map(|blocks| {
+                        div().px_2().pb_2().children(
+                            blocks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, block)| chat::block(1_000_000 + i, block, cx)),
+                        )
+                    }))
+                    .children(choices)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .px_3()
+                            .py_1()
+                            .child(
+                                div()
+                                    .pt(px(6.))
+                                    .child(icon("pencil").size(px(16.)).text_color(rgb(MUTED))),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().mark("answer-text").child(
+                                    Textarea::new(&self.ask_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .disabled(busy),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .px_4()
+                    .py_3()
+                    .when(count > 1, |x| {
+                        x.child(
+                            button("previous-question", "chevron-left", "")
+                                .opacity(if index == 0 { 0.3 } else { 1. })
+                                .on_click(back),
+                        )
+                        .child(div().text_sm().child(format!("{} / {count}", index + 1)))
+                        .child(
+                            button("next-question", "chevron-right", "")
+                                .opacity(if last { 0.3 } else { 1. })
+                                .on_click(forward),
+                        )
+                    })
+                    .child(small(ask.error.clone()).flex_1().text_color(rgb(RED)))
+                    .child(
+                        light("skip-question", "跳过")
+                            .mark("skip-question")
+                            .when(!busy, |x| {
+                                x.on_click(on_ask(ask, cx, |this, at, _, _| {
+                                    this.engage_ask(at);
+                                    if this.desk.asks[at].skip()
+                                        && let Some(answer) = this.desk.asks[at].answer()
+                                    {
+                                        this.answer_ask(at, answer);
+                                    }
+                                }))
+                            }),
+                    )
+                    .child(
+                        dark(
+                            "submit-answer",
+                            if busy {
+                                "提交中…"
+                            } else if last {
+                                "提交"
+                            } else {
+                                "下一题"
+                            },
+                            ready,
+                        )
+                        .mark("submit-answer")
+                        .when(ready, |x| {
+                            x.on_click(on_ask(ask, cx, |this, at, _, _| this.submit_ask(at)))
+                        }),
+                    ),
+            )
+    }
+    fn plan_card(&mut self, at: usize, cx: &mut Context<Self>) -> Div {
+        let blocks = self.detail_blocks(at, cx);
+        // Nobody can agree to what is not on screen yet.
+        let waiting = !blocks.is_ready();
+        let blocks = blocks.get().cloned().unwrap_or_default();
+        let ask = &self.desk.asks[at];
+        let busy = ask.busy;
+        card()
+            .border_color(rgb(0xf0c78a))
+            .child(strip("计划待审", busy))
+            .child(
+                div()
+                    .id("plan-body")
+                    .mark("plan-body")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.desk.scroll)
+                    .px_5()
+                    .py_3()
+                    .when(waiting, |x| {
+                        x.child(small("正在整理内容…").mark("laying-out"))
+                    })
+                    .children(
+                        blocks
+                            .iter()
+                            .enumerate()
+                            .map(|(i, block)| chat::block(1_000_000 + i, block, cx)),
+                    ),
+            )
+            .child(
+                row()
+                    .px_4()
+                    .py_3()
+                    .child(small(ask.error.clone()).flex_1().text_color(rgb(RED)))
+                    .child(
+                        light("change-plan", "要求修改")
+                            .mark("change-plan")
+                            .when(!busy, |x| {
+                                x.on_click(on_ask(ask, cx, |this, at, w, cx| {
+                                    this.settle_ask(at, rejection(false));
+                                    this.composer.update(cx, |input, cx| input.focus(w, cx));
+                                }))
+                            }),
+                    )
+                    .child(
+                        dark("approve-plan", "同意执行", !busy && !waiting)
+                            .mark("approve-plan")
+                            .when(!busy && !waiting, |x| {
+                                x.on_click(on_ask(ask, cx, |this, at, _, _| {
+                                    if let Some(answer) = this.desk.asks[at].decide(true) {
+                                        this.answer_ask(at, answer);
+                                    }
+                                }))
+                            }),
+                    ),
+            )
+    }
+    fn consent_card(&mut self, at: usize, cx: &mut Context<Self>) -> Div {
+        let ask = &self.desk.asks[at];
+        let busy = ask.busy;
+        let Form::Consent {
+            remember, subject, ..
+        } = &ask.form
+        else {
+            return div();
+        };
+        let checked = ask.remember;
+        let decide = |approved: bool| {
+            on_ask(ask, cx, move |this, at, _, _| {
+                if let Some(answer) = this.desk.asks[at].decide(approved) {
+                    this.engage_ask(at);
+                    this.answer_ask(at, answer);
+                }
+            })
+        };
+        let (reject, allow) = (decide(false), decide(true));
+        card()
+            .border_color(rgb(0xf0c78a))
+            .child(strip("等待审批", busy))
+            .child(
+                col()
+                    .px_5()
+                    .py_3()
+                    .gap_1()
+                    .when(!subject.is_empty(), |x| {
+                        x.child(div().font_weight(FontWeight::MEDIUM).child(subject.clone()))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(ask.question().text.clone()),
+                    )
+                    .when(!ask.question().detail.is_empty(), |x| {
+                        x.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(MUTED))
+                                .child(ask.question().detail.clone()),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .px_4()
+                    .py_3()
+                    .when(remember.is_some(), |x| {
+                        x.child(
+                            row()
+                                .id("remember")
+                                .cursor_pointer()
+                                .child(icon(if checked { "square-check" } else { "square" }))
+                                .child(if subject.is_empty() {
+                                    "记住我的选择"
+                                } else {
+                                    "记住对此应用的选择"
+                                })
+                                .on_click(on_ask(ask, cx, |this, at, _, _| {
+                                    this.engage_ask(at);
+                                    let ask = &mut this.desk.asks[at];
+                                    ask.remember = !ask.remember;
+                                })),
+                        )
+                    })
+                    .child(small(ask.error.clone()).flex_1().text_color(rgb(RED)))
+                    .children(Self::wait_label(ask).map(small))
+                    .child(light("reject-consent", "拒绝").when(!busy, |x| x.on_click(reject)))
+                    .child(dark("allow-consent", "允许", !busy).when(!busy, |x| x.on_click(allow))),
+            )
+    }
+    fn decide_approval(&mut self, event: &Value, allow: bool, cx: &mut Context<Self>) {
+        let pending = self
+            .approvals
+            .items
+            .iter()
+            .find(|item| item["eventId"] == *event && item["agentId"] == self.session)
+            .cloned();
+        if let Some(pending) = pending {
+            let decision = if allow { "allowed-once" } else { "rejected" };
+            self.answer(&pending, Some(decision));
+            cx.notify();
+        }
+    }
+    fn approval_card(&mut self, pending: &Value, cx: &mut Context<Self>) -> Div {
+        let id = s(&pending["eventId"]).to_owned();
+        let request = &pending["request"];
+        let busy = self.approvals.sending(&id);
+        let title = localized(&request["displayReason"])
+            .or(request["reason"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("工具 {} 请求越权执行", s(&request["toolName"])));
+        let call = self.timeline.calls.get(s(&request["callId"])).cloned();
+        // The record of the approval alone does not tell what is called.
+        let call = call.filter(|call| !call.raw.is_empty());
+        let ready = self.desk.request.take();
+        let ready = ready.filter(|ready| ready.event == id).or_else(|| {
+            let call = call.clone()?;
+            Some(Request {
+                event: id.clone(),
+                tool: format!("{} · {}", call.verb().1, call.subject()),
+                lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
+            })
+        });
+        self.desk.request.clone_from(&ready);
+        let unread = ready.is_none() && !s(&request["callId"]).is_empty();
+        if !unread {
+            self.desk.unread = None;
+        } else if !matches!(&self.desk.unread, Some((event, ..)) if *event == id) {
+            let timer = cx.background_executor().timer(READING);
+            let timer = cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |this, cx| {
+                    if let Some((_, late, _)) = &mut this.desk.unread {
+                        *late = true;
+                        cx.notify();
+                    }
+                });
+            });
+            self.desk.unread = Some((id.clone(), false, timer));
+        }
+        let late = matches!(self.desk.unread, Some((_, true, _)));
+        // Nobody can agree to what is not on screen yet.
+        let waiting = match &ready {
+            Some(ready) => !ready.lines.is_ready(),
+            None => unread && !late,
+        };
+        let (tool, sheet) = ready
+            .map(|ready| (ready.tool, ready.lines.get().cloned()))
+            .unzip();
+        let sheet = sheet.flatten();
+        const SHOWN: usize = 200;
+        let cut = sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.lines.len() > SHOWN || sheet.is_cut());
+        let full = call.map(|call| (title.clone(), call));
+        let event = &pending["eventId"];
+        let (allow, reject, keyed) = (event.clone(), event.clone(), event.clone());
+        let picked = event.clone();
+        card()
+            .border_color(rgb(0xf0c78a))
+            .child(strip("等待审批", busy))
+            .child(
+                col()
+                    .id("approval-body")
+                    .mark("approval")
+                    .track_focus(&self.decision_focus)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.desk.selected = Some(picked.clone());
+                        w.focus(&this.decision_focus, cx);
+                    }))
+                    // Enter only counts after the card was selected, never
+                    // while the user is still typing a message.
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if busy || event.is_held || event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        if this.desk.selected.as_ref() != Some(&keyed) {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "enter" if waiting => (),
+                            "enter" => this.decide_approval(&keyed, true, cx),
+                            "escape" => this.decide_approval(&keyed, false, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .px_5()
+                    .py_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .children(tool.map(|tool| text(tool).text_xs().text_color(rgb(MUTED))))
+                    .when(waiting, |x| {
+                        x.child(small("正在整理内容…").mark("laying-out"))
+                    })
+                    .when(late, |x| {
+                        let text = "没有读到这次调用的内容，可以在网页中查看。";
+                        x.child(small(text).text_color(rgb(ORANGE)).mark("unread-call"))
+                    })
+                    .children(sheet.map(|sheet| {
+                        let width = chat::digits(&sheet);
+                        div()
+                            .id("approval-lines")
+                            .max_h(px(220.))
+                            .overflow_scroll()
+                            .rounded(px(8.))
+                            .bg(rgb(PAPER))
+                            .p_2()
+                            .children(
+                                sheet
+                                    .lines
+                                    .iter()
+                                    .take(SHOWN)
+                                    .map(|line| chat::sheet_line(line, width, cx)),
+                            )
+                    })),
+            )
+            .children(full.map(|(title, call)| {
+                row()
+                    .px_5()
+                    .when(cut, |x| {
+                        x.child(
+                            small("内容较长，这里没有显示完整。")
+                                .mark("request-cut")
+                                .text_color(rgb(ORANGE)),
+                        )
+                    })
+                    .child(
+                        button("full-request", "maximize-2", "查看完整请求")
+                            .mark("full-request")
+                            .text_xs()
+                            .h(px(24.))
+                            // A request can be a whole file, so it is only
+                            // laid out when somebody wants to read it.
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let text = sheet::arguments(&call.raw);
+                                this.open_detail(title.clone(), text.into(), cx);
+                            })),
+                    )
+            }))
+            .child(
+                row()
+                    .px_4()
+                    .py_3()
+                    .child(small("选中卡片后可按 Enter 允许、Esc 拒绝").flex_1())
+                    .child(light("deny", "拒绝").mark("deny").when(!busy, |x| {
+                        x.on_click(cx.listener(move |this, _, _, cx| {
+                            this.decide_approval(&reject, false, cx)
+                        }))
+                    }))
+                    .child(
+                        dark(
+                            "allow",
+                            if busy { "提交中…" } else { "允许一次" },
+                            !busy && !waiting,
+                        )
+                        .mark("allow")
+                        .when(!busy && !waiting, |x| {
+                            x.on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide_approval(&allow, true, cx)
+                            }))
+                        }),
+                    ),
+            )
+    }
+}
+
+fn strip(label: &'static str, busy: bool) -> Div {
+    row()
+        .h(px(36.))
+        .px_5()
+        .rounded_t(px(19.))
+        .bg(rgb(0xfef3e2))
+        .text_size(px(13.))
+        .text_color(rgb(ORANGE))
+        .child(
+            div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(if busy { BLUE } else { 0xf59e0b })),
+        )
+        .child(label)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use crate::{
+        harness::{Job, Update},
+        screens::{Stage, record},
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, mpsc::Receiver};
+
+    fn approval(event: &str) -> Update {
+        Update::Interaction(
+            json!({"type":"waterfall","event":"approval/request","eventId":event,
+            "agentId":"test","request":{"callId":"c","toolName":"write"}}),
+        )
+    }
+    /// What was decided since the last call.
+    fn sent(jobs: &Receiver<Job>) -> Vec<Value> {
+        let jobs = jobs.try_iter().filter_map(|job| match job {
+            Job::Call("$events/result", _, args) => Some(args["outcome"]["value"].clone()),
+            _ => None,
+        });
+        jobs.collect()
+    }
+    /// A call can hold a whole file, and a card is drawn many times.
+    #[test]
+    fn an_approval_reads_its_call_once() {
+        let (mut stage, _jobs) = Stage::alone();
+        let args = json!({"file_path":"a","content":"x".repeat(9000)});
+        stage.call("write", args, None);
+        stage.tell(approval("a"));
+        let drawn = |stage: &mut Stage| {
+            assert!(stage.shows("full-request"));
+            stage.act(|app, _, _| app.desk.request.clone().unwrap().lines.get().cloned())
+        };
+        let first = drawn(&mut stage).unwrap();
+        assert!(Arc::ptr_eq(&first, &drawn(&mut stage).unwrap()));
+    }
+    /// Coloring a file can take a second. Until the request is on screen, it
+    /// can be refused, but not allowed.
+    #[test]
+    fn a_request_is_on_screen_before_it_can_be_allowed() {
+        let waiting = || {
+            let (mut stage, jobs) = Stage::alone();
+            stage.slow();
+            stage.call(
+                "write",
+                json!({"file_path":"a.rs","content":"fn a() {}"}),
+                None,
+            );
+            stage.hear(approval("a"));
+            assert!(stage.shows("laying-out"));
+            (stage, jobs)
+        };
+        // As if it took longer than everything that follows.
+        let forever = |stage: &mut Stage| {
+            stage.poke(|app, _, _| app.desk.request.as_mut().unwrap().lines = Default::default());
+        };
+        let (mut stage, jobs) = waiting();
+        forever(&mut stage);
+        stage.click("approval");
+        stage.key("enter");
+        stage.click("allow");
+        assert!(sent(&jobs).is_empty(), "nobody has seen it");
+        stage.click("deny");
+        assert_eq!(sent(&jobs), ["rejected"]);
+        let (mut stage, jobs) = waiting();
+        stage.act(|_, _, _| ());
+        assert!(!stage.shows("laying-out"), "it is done by now");
+        stage.click("allow");
+        assert_eq!(sent(&jobs), ["allowed-once"]);
+    }
+    /// The call comes from another stream. Without it, nobody knows what is
+    /// allowed. It may also never come.
+    #[test]
+    fn an_approval_waits_for_its_call() {
+        let (mut stage, jobs) = Stage::alone();
+        let args = json!({"file_path":"a.toml","content":"x = 2"});
+        // This one names the call, and not what it does.
+        let asked = json!({"callId":"c","toolName":"write","reason":"?"});
+        stage.tell(record(900_000, "approval/asked", asked));
+        stage.tell(approval("a"));
+        for known in [true, false] {
+            assert!(stage.shows("laying-out") && !stage.shows("full-request"));
+            stage.click("approval");
+            stage.key("enter");
+            stage.click("allow");
+            assert!(sent(&jobs).is_empty(), "nobody has seen it");
+            if known {
+                stage.call("write", args.clone(), None);
+                assert!(stage.shows("full-request"));
+            } else {
+                stage.cx.advance_clock(super::READING);
+                stage.act(|_, _, _| ());
+                assert!(stage.shows("unread-call"));
+            }
+            assert!(!stage.shows("laying-out"));
+            stage.click("allow");
+            assert_eq!(sent(&jobs), ["allowed-once"]);
+            // In another session, this starts over.
+            stage.act(|app, w, cx| {
+                app.approvals.items.clear();
+                app.select("other".into(), w, cx);
+                app.select("test".into(), w, cx);
+            });
+            stage.tell(approval(if known { "b" } else { "c" }));
+        }
+        // So does the same one, when its history is read again.
+        stage.cx.advance_clock(super::READING);
+        stage.act(|_, _, _| ());
+        assert!(stage.shows("unread-call"));
+        for session in ["other", "test"] {
+            stage.act(|app, w, cx| app.select(session.into(), w, cx));
+        }
+        assert!(stage.shows("laying-out") && !stage.shows("unread-call"));
+        stage.click("deny");
+        assert_eq!(sent(&jobs), ["rejected"]);
+    }
+    /// The same for a plan, which can hold long code as well.
+    #[test]
+    fn a_plan_is_on_screen_before_it_can_be_approved() {
+        let (mut stage, jobs) = Stage::alone();
+        stage.slow();
+        stage.hear(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":[{"id":"q","question":"?","detail":"# 步骤",
+                "intent":{"kind":"plan-review","approve":"ok"},"options":[{"label":"ok"}]}],
+                "wait":{"callId":"c"}}}),
+        ));
+        assert!(stage.shows("laying-out"));
+        let answers = || {
+            let jobs = jobs.try_iter();
+            jobs.filter(|job| matches!(job, Job::Call("$events/result", ..)))
+                .count()
+        };
+        stage.poke(|app, _, _| app.desk.detail.as_mut().unwrap().1 = Default::default());
+        stage.click("approve-plan");
+        assert_eq!(answers(), 0, "nobody has seen it");
+        stage.poke(|app, _, _| app.desk.detail = None);
+        stage.shows("");
+        stage.act(|_, _, _| ());
+        assert!(!stage.shows("laying-out"));
+        stage.click("approve-plan");
+        assert_eq!(answers(), 1);
+    }
+}
