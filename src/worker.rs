@@ -33,7 +33,8 @@ impl Barrier {
         }
     }
     fn blocks(&self, job: &Job) -> bool {
-        matches!(job,Job::Prompt(epoch,..) if *epoch==self.epoch && !self.rejected.is_empty())
+        matches!(job, Job::Prompt(epoch,..) | Job::Call("session/resumeQueue", epoch, _)
+            if *epoch == self.epoch && !self.rejected.is_empty())
     }
 }
 
@@ -44,10 +45,12 @@ enum Lane {
     Page,
     Write,
     Follow,
+    Search,
 }
 fn lane(job: &Job) -> Lane {
     match job {
         Job::Follow(..) => Lane::Follow,
+        Job::Search(..) => Lane::Search,
         Job::Older(..) => Lane::Page,
         Job::Call("session/cancel" | "$events/result", ..) => Lane::Control,
         Job::Call(
@@ -63,6 +66,47 @@ fn lane(job: &Job) -> Lane {
         ) => Lane::Read,
         _ => Lane::Write,
     }
+}
+
+// Coalesce typing on one worker. A slow index or missing search endpoint
+// must not hold up the catalog, history, or any session mutations.
+fn search_worker(url: String, tx: Sender<Update>) -> mpsc::Sender<(u64, Value, Cancel)> {
+    let (send, recv) = mpsc::channel::<(u64, Value, Cancel)>();
+    thread::spawn(move || {
+        let debounce = Duration::from_millis(180);
+        while let Ok(mut next) = recv.recv() {
+            let mut delay = debounce;
+            loop {
+                match recv.recv_timeout(delay) {
+                    Ok(newer) => {
+                        next = newer;
+                        delay = debounce;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                }
+                let (revision, request, cancel) = &mut next;
+                if cancel.0.lock().unwrap().0 || tx.is_closed() {
+                    break;
+                }
+                let result = Api::login(&url, "none").and_then(|peer| peer.search(request, cancel));
+                // Drop the cloned socket between attempts, keeping cancellation
+                // valid throughout the wait for a newly indexed page.
+                cancel.0.lock().unwrap().1.take();
+                let indexing = result.as_ref().is_ok_and(|page| page.indexing);
+                if cancel.0.lock().unwrap().0
+                    || tx.send_blocking(Update::Search(*revision, result)).is_err()
+                    || !indexing
+                {
+                    break;
+                }
+                request["continuation"] = json!(true);
+                delay = (delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
+            }
+        }
+    });
+    send
 }
 
 // Catalog requests have a single fixed payload per method. Keep at most
@@ -139,6 +183,8 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         }
         let events = subscription(&api, &url, 0, String::new(), &tx);
         let mut follow = Cancel::default();
+        let mut search = Cancel::default();
+        let searches = search_worker(url.clone(), tx.clone());
         let active = Arc::new(AtomicBool::new(true));
         let reads = Refreshes::default();
         let worker = |is_read: bool| {
@@ -158,7 +204,11 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                     }
                     let update = if barrier.blocks(&job) {
                         Update::Response(
-                            "session/prompt",
+                            if matches!(job, Job::Prompt(..)) {
+                                "session/prompt"
+                            } else {
+                                "session/resumeQueue"
+                            },
                             barrier.epoch,
                             Err(anyhow::anyhow!("会话设置未生效，消息未发送，请重选设置")),
                         )
@@ -182,6 +232,17 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                 break;
             }
             let dest = match lane(&job) {
+                Lane::Search => {
+                    let Job::Search(revision, request) = job else {
+                        unreachable!()
+                    };
+                    search.stop();
+                    if !request.is_null() {
+                        search = Cancel::default();
+                        let _ = searches.send((revision, request, search.clone()));
+                    }
+                    continue;
+                }
                 Lane::Follow => {
                     let Job::Follow(epoch, id) = job else {
                         unreachable!()
@@ -212,6 +273,7 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         active.store(false, Ordering::Release);
         events.stop();
         follow.stop();
+        search.stop();
     });
     jobs
 }
@@ -230,6 +292,7 @@ mod tests {
         ] {
             b.record(&Update::Response(name, 4, Err(anyhow::anyhow!("rejected"))));
             assert!(b.blocks(&job));
+            assert!(b.blocks(&Job::Call("session/resumeQueue", 4, Value::Null)));
             b.record(&Update::Response("session/rename", 4, Ok(Value::Null)));
             assert!(b.blocks(&job));
             b.record(&Update::Response(name, 4, Ok(Value::Null)));

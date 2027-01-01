@@ -315,7 +315,7 @@ impl Api {
         loop {
             let request = json!({"address":address(id),"beforeSeq":before,"maxMessages":budget});
             match self.rpc_bounded(
-                "session/page",
+                "session/events",
                 json!({"request":request}),
                 Some(byte_limit(budget)),
             ) {
@@ -367,14 +367,11 @@ impl Api {
         ensure!(result["accepted"] == true, "未收到会话入队确认，已保留草稿");
         Ok(result)
     }
-    fn listen(
+    fn mux(
         &self,
-        epoch: u64,
-        id: &str,
-        budget: usize,
+        limit: usize,
         cancel: &mut Cancel,
-        tx: &Sender<Update>,
-    ) -> Result<()> {
+    ) -> Result<Option<tungstenite::WebSocket<TcpStream>>> {
         let mut req = format!("ws{}/api/remote.mux", &self.origin[4..]).into_client_request()?;
         req.headers_mut().insert("cookie", self.cookie.parse()?);
         req.headers_mut().insert("origin", self.origin.parse()?);
@@ -383,21 +380,54 @@ impl Api {
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         if !cancel.bind(socket.try_clone()?) {
-            return Ok(());
+            return Ok(None);
         }
-        let limit = byte_limit(budget);
         let config = tungstenite::protocol::WebSocketConfig::default()
             .max_frame_size(Some(limit))
             .max_message_size(Some(limit));
-        let (mut ws, _) = tungstenite::client::client_with_config(req, socket, Some(config))
+        let (ws, _) = tungstenite::client::client_with_config(req, socket, Some(config))
             .map_err(|_| anyhow::anyhow!("Harness WebSocket 握手失败"))?;
-        ws.get_mut().set_read_timeout(None)?;
-        let open = |stream: &str, method: &str, args: Value| {
-            Message::text(
-                json!({"type":"open","streamId":stream,"endpoint":method,"payload":{"args":args}})
-                    .to_string(),
-            )
+        Ok(Some(ws))
+    }
+    fn search(&self, request: &Value, cancel: &mut Cancel) -> Result<crate::search::Page> {
+        // Search is a finite stream. Keep the read deadline and a small frame
+        // limit, independently of the active conversation and approval peer.
+        let mut page = crate::search::Page::default();
+        let mut ws = self.mux(2 << 20, cancel)?.context("搜索已取消")?;
+        ws.send(open(
+            "search",
+            "session/searchStream",
+            json!({"request":request}),
+        ))?;
+        loop {
+            let msg = ws.read()?;
+            ensure!(!msg.is_close(), "搜索连接已关闭");
+            if !msg.is_text() {
+                continue;
+            }
+            let packet: Value = serde_json::from_str(msg.to_text()?)?;
+            if packet["streamId"] != "search" {
+                continue;
+            }
+            match s(&packet["type"]) {
+                "item" if page.push(&packet["value"])? => return Ok(page),
+                "end" | "error" => bail!("全文搜索不可用"),
+                _ => (),
+            }
+        }
+    }
+    fn listen(
+        &self,
+        epoch: u64,
+        id: &str,
+        budget: usize,
+        cancel: &mut Cancel,
+        tx: &Sender<Update>,
+    ) -> Result<()> {
+        let Some(mut ws) = self.mux(byte_limit(budget), cancel)? else {
+            return Ok(());
         };
+        ws.get_mut().set_read_timeout(None)?;
         if epoch == 0 {
             ws.send(open("events", "$events", json!({})))?;
             ws.send(open("workspaces", "workspace/follow", json!({})))?;
@@ -497,6 +527,12 @@ impl Api {
         }
     }
 }
+fn open(stream: &str, method: &str, args: Value) -> Message {
+    Message::text(
+        json!({"type":"open","streamId":stream,"endpoint":method,"payload":{"args":args}})
+            .to_string(),
+    )
+}
 #[derive(Debug)]
 struct PageTooLarge;
 impl std::fmt::Display for PageTooLarge {
@@ -546,6 +582,7 @@ pub enum Update {
     Disconnected(u64, String),
     Response(&'static str, u64, Result<Value>),
     Older(u64, Result<Page>),
+    Search(u64, Result<crate::search::Page>),
     Snapshot(u64, Timeline, Value),
     Event(u64, u64, String, Vec<Row>, Value),
     Delta(u64, Value),
@@ -558,6 +595,7 @@ pub enum Update {
 pub enum Job {
     Call(&'static str, u64, Value),
     Older(u64, String, u64),
+    Search(u64, Value),
     Follow(u64, String),
     Begin(u64, Value, Option<(String, String)>, String),
     Prompt(u64, String, String, Option<std::path::PathBuf>, Uuid),
@@ -604,7 +642,7 @@ pub use worker::{setting, start};
 
 fn execute(api: &Api, job: Job) -> Update {
     match job {
-        Job::Follow(..) => unreachable!("subscriptions are handled by the dispatcher"),
+        Job::Follow(..) | Job::Search(..) => unreachable!("streams are handled by the dispatcher"),
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
             "session/prompt",
             epoch,

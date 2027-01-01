@@ -28,7 +28,7 @@ pub fn setup(app: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>) -> bo
     app.sessions
         .push(json!({"sessionId":"test","title":"长会话滚动测试","cwd":"/demo/workspace"}));
     app.selected_row = Some(0);
-    app.filter(cx);
+    app.filter();
     for i in 0..count {
         let (role, label, body) = match i % 4 {
             0 => (

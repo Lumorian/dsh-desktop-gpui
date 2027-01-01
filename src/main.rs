@@ -3,6 +3,7 @@ mod delivery;
 mod harness;
 mod perf;
 mod scroll;
+mod search;
 mod timeline;
 mod view;
 mod workspace;
@@ -67,6 +68,8 @@ struct Desktop {
     selected_row: Option<usize>,
     filtered: Vec<workspace::Entry>,
     registry: workspace::Registry,
+    directory_edit: Option<workspace::DirectoryEdit>,
+    saving_directories: bool,
     searching: bool,
     inspector: bool,
     api_key: Entity<InputState>,
@@ -90,6 +93,7 @@ struct Desktop {
     dirty_tail: Option<usize>,
     timeline: Timeline,
     search: Entity<InputState>,
+    results: search::Search,
     title_input: Entity<InputState>,
     renaming: bool,
     composer: Entity<TextareaState>,
@@ -100,6 +104,7 @@ struct Desktop {
     loading_page: bool,
     running: bool,
     queue: usize,
+    resuming: bool,
     client: String,
     reconnect: bool,
     approvals: delivery::Approvals,
@@ -132,7 +137,7 @@ impl Desktop {
         });
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索会话或目录")
+                .placeholder("搜索会话、正文或目录")
                 .clean_on_escape()
         });
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
@@ -153,7 +158,7 @@ impl Desktop {
         .detach();
         cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
-                this.filter(cx);
+                this.search_sessions(false, cx);
                 cx.notify()
             }
         })
@@ -171,6 +176,8 @@ impl Desktop {
             selected_row: None,
             filtered: vec![],
             registry: Default::default(),
+            directory_edit: None,
+            saving_directories: false,
             searching: false,
             inspector: false,
             key_configured: None,
@@ -198,6 +205,7 @@ impl Desktop {
             list: ListState::new(0, ListAlignment::Top, px(220.)),
             timeline: Timeline::default(),
             search,
+            results: Default::default(),
             title_input,
             renaming: false,
             composer,
@@ -208,6 +216,7 @@ impl Desktop {
             loading_page: false,
             running: false,
             queue: 0,
+            resuming: false,
             client: String::new(),
             reconnect: false,
             approvals: Default::default(),
@@ -288,10 +297,13 @@ impl Desktop {
         self.approvals = Default::default();
         self.reconnect = true;
         self.workspace_ready = false;
+        self.saving_directories = false;
+        self.directory_edit = None;
         self.loaded = false;
         self.loading_page = false;
         self.running = false;
         self.queue = 0;
+        self.resuming = false;
         self.option_pending = None;
         self.error = if self.pending.take().is_some() {
             format!("{reason} · 提交结果未知，已保留草稿，请确认会话记录后重试")
@@ -322,6 +334,7 @@ impl Desktop {
     fn blocked(&self) -> bool {
         self.demo
             || self.client.is_empty()
+            || self.resuming
             || self.pending.is_some()
             || self.option_pending.is_some()
             || !self.failed_options.is_empty()
@@ -339,9 +352,17 @@ impl Desktop {
     fn refresh(&self) {
         self.call("session/list", json!({"_request":{}}))
     }
-    fn filter(&mut self, cx: &App) {
-        let query = self.search.read(cx).value().to_lowercase();
-        self.filtered = self.registry.entries(&self.sessions, &query);
+    fn filter(&mut self) {
+        self.filtered = self.registry.entries(&self.sessions, &self.results);
+    }
+    fn search_sessions(&mut self, more: bool, cx: &App) {
+        let request = self.results.start(&self.search.read(cx).value(), more);
+        self.filter();
+        if let Some(tx) = &self.jobs {
+            let _ = tx.send(Job::Search(self.results.revision, request));
+        } else {
+            self.results.note = "仅搜索标题、目录和 ID";
+        }
     }
     fn attach(&self, cx: &mut Context<Self>) {
         if self.pending.is_some() || self.demo {
@@ -386,6 +407,57 @@ impl Desktop {
         })
         .detach();
     }
+    fn add_directories(&self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.directory_edit else {
+            return;
+        };
+        let token = edit.token;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            directories: true,
+            files: false,
+            multiple: true,
+            prompt: Some("添加工作区目录".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(edit) = &mut this.directory_edit
+                        && edit.token == token
+                        && !this.saving_directories
+                    {
+                        for path in paths {
+                            if let Some(path) = path.to_str() {
+                                if !edit.paths.iter().any(|p| p == path) {
+                                    edit.paths.push(path.into());
+                                }
+                            } else {
+                                this.error = "Harness 仅支持 UTF-8 目录路径".into();
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    fn save_directories(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.directory_edit else {
+            return;
+        };
+        if self.saving_directories || !self.workspace_ready {
+            return;
+        }
+        match edit.request(&self.registry) {
+            Ok(args) => {
+                self.error.clear();
+                self.saving_directories = true;
+                self.call("workspace/updateEnvironment", args);
+            }
+            Err(e) => self.error = e.to_string(),
+        }
+        cx.notify();
+    }
     fn current(&self) -> Option<&Value> {
         self.sessions.get(self.selected_row?)
     }
@@ -404,6 +476,7 @@ impl Desktop {
             .unwrap_or("standard")
     }
     fn panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.directory_edit = None;
         self.renaming = false;
         self.detail = None;
         self.confirm = None;
@@ -426,6 +499,7 @@ impl Desktop {
         if self.pending.is_some() || self.option_pending.is_some() {
             return;
         }
+        self.directory_edit = None;
         self.renaming = false;
         self.detail = None;
         self.confirm = None;
@@ -467,6 +541,7 @@ impl Desktop {
         self.loaded = false;
         self.running = false;
         self.queue = 0;
+        self.resuming = false;
         self.loading_page = false;
         self.model.clear();
         self.new_model = None;
@@ -494,6 +569,25 @@ impl Desktop {
             );
             self.renaming = false;
         }
+        cx.notify();
+    }
+    fn can_resume(&self, cx: &App) -> bool {
+        !self.session.is_empty()
+            && !self.running
+            && self.queue > 0
+            && self.composer.read(cx).value().trim().is_empty()
+            && !self.attachments.contains_key(&self.session)
+    }
+    fn resume_queue(&mut self, cx: &mut Context<Self>) {
+        if self.blocked() || !self.can_resume(cx) || self.panel != Panel::Chat {
+            return;
+        }
+        self.resuming = true;
+        self.error.clear();
+        self.call(
+            "session/resumeQueue",
+            json!({"request":{"sessionId":self.session}}),
+        );
         cx.notify();
     }
     fn send(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
@@ -591,6 +685,9 @@ impl Desktop {
                     self.panel(self.panel, cx);
                 }
                 self.refresh();
+                if self.searching {
+                    self.search_sessions(false, cx);
+                }
                 self.call("models/catalog", json!({}));
                 self.call("agentPresets/list", json!({}));
                 self.call("permissionPresets/catalog", json!({}));
@@ -599,6 +696,12 @@ impl Desktop {
                 }
             }
             Update::WorkspaceOffline => self.workspace_ready = false,
+            Update::Search(revision, result) => {
+                if !self.results.apply(revision, result) {
+                    return false;
+                }
+                self.filter();
+            }
             Update::Workspace(v) => {
                 if matches!(s(&v["type"]), "baseline" | "replace") && v["value"]["items"].is_array()
                 {
@@ -608,7 +711,7 @@ impl Desktop {
                     return false;
                 }
                 self.registry.apply(v);
-                self.filter(cx);
+                self.filter();
             }
             Update::Answered(client, event, result) => {
                 if client != self.client {
@@ -702,11 +805,22 @@ impl Desktop {
                         method,
                         "session/selectModel"
                             | "session/cancel"
+                            | "session/resumeQueue"
                             | "permissionPresets/set"
                             | "agentPresets/select"
                     )
                 {
                     return false;
+                }
+                if method == "session/resumeQueue" {
+                    self.resuming = false;
+                }
+                if method == "workspace/updateEnvironment" {
+                    self.saving_directories = false;
+                    if result.is_ok() {
+                        // The ordered workspace stream owns the saved list.
+                        self.directory_edit = None;
+                    }
                 }
                 if harness::setting(method) {
                     self.option_pending = None;
@@ -750,16 +864,19 @@ impl Desktop {
                             .sessions
                             .iter()
                             .position(|v| v["sessionId"] == self.session);
-                        self.filter(cx);
+                        self.filter();
                     }
                     "session/rename" => self.refresh(),
+                    "session/resumeQueue" if data["accepted"] != true => {
+                        self.error = "服务未确认继续发送队列，请检查会话状态".into();
+                    }
                     "workspace/create" | "workspace/initializeDefault" => {
                         if let Some(id) = data["workspace"]["workspaceId"].as_str() {
                             self.registry
                                 .apply(json!({"type":"upsert","workspace":data["workspace"]}));
                             self.registry.selected = id.into();
                             self.registry.collapsed.remove(id);
-                            self.filter(cx);
+                            self.filter();
                             if method == "workspace/create" && self.pending.is_none() {
                                 if self.session.is_empty() {
                                     self.panel(Panel::Chat, cx)
