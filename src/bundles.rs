@@ -131,6 +131,22 @@ fn name_of(v: &Value) -> String {
         .unwrap_or_else(|| s(&v["name"]))
         .to_owned()
 }
+/// Which package it really is, beside the title that it chose for itself.
+fn identity(v: &Value) -> String {
+    format!("包名 {} · 来源 {}", s(&v["name"]), source_of(v))
+}
+fn source_of(v: &Value) -> &str {
+    match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
+        ("", _) if v["availability"] == "installation" => "随 DSH 提供",
+        ("", "") => "未知",
+        ("", target) => target,
+        (source, _) => source,
+    }
+}
+/// A line that is never cut.
+fn whole(text: String) -> Div {
+    div().text_xs().text_color(rgb(MUTED)).child(text)
+}
 fn text_of(v: &Value) -> String {
     localized(&v["meta"]["description"])
         .unwrap_or_else(|| s(&v["description"]))
@@ -438,10 +454,12 @@ impl Desktop {
                 Change::Enable(false) => format!("停用 {title}？使用它的会话会失去相应功能。"),
                 Change::Remove => format!("卸载 {title}？插件文件会从当前配置中移除。"),
             };
+            let about = found.map_or_else(|| format!("包名 {name}"), identity);
+            let question = col().flex_1().min_w_0().gap_1().child(text);
             return Some(
                 base(0xfff6e0).child(
                     row()
-                        .child(div().flex_1().min_w_0().child(text))
+                        .child(question.child(whole(about.clone()).mark(format!("about {about}"))))
                         .child(button("cancel-bundle", "x", "取消").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.bundles.confirm = None;
@@ -612,7 +630,7 @@ impl Desktop {
         }
         for (ns, pic, (title, text)) in pages {
             list = list.child(
-                entry(ns, pic, title, text)
+                entry(ns, pic, title, None, text)
                     .mark(format!("page-{ns}"))
                     .children(self.unsaved(ns))
                     .child(icon("chevron-right").size(px(14.)).text_color(rgb(MUTED)))
@@ -636,8 +654,9 @@ impl Desktop {
             for bundle in bundles {
                 let name = s(&bundle["name"]).to_owned();
                 let open = name.clone();
+                let (title, which) = (name_of(bundle), Some(identity(bundle)));
                 list = list.child(
-                    entry(&name, "plugin-pinwheel", name_of(bundle), text_of(bundle))
+                    entry(&name, "plugin-pinwheel", title, which, text_of(bundle))
                         .mark(format!("bundle-{name}"))
                         .child(self.bundle_switch(bundle, cx))
                         .on_click(cx.listener(move |this, _, _, cx| this.open_bundle(&open, cx))),
@@ -698,11 +717,7 @@ impl Desktop {
     }
     fn bundle_page(&self, bundle: &Value, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = s(&bundle["name"]).to_owned();
-        let source = match s(&bundle["source"]) {
-            "" if bundle["installed"] == true => "已安装",
-            "" => "内置",
-            source => source,
-        };
+        let source = source_of(bundle);
         let version = match s(&bundle["version"]) {
             "" => s(&bundle["installTarget"]["version"]),
             version => version,
@@ -827,7 +842,13 @@ impl Desktop {
     }
 }
 
-fn entry(id: &str, pic: &'static str, title: String, text: String) -> Stateful<Div> {
+fn entry(
+    id: &str,
+    pic: &'static str,
+    title: String,
+    which: Option<String>,
+    text: String,
+) -> Stateful<Div> {
     row()
         .id(SharedString::from(format!("entry-{id}")))
         .py(px(9.))
@@ -848,6 +869,7 @@ fn entry(id: &str, pic: &'static str, title: String, text: String) -> Stateful<D
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().child(title))
+                .children(which.map(|which| whole(which.clone()).mark(format!("text {which}"))))
                 .child(small(text)),
         )
 }

@@ -181,11 +181,13 @@ impl Stage {
             .unwrap();
         self.cx.run_until_parked();
     }
-    /// Whether an element with this mark is drawn.
+    /// Whether an element with this mark is drawn. Without its content, it
+    /// takes no space.
     pub fn shows(&mut self, name: &str) -> bool {
         view::MARKS.with_borrow_mut(HashMap::clear);
         self.draw();
-        view::MARKS.with_borrow(|marks| marks.contains_key(name))
+        let place = view::MARKS.with_borrow(|marks| marks.get(name).copied());
+        place.is_some_and(|place| !place.is_empty())
     }
     pub fn size(&mut self, name: &str) -> Size<Pixels> {
         self.place(name).size

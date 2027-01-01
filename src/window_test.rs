@@ -794,6 +794,56 @@ fn open_plugins(stage: &mut Stage) {
     stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
 }
 
+/// Each plugin chooses its own title, also that of another one.
+#[test]
+fn plugins_with_one_title_can_be_told_apart() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.act(|app, _, cx| app.panel(crate::Panel::Plugins, cx));
+    let named = |name: &str, rest: Value| {
+        let mut plugin = json!({"name":name,"meta":{"title":{"zh":"日历"}},
+            "installed":true,"enabled":true,"removable":true});
+        plugin
+            .as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        plugin
+    };
+    let list = json!([
+        named(
+            "calendar",
+            json!({"availability":"installation","installTarget":{"spec":"x@1"}})
+        ),
+        named(
+            "calendar-2",
+            json!({"availability":"profile","source":"calendar-2@^1.0.0"})
+        ),
+        named(
+            "calendar-3",
+            json!({"availability":"missing","installed":false,"official":true,
+            "installTarget":{"spec":"calendar-3@2.0.0"}})
+        ),
+    ]);
+    stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
+    let lines = [
+        "包名 calendar · 来源 随 DSH 提供",
+        "包名 calendar-2 · 来源 calendar-2@^1.0.0",
+        "包名 calendar-3 · 来源 calendar-3@2.0.0",
+    ];
+    for line in lines {
+        assert!(stage.shows(&format!("text {line}")), "{line}");
+    }
+    let asked = |stage: &mut Stage| lines.map(|line| stage.shows(&format!("about {line}")));
+    assert_eq!(asked(&mut stage), [false; 3]);
+    stage.click("switch-calendar-2");
+    assert_eq!(asked(&mut stage), [false, true, false]);
+    stage.click("switch-calendar");
+    assert_eq!(asked(&mut stage), [true, false, false]);
+    stage.click("bundle-calendar-2");
+    assert_eq!(asked(&mut stage), [false; 3]);
+    stage.click("remove-bundle");
+    assert_eq!(asked(&mut stage), [false, true, false]);
+}
+
 /// What is installed is what was checked and shown.
 #[test]
 fn the_plugin_on_the_card_is_the_one_that_is_installed() {
