@@ -868,18 +868,23 @@ impl Link {
 
 #[cfg(all(test, not(windows)))]
 impl Link {
-    /// A link without a connection, and the requests that it was given.
-    pub fn idle() -> (Self, impl Fn() -> Vec<(&'static str, Value)>) {
+    /// A link without a connection, and what it was given: requests by their
+    /// method, and input by the stream it goes to.
+    pub fn idle() -> (Self, impl Fn() -> Vec<(String, Value)>) {
         let (orders, inbox) = mpsc::channel();
         let cancel = Cancel::default();
-        let calls = move || {
-            let calls = inbox.try_iter().filter_map(|order| match order {
-                Order::Call(method, args) => Some((method, args)),
-                Order::Send(_) => None,
+        let given = move || {
+            let given = inbox.try_iter().filter_map(|order| match order {
+                Order::Call(method, args) => Some((method.to_owned(), args)),
+                Order::Send(message) => {
+                    let mut item: Value = serde_json::from_str(message.to_text().ok()?).ok()?;
+                    let stream = s(&item["streamId"]).to_owned();
+                    (item["type"] == "item").then(|| (stream, item["value"].take()))
+                }
             });
-            calls.collect()
+            given.collect()
         };
-        (Self { orders, cancel }, calls)
+        (Self { orders, cancel }, given)
     }
 }
 

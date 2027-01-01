@@ -14,6 +14,8 @@ use std::{cell::Cell, ops::Range, rc::Rc};
 const SIZE: f32 = 13.;
 const HEIGHT: f32 = 18.;
 const PADDING: f32 = 8.;
+/// How long a composition that was broken off can still be committed.
+const LATE: Duration = Duration::from_millis(500);
 
 actions!(terminal, [Tab, BackTab, Copy, Paste, Toggle]);
 
@@ -47,6 +49,13 @@ struct Shell {
     path: String,
     name: String,
 }
+/// What the input method writes belongs to the terminal in which it was begun,
+/// whichever is open when it is done.
+struct Composition {
+    terminal: String,
+    /// When it was broken off. X11 can commit it all the same.
+    over: Option<std::time::Instant>,
+}
 
 pub struct Shells {
     url: String,
@@ -74,6 +83,8 @@ pub struct Shells {
     title: Entity<InputState>,
     renaming: bool,
     metrics: Rc<Cell<Metrics>>,
+    composition: Option<Composition>,
+    /// What is shown of it at the cursor.
     marked: String,
     dragging: bool,
     wheel: f32,
@@ -89,6 +100,10 @@ impl Shells {
             }
         })
         .detach();
+        let focus = cx.focus_handle();
+        // From now on, the input method writes for something else.
+        cx.on_blur(&focus, w, |this, _, cx| this.break_off(cx))
+            .detach();
         Self {
             url: String::new(),
             session: String::new(),
@@ -110,10 +125,11 @@ impl Shells {
             title,
             renaming: false,
             metrics: Rc::default(),
+            composition: None,
             marked: String::new(),
             dragging: false,
             wheel: 0.,
-            focus: cx.focus_handle(),
+            focus,
         }
     }
     /// Show the terminals of a session. An empty one closes the connection,
@@ -275,7 +291,10 @@ impl Shells {
         // Keep the old picture until the new one arrives.
         match &mut self.active {
             Some(screen) if screen.info.id == id => screen.detach(),
-            _ => self.active.insert(Screen::new(info)).limits = limits,
+            _ => {
+                self.active.insert(Screen::new(info)).limits = limits;
+                self.marked.clear();
+            }
         }
         self.last.insert(self.session.clone(), id.clone());
         self.renaming = false;
@@ -508,7 +527,12 @@ impl Shells {
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         // While composing, keys belong to the input method.
-        if stroke.modifiers.platform || !self.marked.is_empty() {
+        if self.composes() {
+            return;
+        }
+        // The user goes on, so nothing is late any more.
+        self.composition = None;
+        if stroke.modifiers.platform {
             return;
         }
         let held = Held {
@@ -521,6 +545,19 @@ impl Shells {
             self.send(cx, |screen| screen.write(text));
             cx.stop_propagation();
         }
+    }
+    /// Whether the input method is writing, for this terminal or another one.
+    fn composes(&self) -> bool {
+        let composition = self.composition.as_ref();
+        composition.is_some_and(|composition| composition.over.is_none())
+    }
+    /// The input method stops, and nothing was committed.
+    fn break_off(&mut self, cx: &mut Context<Self>) {
+        self.marked.clear();
+        if let Some(composition) = &mut self.composition {
+            composition.over = Some(cx.background_executor().now());
+        }
+        cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.active.as_ref().and_then(Screen::selected) {
@@ -915,12 +952,14 @@ impl EntityInputHandler for Shells {
             reversed: false,
         })
     }
+    /// Also while it writes for another terminal. Linux only tells that it
+    /// stopped if something is marked.
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+        self.composes()
+            .then(|| 0..self.marked.encode_utf16().count())
     }
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked.clear();
-        cx.notify();
+        self.break_off(cx);
     }
     fn replace_text_in_range(
         &mut self,
@@ -930,6 +969,15 @@ impl EntityInputHandler for Shells {
         cx: &mut Context<Self>,
     ) {
         self.marked.clear();
+        cx.notify();
+        let now = cx.background_executor().now();
+        let begun = self.composition.take().filter(|composition| {
+            let over = composition.over;
+            over.is_none_or(|over| now.duration_since(over) < LATE)
+        });
+        if begun.is_some_and(|begun| !self.shows(&begun.terminal)) {
+            return;
+        }
         let text = text.replace('\n', "\r");
         self.send(cx, |screen| screen.write(text));
     }
@@ -941,8 +989,23 @@ impl EntityInputHandler for Shells {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = text.into();
-        cx.notify();
+        if text.is_empty() {
+            return self.break_off(cx);
+        }
+        let Some(open) = self.active.as_ref().map(|screen| &screen.info.id) else {
+            return;
+        };
+        if !self.composes() {
+            self.composition = Some(Composition {
+                terminal: open.clone(),
+                over: None,
+            });
+        }
+        let begun = self.composition.as_ref();
+        if begun.is_some_and(|begun| begun.terminal == *open) {
+            self.marked = text.into();
+            cx.notify();
+        }
     }
     /// Where the input method opens its list.
     fn bounds_for_range(
@@ -1105,9 +1168,172 @@ impl Shells {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    use super::{Limits, Link, Signal};
+    use super::{LATE, Limits, Link, Shells, Signal};
     use crate::screens::Stage;
+    use gpui::{Context, Entity, EntityInputHandler, Window};
     use serde_json::{Value, json};
+
+    /// Terminals of a session, and what is sent to them.
+    struct Desk<F> {
+        stage: Stage,
+        shells: Entity<Shells>,
+        given: F,
+    }
+    fn desk() -> Desk<impl Fn() -> Vec<(String, Value)>> {
+        let (mut stage, _jobs) = Stage::alone();
+        let (link, given) = Link::idle();
+        let shells = stage.act(|app, w, cx| {
+            // Without this, the focus does not count.
+            w.activate_window();
+            (app.inspector, app.terminal) = (true, true);
+            app.url = "http://127.0.0.1:1".into();
+            app.shells.update(cx, |shells, _| {
+                (shells.session, shells.url) = ("test".into(), app.url.clone());
+                shells.link = Some(link);
+                shells.limits = Some(Limits::read(&Value::Null));
+            });
+            app.shells.clone()
+        });
+        Desk {
+            stage,
+            shells,
+            given,
+        }
+    }
+    impl<F: Fn() -> Vec<(String, Value)>> Desk<F> {
+        fn act<T>(
+            &mut self,
+            act: impl FnOnce(&mut Shells, &mut Window, &mut Context<Shells>) -> T,
+        ) -> T {
+            let shells = self.shells.clone();
+            let done = self
+                .stage
+                .act(|_, w, cx| shells.update(cx, |shells, cx| act(shells, w, cx)));
+            self.stage.shows("");
+            done
+        }
+        /// Open a tab, as a click on it does.
+        fn open(&mut self, id: &str) {
+            self.act(|shells, _, cx| {
+                shells.attach(id.into(), cx);
+                let info = json!({"id":id,"title":id,"state":"running","cols":80,"rows":24});
+                let first = json!({"type":"snapshot","writable":true,"screen":"","info":info});
+                shells.signal(Signal::Item(shells.stream(), first), cx);
+            });
+        }
+        /// What was typed into the open terminal. Nothing may go elsewhere.
+        fn typed(&mut self) -> String {
+            let open = self.act(|shells, _, _| shells.stream());
+            let given = (self.given)().into_iter();
+            let typed = given.filter(|(_, item)| item["typed"] == true);
+            let typed = typed.map(|(stream, item)| {
+                assert_eq!(stream, open);
+                item["data"].as_str().unwrap().to_owned()
+            });
+            typed.collect()
+        }
+        /// What the system calls while the input method writes.
+        fn compose(&mut self, text: &str) -> String {
+            self.act(|shells, w, cx| {
+                shells.replace_and_mark_text_in_range(None, text, None, w, cx);
+                shells.marked.clone()
+            })
+        }
+        fn commit(&mut self, text: &str) -> String {
+            self.act(|shells, w, cx| shells.replace_text_in_range(None, text, w, cx));
+            assert!(!self.composing());
+            self.typed()
+        }
+        /// Linux only says that it ended if something is marked.
+        fn composing(&mut self) -> bool {
+            self.act(|shells, w, cx| {
+                let composing = shells.marked_text_range(w, cx).is_some();
+                assert!(composing || shells.marked.is_empty(), "it is still shown");
+                composing
+            })
+        }
+        fn key(&mut self, key: &'static str) -> String {
+            self.act(|shells, w, cx| w.focus(&shells.focus, cx));
+            self.stage.key(key);
+            self.typed()
+        }
+    }
+
+    /// The input method does not know about terminals. What was begun in one
+    /// must not reach another.
+    #[test]
+    fn a_composition_stays_with_its_terminal() {
+        // It goes on after the change, and is committed.
+        let mut desk = desk();
+        desk.open("a");
+        assert_eq!(desk.compose("ni"), "ni");
+        desk.open("b");
+        assert_eq!(desk.compose("nihao"), "", "it is not written here");
+        assert!(desk.composing());
+        assert_eq!(desk.key("up"), "", "the key is for the input method");
+        assert_eq!(desk.commit("你好"), "");
+        assert_eq!(desk.key("up"), "\u{1b}[A");
+        // What is begun here is written here.
+        assert_eq!(desk.compose("hao"), "hao");
+        assert_eq!(desk.commit("好"), "好");
+        // It was not for this one, so it goes on when the user is back.
+        desk.compose("ni");
+        desk.open("a");
+        assert_eq!(desk.compose("nih"), "");
+        desk.open("b");
+        assert_eq!(desk.compose("nihao"), "nihao");
+        assert_eq!(desk.commit("你好"), "你好");
+        // Each system has its own way to say that nothing comes of it.
+        for end in 0..3 {
+            desk.open("a");
+            desk.compose("ni");
+            desk.open("b");
+            desk.act(|shells, w, cx| match end {
+                0 => shells.replace_and_mark_text_in_range(None, "", None, w, cx),
+                1 => shells.replace_text_in_range(Some(0..0), "", w, cx),
+                _ => shells.unmark_text(w, cx),
+            });
+            assert!(!desk.composing());
+            assert_eq!(desk.compose("hao"), "hao", "{end}");
+            assert_eq!(desk.commit("好"), "好", "{end}");
+        }
+    }
+
+    /// X11 breaks it off with the click on another tab, and may commit it then.
+    #[test]
+    fn a_late_commit_does_not_reach_the_next_terminal() {
+        let mut desk = desk();
+        for next in ["nothing", "a key", "a word", "a while", "elsewhere"] {
+            desk.open("a");
+            desk.act(|shells, w, cx| w.focus(&shells.focus, cx));
+            desk.compose("ni");
+            if next == "elsewhere" {
+                // The input method does not tell that it goes on there.
+                desk.stage.act(|app, w, cx| {
+                    let composer = app.composer.clone();
+                    composer.update(cx, |input, cx| input.focus(w, cx));
+                });
+                desk.stage.shows("");
+            } else {
+                desk.act(|shells, w, cx| shells.unmark_text(w, cx));
+            }
+            assert!(!desk.composing());
+            desk.open("b");
+            match next {
+                "nothing" => assert_eq!(desk.commit("你"), ""),
+                "a key" => assert_eq!(desk.key("up"), "\u{1b}[A"),
+                "a word" => assert_eq!(desk.compose("hao"), "hao"),
+                _ => desk.stage.cx.advance_clock(LATE),
+            }
+            // By now, it is what the user writes here.
+            assert_eq!(desk.commit("好"), "好", "{next}");
+        }
+        // Before the change, it is not late.
+        desk.open("a");
+        desk.compose("ni");
+        desk.act(|shells, w, cx| shells.unmark_text(w, cx));
+        assert_eq!(desk.commit("你"), "你");
+    }
 
     /// The Harness ends a terminal that gets more than it takes.
     #[test]
@@ -1172,7 +1398,8 @@ mod tests {
         assert_eq!(longest(&mut stage), 100);
         let usual = json!({"maxInputBytes":65536,"maxCols":500,"maxRows":200});
         signal(&mut stage, reply("terminal/environment", usual));
-        assert!(calls().is_empty(), "nobody asked for another one");
+        let asked = calls().iter().any(|(name, _)| name == "terminal/create");
+        assert!(!asked, "nobody asked for another one");
         open(&mut stage, "b", 1 << 18);
         let (columns, rows) = size(&mut stage);
         assert!(columns > 30 && rows > 12, "{columns} {rows}");
@@ -1257,7 +1484,7 @@ mod tests {
         let sent = || -> Vec<(Value, Value)> {
             let calls = calls().into_iter();
             calls
-                .filter(|(method, _)| *method == "terminal/handBack")
+                .filter(|(method, _)| method == "terminal/handBack")
                 .map(|(_, args)| (args["id"].clone(), args["confirmed"].clone()))
                 .collect()
         };
