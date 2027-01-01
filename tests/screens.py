@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import socketserver
 import struct
 import subprocess
@@ -178,8 +179,8 @@ class Api:
         link.request("GET", f"/connect?token={token}&interactions=none", headers={"Origin": self.origin})
         self.cookie = link.getresponse().getheader("set-cookie").split(";")[0]
 
-    def __call__(self, method, **args):
-        link = http.client.HTTPConnection(*self.address, timeout=60)
+    def __call__(self, method, seconds=60, **args):
+        link = http.client.HTTPConnection(*self.address, timeout=seconds)
         body = dict(type="client-request", rpcId=str(uuid.uuid4()), method=method, payload=dict(args=args))
         link.request("POST", "/api/" + method, json.dumps(body),
                      {"Content-Type": "application/json", "Cookie": self.cookie, "Origin": self.origin})
@@ -226,6 +227,20 @@ export function apply(ctx) {
         (folder / name).write_text(text, encoding="utf-8")
 
 
+def wait_until_active(api, title, request, limit=60):
+    """Stop the script when a session still cannot be used after this time."""
+    end, state = time.monotonic() + limit, None
+    while (left := end - time.monotonic()) > 0:
+        try:
+            state = api("session/state", seconds=left, request=request)
+        except socket.timeout:
+            break
+        if state["active"]:
+            return
+        time.sleep(.05)
+    raise SystemExit(f"{title}: not active after {limit} s, last state {json.dumps(state, ensure_ascii=False)}")
+
+
 def seed(api, folder):
     """One session per scene. A question or an approval stays open."""
     workspace = api("workspace/create", request=dict(path=str(folder)))["workspace"]["workspaceId"]
@@ -235,8 +250,7 @@ def seed(api, folder):
         session = api("session/create", request=dict(workspaceId=workspace))["sessionId"]
         request = dict(sessionId=session)
         api("session/selectModel", request=dict(request, provider="local-test", model="echo"))
-        while not api("session/state", request=request)["active"]:
-            time.sleep(.05)
+        wait_until_active(api, title, request)
         api("permissionPresets/set", request=dict(request, preset="workspace-write"))
         if scene == "plan":
             api("commands/execute", agentId=session, line="/plan", submittedAttachments=[])
