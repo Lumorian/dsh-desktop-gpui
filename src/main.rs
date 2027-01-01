@@ -1252,6 +1252,7 @@ impl Desktop {
                 self.list.set_follow_mode(FollowMode::Tail);
                 let seq = model["asOf"].as_u64().unwrap_or_default();
                 self.projected((seq, 0), &model, w, cx);
+                self.results_read(None, w, cx);
             }
             Update::Older(n, page) if n == self.epoch => {
                 self.flush_tail();
@@ -1266,6 +1267,7 @@ impl Desktop {
                         }
                         self.list.splice(0..0, change.added);
                         self.claim_questions();
+                        self.results_read(None, w, cx);
                     }
                     Err(e) => self.error = e.to_string(),
                 }
@@ -1331,9 +1333,13 @@ impl Desktop {
                 {
                     self.invalidate_tail(start);
                 }
+                let result = batch.result();
                 let changed = self.timeline.commit(batch);
                 if kind == "approval/asked" {
                     self.claim_questions();
+                }
+                if let Some(call) = result {
+                    self.results_read(Some(&call), w, cx);
                 }
                 if let Some(start) = changed {
                     self.invalidate_tail(start);

@@ -19,9 +19,9 @@ const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 }
 /// from another stream, and can be on a page of the history that is not loaded.
 const READING: Duration = Duration::from_secs(3);
 
-/// How long an answer that was taken can turn out to be late. That news and
-/// the reply to the answer come over two connections.
-const LATE: Duration = Duration::from_secs(60);
+/// How many answers are kept in case they were late. That news comes over
+/// another connection than the reply, so no time is long enough to wait for it.
+const KEPT: usize = 32;
 
 /// What an approval shows of its call. A call can hold a whole file, so it is
 /// only read once.
@@ -68,8 +68,8 @@ pub struct Desk {
     unread: Option<(String, bool, Task<()>)>,
     /// The requests of the open session, also those that have ended.
     claims: Vec<Claim>,
-    /// Questions that this client answered, and when.
-    answered: Vec<(Instant, Ask)>,
+    /// Questions that this client answered, until the history has the answer.
+    answered: Vec<Ask>,
     /// Calls of the open session whose question is not settled.
     listed: HashSet<String>,
     /// The approval that the user selected. The focus alone stays where it
@@ -411,19 +411,20 @@ impl Desktop {
         // The Harness withdraws a question from every client but the one whose
         // answer it took. An answer that came too late gets the same reply, in
         // front of this news or after it.
-        self.desk.answered.retain(|(at, _)| at.elapsed() < LATE);
         if answered {
-            let done = at.map(|at| (Instant::now(), self.take_ask(at)));
+            let done = at.map(|at| self.take_ask(at));
             self.desk.answered.extend(done);
+            let extra = self.desk.answered.len().saturating_sub(KEPT);
+            self.desk.answered.drain(..extra);
         } else {
             let mut answered = self.desk.answered.iter();
-            let late = answered.position(|(_, ask)| ask.event.as_deref() == Some(event));
-            let late = late.map(|at| self.desk.answered.remove(at).1);
+            let late = answered.position(|ask| ask.event.as_deref() == Some(event));
+            let late = late.map(|at| self.desk.answered.remove(at));
             if let Some(mut ask) = at.map(|at| self.take_ask(at)).or(late) {
                 // The session may go on without an answer, and lists that in a
                 // moment. Then the card returns with all that was chosen.
-                let open = ask.agent != self.session || self.desk.listed.contains(&ask.call);
-                if open && !ask.call.is_empty() {
+                let unread = ask.agent != self.session || !self.loaded;
+                if (unread || self.desk.listed.contains(&ask.call)) && !ask.call.is_empty() {
                     ask.busy = false;
                     self.desk.lost.push(ask);
                 } else {
@@ -432,6 +433,42 @@ impl Desktop {
             }
         }
         self.sync_ask(w, cx);
+    }
+    /// Whether the history has exactly this answer. Then it was taken.
+    fn recorded(&self, ask: &Ask) -> bool {
+        // A record can have an empty id as well.
+        if ask.agent != self.session || ask.call.is_empty() {
+            return false;
+        }
+        let call = self.timeline.calls.get(&ask.call);
+        let output = call.and_then(|call| serde_json::from_str::<Value>(&call.output).ok());
+        output == Some(ask.batch())
+    }
+    /// Drop the answers that count, with their cards. Nothing else tells that,
+    /// and another part of the history, or another session, can be on screen
+    /// later. So look whenever there is something new.
+    fn confirm_answers(
+        &mut self,
+        counts: impl Fn(&Self, &Ask) -> bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answered = std::mem::take(&mut self.desk.answered).into_iter();
+        self.desk.answered = answered.filter(|ask| !counts(self, ask)).collect();
+        let sent = |this: &Self| {
+            let mut asks = this.desk.asks.iter();
+            asks.position(|ask| ask.busy && counts(this, ask))
+        };
+        while let Some(at) = sent(self) {
+            self.take_ask(at);
+            self.sync_ask(w, cx);
+        }
+    }
+    /// There is a result of this call, or a page of the history. A result can
+    /// be long, so others are not read again.
+    pub fn results_read(&mut self, call: Option<&str>, w: &mut Window, cx: &mut Context<Self>) {
+        let new = |ask: &Ask| call.is_none_or(|call| ask.call == call);
+        self.confirm_answers(|this, ask| new(ask) && this.recorded(ask), w, cx);
     }
     /// Move what was typed for a question that ended into the composer. What
     /// is already there stays as it is, and the text becomes another draft.
@@ -519,6 +556,17 @@ impl Desktop {
         let calls = rows.iter().map(|row| s(&row["callId"]).to_owned());
         self.desk.listed = calls.collect();
         let session = self.session.clone();
+        // An answer that came after the session went on is only listed here.
+        // So are those to earlier calls, and one of them can have the same id.
+        let settled = view["settled"].as_array().map_or(&[][..], Vec::as_slice);
+        let listed = |ask: &Ask| {
+            let named = |row: &&Value| row["callId"] == *ask.call;
+            let last = settled.iter().rfind(named);
+            ask.agent == session
+                && !rows.iter().any(|row| named(&row))
+                && last.is_some_and(|row| row["answers"] == ask.batch()["answers"])
+        };
+        self.confirm_answers(|_, ask| listed(ask), w, cx);
         let active: Vec<_> = rows
             .iter()
             .filter_map(|row| Ask::continued(&session, row))
@@ -541,7 +589,7 @@ impl Desktop {
                 && !rows.iter().any(|row| row["callId"] == *ask.call)
         });
         self.desk.lost = lost;
-        for mut ask in ended.into_iter().chain(missed) {
+        for mut ask in ended {
             if ask.busy {
                 ask.over = true;
                 self.desk.asks.push(ask);
@@ -549,16 +597,31 @@ impl Desktop {
                 self.keep_text(&ask, w, cx);
             }
         }
+        for mut ask in missed {
+            if listed(&ask) || self.recorded(&ask) {
+                continue;
+            }
+            if ask.busy {
+                self.keep_copy(&mut ask, cx);
+            } else {
+                self.keep_text(&ask, w, cx);
+            }
+        }
         for mut ask in active {
-            // Move the draft over when the foreground wait just ended.
-            let open = self.desk.asks.iter().position(|other| {
-                other.event.is_some() && other.agent == session && other.call == ask.call
-            });
-            if let Some(at) = open {
-                let old = self.take_ask(at);
-                if old.questions.len() == ask.questions.len() {
-                    (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
-                }
+            // Move the draft over when the foreground wait just ended. An answer
+            // is too late then, and the news of that can still be on its way.
+            let same = |other: &Ask| {
+                other.event.is_some()
+                    && other.agent == session
+                    && other.call == ask.call
+                    && other.questions == ask.questions
+            };
+            let open = self.desk.asks.iter().position(same);
+            let late = self.desk.answered.iter().position(same);
+            let old = open.map(|at| self.take_ask(at));
+            let old = old.or_else(|| Some(self.desk.answered.remove(late?)));
+            if let Some(old) = old {
+                (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
             }
             self.add_ask(ask, w, cx);
         }
@@ -566,28 +629,41 @@ impl Desktop {
     }
     /// What is still open will be named again. Only for a question of a tool
     /// call, it is also told when it ended. The text for any other one stays
-    /// within reach as a draft.
+    /// within reach as a draft. That an answer was late is not told any more.
     pub fn asks_disconnected(&mut self, cx: &App) {
-        for mut ask in std::mem::take(&mut self.desk.asks) {
-            let text = ask.leftover();
-            if ask.call.is_empty() && !text.is_empty() {
-                let note = if ask.busy {
-                    "连接中断，回答的提交结果未知，填写的内容保留在这份草稿里"
-                } else {
-                    "连接中断，为提问填写的内容保留在这份草稿里"
-                };
-                ask.copy = Some(Uuid::new_v4());
-                let copy = Draft {
-                    text,
-                    note: note.into(),
-                    copy: ask.copy,
-                    ..Draft::default()
-                };
-                self.keep(&ask.agent, copy, cx);
+        for mut ask in std::mem::take(&mut self.desk.answered) {
+            if ask.call.is_empty() {
+                self.keep_copy(&mut ask, cx);
+            } else {
+                self.desk.lost.push(ask);
             }
-            ask.busy = false;
+        }
+        for mut ask in std::mem::take(&mut self.desk.asks) {
+            if ask.call.is_empty() {
+                self.keep_copy(&mut ask, cx);
+            }
             self.desk.lost.push(ask);
         }
+    }
+    /// Keep what was typed as a draft, and say that the connection was lost.
+    fn keep_copy(&mut self, ask: &mut Ask, cx: &App) {
+        let text = ask.leftover();
+        if text.is_empty() {
+            return;
+        }
+        let note = if ask.busy {
+            "连接中断，回答的提交结果未知，填写的内容保留在这份草稿里"
+        } else {
+            "连接中断，为提问填写的内容保留在这份草稿里"
+        };
+        ask.copy = Some(Uuid::new_v4());
+        let copy = Draft {
+            text,
+            note: note.into(),
+            copy: ask.copy,
+            ..Draft::default()
+        };
+        self.keep(&ask.agent, copy, cx);
     }
     /// A question is back with its text. The copy goes, unless the user has
     /// changed it.
@@ -1404,8 +1480,9 @@ fn strip(label: &'static str, busy: bool) -> Div {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    use super::LATE;
+    use super::KEPT;
     use crate::{
+        calls::{Call, Status},
         harness::{Job, Update},
         screens::{Stage, record},
     };
@@ -1564,37 +1641,68 @@ mod tests {
         stage.key("escape");
         assert_eq!(sent(&jobs), ["rejected"]);
     }
-    /// Nobody waits forever for the news that an answer came too late.
+    /// The news that an answer came too late can itself come late. Only many
+    /// other answers push out what was typed.
     #[test]
-    fn an_answer_is_settled_after_a_while() {
-        let (mut stage, _jobs) = Stage::alone();
-        let answer = |stage: &mut Stage, event: &str| {
-            stage.tell(Update::Interaction(
-                json!({"type":"waterfall","event":"user-questions/request","eventId":event,
-                "agentId":"test","request":{"questions":[{"id":"q","question":event}],
-                    "wait":{"callId":event}}}),
-            ));
-            stage.act(|app, _, _| app.desk.asks[0].write("typed"));
-            let taken = Update::Answered("window".into(), event.into(), Ok(Value::Null));
-            stage.tell(taken);
-        };
-        let wait = |stage: &mut Stage| {
-            stage.act(|app, _, _| app.desk.answered.iter_mut().for_each(|(at, _)| *at -= LATE));
-        };
-        let kept = |stage: &mut Stage| stage.act(|app, _, _| app.desk.answered.len());
-        let ended = |stage: &mut Stage, event: &str| {
-            let ended = json!({"type":"cancel","eventId":event});
+    fn an_answer_is_kept_however_late_the_news() {
+        for (others, left) in [(KEPT - 1, "first\ntyped"), (KEPT, "")] {
+            let (mut stage, _jobs) = Stage::alone();
+            let others = (0..others).map(|i| i.to_string());
+            for event in ["first".to_owned()].into_iter().chain(others) {
+                stage.tell(Update::Interaction(
+                    json!({"type":"waterfall","event":"user-questions/request","eventId":event,
+                    "agentId":"test","request":{"questions":[{"id":"q","question":event}],
+                        "wait":{"callId":event}}}),
+                ));
+                stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+                stage.tell(Update::Answered("window".into(), event, Ok(Value::Null)));
+            }
+            let ended = json!({"type":"cancel","eventId":"first"});
             stage.tell(Update::Interaction(ended));
-            stage.act(|app, _, cx| app.composer.read(cx).value().to_string())
+            let text = stage.act(|app, _, cx| app.composer.read(cx).value().to_string());
+            assert_eq!(text, left);
+        }
+    }
+    /// A result can be long. It is read when it is new, and not with all the
+    /// other news.
+    #[test]
+    fn an_answer_is_compared_with_new_results_only() {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":[{"id":"q","question":"?"}],
+                "wait":{"callId":"c"}}}),
+        ));
+        stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+        stage.tell(Update::Answered(
+            "window".into(),
+            "e".into(),
+            Ok(Value::Null),
+        ));
+        let answer = json!({"answers":[{"id":"q","selected":[],"custom":"typed"}]}).to_string();
+        // Only somebody who looks sees this.
+        stage.act(|app, _, _| {
+            let mut call = Call::new("c", "ask_user_question", "", 1, 1);
+            (call.output, call.status) = (answer.as_str().into(), Status::Done);
+            app.timeline.calls.merge(call);
+        });
+        let ended = |id: &str| {
+            let message = json!({"toolCallId":id,"content":[{"type":"text","text":answer}]});
+            ("tool/result", json!({"message":message}))
         };
-        answer(&mut stage, "a");
-        wait(&mut stage);
-        answer(&mut stage, "b");
-        assert_eq!(kept(&mut stage), 1);
-        answer(&mut stage, "c");
-        wait(&mut stage);
-        assert_eq!(ended(&mut stage, "c"), "");
-        assert_eq!(kept(&mut stage), 0);
+        let starts = |id: &str| {
+            let data = json!({"callId":id,"name":"bash","arguments":"{}"});
+            ("tool/call", data)
+        };
+        for (at, (kind, data), left) in [
+            (1, ("user/message", json!({"content":[]})), 1),
+            (2, starts("c"), 1),
+            (3, ended("d"), 1),
+            (4, ended("c"), 0),
+        ] {
+            stage.tell(record(900_000 + at, kind, data));
+            assert_eq!(stage.act(|app, _, _| app.desk.answered.len()), left, "{at}");
+        }
     }
     /// Some models write nothing at all for a tool that takes nothing. The
     /// reply of the model has the call before it starts.

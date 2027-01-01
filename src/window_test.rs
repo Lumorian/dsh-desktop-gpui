@@ -7,7 +7,7 @@ use crate::{
     drafts::Draft,
     harness::{Job, Update},
     pictures::Attached,
-    screens::{Stage, record},
+    screens::{Stage, record, result},
     timeline::{Batch, Timeline},
     trace::Entry,
 };
@@ -540,9 +540,9 @@ fn the_next_question_has_to_be_selected_again() {
 #[test]
 fn questions_of_two_sessions_stay_apart() {
     let (mut stage, _jobs) = Stage::alone();
-    stage.tell(question("e", "call", "of this session"));
+    stage.tell(question("e", "call", "?"));
     stage.click("choice-1");
-    let row = continued(&[("call", "of the other")]);
+    let row = continued(&[("call", "?")]);
     stage.act(|app, w, cx| {
         app.session = "other".into();
         app.continued_questions(&row, w, cx);
@@ -663,25 +663,51 @@ fn text_for_a_question_that_ended_is_kept() {
         }
     }
     // The clock of another client can end the wait as well. Then the session
-    // goes on, and the question comes back with everything that was chosen.
+    // goes on, and the question comes back with everything that was chosen. An
+    // answer can be on its way then, and the session can be closed or opening.
     let went_on = || active(continued(&[("call", "?")]));
-    for (news, lasts) in [
-        ([cancel(), went_on()], true),
-        ([went_on(), cancel()], true),
-        ([cancel(), gone()], false),
-        ([gone(), cancel()], false),
-    ] {
+    for (order, answered, lasts) in (0..20).map(|i| (i / 4, i % 2 == 1, i % 4 > 1)) {
         let (mut stage, _jobs) = Stage::alone();
         stage.tell(active(waiting.clone()));
         stage.tell(question("e", "call", "?"));
         typed(&mut stage);
-        news.into_iter().for_each(|news| stage.tell(news));
+        if answered {
+            stage.click("submit-answer");
+            stage.tell(reply());
+        }
+        let order = [
+            ["cancel", "list"].as_slice(),
+            &["list", "cancel"],
+            &["open", "cancel", "read"],
+            &["open", "read", "cancel"],
+            &["cancel", "open", "read"],
+        ][order];
+        if order.contains(&"open") {
+            enter(&mut stage, "other");
+        }
+        for news in order {
+            let rows = match lasts {
+                true => continued(&[("call", "?")]),
+                false => Value::Null,
+            };
+            match *news {
+                "cancel" => stage.tell(cancel()),
+                "list" => stage.tell(active(rows)),
+                "open" => stage.act(|app, w, cx| app.select("test".into(), w, cx)),
+                _ => {
+                    let epoch = stage.act(|app, _, _| app.epoch);
+                    let state = json!({"asOf":9,"userQuestions":rows});
+                    stage.tell(Update::Snapshot(epoch, Default::default(), state));
+                }
+            }
+        }
+        let case = format!("{order:?} {answered} {lasts}");
         if lasts {
-            assert_eq!(left(&mut stage), (1, String::new()));
+            assert_eq!(left(&mut stage), (1, String::new()), "{case}");
             let draft = |app: &Desktop| app.desk.asks[0].draft().custom.clone();
-            assert_eq!(stage.act(|app, _, _| draft(app)), "typed");
+            assert_eq!(stage.act(|app, _, _| draft(app)), "typed", "{case}");
         } else {
-            assert_eq!(left(&mut stage), kept());
+            assert_eq!(left(&mut stage), kept(), "{case}");
         }
     }
     let (mut stage, _jobs) = Stage::alone();
@@ -717,6 +743,35 @@ fn text_for_a_question_that_ended_is_kept() {
             let draft = |app: &Desktop| app.desk.asks[0].draft().custom.clone();
             assert_eq!(stage.act(|app, _, _| draft(app)), "typed");
         }
+    }
+}
+
+/// The id of a call can come again, and two can ask the same. Text stays with
+/// the question that it was written for, also when its end is told last.
+#[test]
+fn text_is_not_given_to_another_question() {
+    for (other, answered) in [("c", false), ("c", true), ("d", false), ("d", true)] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(question("e", "c", "?"));
+        stage.click("answer-text");
+        stage.write("typed");
+        if answered {
+            stage.click("submit-answer");
+            stage.tell(taken("e"));
+        }
+        let list = |seq, rows: Value| Update::Projections(0, seq, json!({"userQuestions":rows}));
+        let text = if other == "c" { "next" } else { "?" };
+        stage.tell(list(1, continued(&[(other, text)])));
+        let given = stage.act(|app, _, _| {
+            let mut asks = app.desk.asks.iter();
+            let other = asks.find(|ask| ask.event.is_none()).unwrap();
+            other.draft().custom.clone()
+        });
+        assert_eq!(given, "", "{other} {answered}");
+        let over = json!({"type":"cancel","eventId":"e"});
+        stage.tell(Update::Interaction(over));
+        stage.tell(list(2, Value::Null));
+        assert_eq!(composed(&mut stage).0, "?\ntyped", "{other} {answered}");
     }
 }
 
@@ -851,16 +906,20 @@ fn a_draft_is_not_given_to_a_question_that_looks_the_same() {
 /// So its text has to be within reach without it.
 #[test]
 fn text_for_an_unlisted_question_outlasts_the_connection() {
-    for case in 0..8 {
-        let [away, written, busy] = [1, 2, 4].map(|bit| case & bit > 0);
+    for case in 0..12 {
+        let [away, written] = [1, 2].map(|bit| case & bit > 0);
+        let (sent, replied) = (case >= 4, case >= 8);
         let next = if written { "next" } else { "" };
         let (mut stage, _jobs) = Stage::alone();
         compose(&mut stage, next);
         stage.tell(unlisted("e", Some("t")));
         stage.click("answer-text");
         stage.write("typed");
-        if busy {
+        if sent {
             stage.click("submit-answer");
+        }
+        if replied {
+            stage.tell(taken("e"));
         }
         if away {
             enter(&mut stage, "other");
@@ -877,11 +936,230 @@ fn text_for_an_unlisted_question_outlasts_the_connection() {
         assert_eq!(composed(&mut stage).0, next);
         let hint = hint(&mut stage);
         assert!(hint.contains("连接中断"), "{hint}");
-        assert_eq!(hint.contains("未知"), busy, "{hint}");
+        assert_eq!(hint.contains("未知"), sent, "{hint}");
+        // One that was answered does not come back.
+        let waits = stage.act(|app, _, _| app.desk.lost.len());
+        assert_eq!(waits, usize::from(!replied));
         stage.click("switch-draft");
         assert_eq!(composed(&mut stage).0, "?\ntyped");
         assert_eq!(stage.shows("switch-draft"), written, "there is one copy");
     }
+}
+
+/// The reply to an answer, which does not tell whether it counts.
+fn taken(event: &str) -> Update {
+    Update::Answered("window".into(), event.into(), Ok(Value::Null))
+}
+
+/// After the connection broke off, nobody tells that an answer came too late.
+/// The history can show that it did not, now or when it is read again.
+#[test]
+fn an_answer_that_may_be_late_outlasts_the_connection() {
+    let answer = |text: &str| json!({"answers":[{"id":"q","selected":[],"custom":text}]});
+    let [same, other] = ["typed", "other"].map(|text| answer(text).to_string());
+    let read = |stage: &mut Stage, output: Option<&String>| {
+        let message = json!({"toolCallId":"c","content":[{"type":"text","text":output}]});
+        let event = json!({"seq":9,"type":"tool/result","data":{"message":message}});
+        let records = output.map(|_| json!({"event":event}));
+        let history = Timeline::snapshot(&json!({"records":Vec::from_iter(records)}));
+        let epoch = stage.act(|app, _, _| app.epoch);
+        let state = json!({"asOf":9,"userQuestions":null});
+        stage.tell(Update::Snapshot(epoch, history, state));
+    };
+    for (before, after, kept) in [
+        (None, None, true),
+        (None, Some(&other), true),
+        (None, Some(&same), false),
+        (Some(&other), None, true),
+        (Some(&same), None, false),
+    ] {
+        // The reply comes before the result, after it, or never.
+        for (reply, away) in (0..6).map(|i| (["first", "last", "lost"][i / 2], i % 2 == 0)) {
+            let (mut stage, _jobs) = Stage::alone();
+            stage.tell(question("e", "c", "?"));
+            stage.click("answer-text");
+            stage.write("typed");
+            stage.click("submit-answer");
+            if reply == "first" {
+                stage.tell(taken("e"));
+            }
+            if let Some(output) = before {
+                stage.tell(result(output));
+            }
+            if reply == "last" {
+                stage.tell(taken("e"));
+            }
+            let done = reply != "lost" || before == Some(&same);
+            assert_eq!(asked(&mut stage).is_none(), done);
+            if away {
+                // Its call has the same number, and was answered the same way.
+                stage.act(|app, w, cx| app.select("other".into(), w, cx));
+                read(&mut stage, Some(&same));
+            }
+            reconnect(&mut stage);
+            if away {
+                stage.act(|app, w, cx| app.select("test".into(), w, cx));
+            }
+            read(&mut stage, after);
+            assert_eq!(composed(&mut stage).0, "");
+            let case = format!("{before:?} {after:?} {reply} {away}");
+            assert_eq!(stage.shows("switch-draft"), kept, "{case}");
+            if kept {
+                let hint = hint(&mut stage);
+                assert!(hint.contains("提交结果未知"), "{hint}");
+                stage.click("switch-draft");
+                assert_eq!(composed(&mut stage).0, "?\ntyped");
+                assert!(!stage.shows("switch-draft"), "there is one copy");
+            }
+        }
+    }
+}
+
+/// What tells that an answer counts can be gone from the history when that is
+/// read again. So it is enough to have seen it once, wherever it was.
+#[test]
+fn an_answer_has_to_be_confirmed_once() {
+    let [same, other] =
+        ["typed", "other"].map(|text| json!([{"id":"q","selected":[],"custom":text}]));
+    let settled = |call: &str, answers: &Value| {
+        let row = json!({"callId":call,"answers":answers});
+        json!({"active":[],"settled":[row]})
+    };
+    let page = |answers: Option<&Value>| {
+        let records = answers.map(|answers| {
+            let text = json!({"answers":answers}).to_string();
+            let message = json!({"toolCallId":"c","content":[{"type":"text","text":text}]});
+            json!({"event":{"seq":9,"type":"tool/result","data":{"message":message}}})
+        });
+        Timeline::snapshot(&json!({"records":Vec::from_iter(records)}))
+    };
+    let read = |stage: &mut Stage, answers: Option<&Value>, state: Value| {
+        let history = page(answers);
+        let epoch = stage.act(|app, _, _| app.epoch);
+        let state = json!({"asOf":9,"userQuestions":state});
+        stage.tell(Update::Snapshot(epoch, history, state));
+    };
+    let ways = [
+        "read again",
+        "an older page",
+        "listed",
+        "listed for another session",
+        "listed for another call",
+        "listed late",
+        "listed in the end",
+    ];
+    for (answers, way, replied) in [&same, &other].into_iter().flat_map(|answers| {
+        let case = move |replied| ways.map(|way| (answers, way, replied));
+        [case(true), case(false)].concat()
+    }) {
+        let (mut stage, _jobs) = Stage::alone();
+        // The session has gone on without this one.
+        let late = ["listed late", "listed in the end"].contains(&way);
+        if late && replied {
+            continue;
+        }
+        if late {
+            let rows = json!({"userQuestions":continued(&[("c", "?")])});
+            stage.tell(Update::Projections(0, 8, rows));
+        } else {
+            stage.tell(question("e", "c", "?"));
+        }
+        stage.click("answer-text");
+        stage.write("typed");
+        stage.click("submit-answer");
+        if replied {
+            stage.tell(taken("e"));
+        }
+        match way {
+            "read again" => {
+                enter(&mut stage, "other");
+                stage.act(|app, w, cx| app.select("test".into(), w, cx));
+                read(&mut stage, Some(answers), Value::Null);
+            }
+            "an older page" => stage.tell(Update::Older(0, Ok(page(Some(answers))))),
+            "listed" | "listed late" | "listed for another call" => {
+                let call = if way.ends_with("call") { "d" } else { "c" };
+                let rows = json!({"userQuestions":settled(call, answers)});
+                stage.tell(Update::Projections(0, 9, rows));
+            }
+            "listed for another session" => {
+                stage.act(|app, w, cx| app.select("other".into(), w, cx));
+                read(&mut stage, None, settled("c", answers));
+            }
+            _ => (),
+        }
+        reconnect(&mut stage);
+        if way == "listed for another session" {
+            stage.act(|app, w, cx| app.select("test".into(), w, cx));
+        }
+        let end = way == "listed in the end";
+        let state = if end {
+            settled("c", answers)
+        } else {
+            Value::Null
+        };
+        read(&mut stage, None, state);
+        assert_eq!(composed(&mut stage).0, "", "{way} {replied}");
+        let kept = answers == &other || way.contains("another");
+        assert_eq!(stage.shows("switch-draft"), kept, "{way} {replied}");
+    }
+}
+
+/// The id of a call can come again. What is listed for the earlier one says
+/// nothing about this answer, even if it is the same.
+#[test]
+fn an_earlier_answer_does_not_confirm_the_next() {
+    let (mut stage, _jobs) = Stage::alone();
+    let row = |answer: Value| json!({"callId":"c","answers":[answer]});
+    let earlier = row(json!({"id":"q","selected":[],"custom":"typed"}));
+    stage.tell(question("e", "c", "?"));
+    stage.click("answer-text");
+    stage.write("typed");
+    stage.click("submit-answer");
+    let mut list = |seq, active: Value, settled: Value| {
+        let rows = json!({"userQuestions":{"active":active,"settled":settled}});
+        stage.tell(Update::Projections(0, seq, rows));
+    };
+    let open = json!([{"callId":"c","state":"open","questions":choices("?")}]);
+    list(1, open, json!([earlier]));
+    // Somebody else was faster.
+    let other = row(json!({"id":"q","selected":["no"]}));
+    list(2, json!([]), json!([earlier, other]));
+    let over = json!({"type":"cancel","eventId":"e"});
+    stage.tell(Update::Interaction(over));
+    assert_eq!(composed(&mut stage).0, "?\ntyped");
+}
+
+/// Without the id of a call, there is nothing in the history to compare with.
+/// A record can have an empty one.
+#[test]
+fn an_answer_without_a_call_is_not_looked_up() {
+    let (mut stage, _jobs) = Stage::alone();
+    let text = json!({"answers":[{"id":"q","selected":[],"custom":"typed"}]}).to_string();
+    let message = json!({"toolCallId":"","content":[{"type":"text","text":text}]});
+    stage.tell(unlisted("e", None));
+    stage.click("answer-text");
+    stage.write("typed");
+    stage.click("submit-answer");
+    stage.tell(taken("e"));
+    next(&mut stage, ("tool/result", json!({"message":message})));
+    stage.tell(Update::Interaction(json!({"type":"cancel","eventId":"e"})));
+    assert_eq!(composed(&mut stage).0, "?\ntyped");
+}
+
+/// A call can have the number of an earlier one, which got the answer that is
+/// selected from the start. Nobody has given it to this one.
+#[test]
+fn a_question_is_open_until_it_is_answered() {
+    let answers = json!([{"id":"q","selected":["yes"]}]);
+    let text = json!({"answers":answers}).to_string();
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(question("e", "c", "?"));
+    stage.tell(result(&text));
+    let rows = json!({"active":[],"settled":[{"callId":"c","answers":answers}]});
+    let rows = json!({"userQuestions":rows});
+    stage.tell(Update::Projections(0, 9, rows));
+    assert_eq!(asked(&mut stage).unwrap().0, "?");
 }
 
 /// If such a question is still open, it comes back with its text. Then a copy

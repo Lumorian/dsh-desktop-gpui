@@ -1,6 +1,6 @@
 //! Keep raw wire records (in particular, repeated LLM streams) out of the view.
 use crate::{
-    calls::{Call, Calls, Picture, number},
+    calls::{Call, Calls, Picture, Status, number},
     highlight::Painter,
     markdown::{self, Block, Marker},
     sheet,
@@ -321,6 +321,14 @@ enum Edge {
 }
 
 impl Batch {
+    /// The call that ends with this record.
+    pub fn result(&self) -> Option<Arc<str>> {
+        let ended = self
+            .calls
+            .iter()
+            .find(|call| call.status != Status::Running);
+        ended.map(|call| call.id.clone())
+    }
     pub fn read(e: &Value) -> Self {
         let d = &e["data"];
         let mut batch = Self {
@@ -1569,10 +1577,7 @@ mod tests {
             json!({"turn":1,"reason":{"error":{"message":"断开"}}}),
         );
         assert_eq!(t.commit(Batch::read(&end["event"])), Some(0));
-        assert_eq!(
-            t.calls.get("a").unwrap().status,
-            crate::calls::Status::Interrupted
-        );
+        assert_eq!(t.calls.get("a").unwrap().status, Status::Interrupted);
         assert!(t.turns[&1].failed);
     }
     #[test]

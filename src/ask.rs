@@ -82,6 +82,7 @@ pub struct Ask {
     pub engaged: bool,
     /// The Harness was asked to wait and has not replied yet.
     pub holding: bool,
+    /// An answer was sent, and nobody knows yet what became of it.
     pub busy: bool,
     /// The question ended while an answer was on its way.
     pub over: bool,
@@ -388,6 +389,10 @@ impl Ask {
             self.error = "请先完成这道问题。".into();
             return None;
         }
+        Some(self.batch())
+    }
+    /// What was chosen and typed, in the form that the history has as well.
+    pub fn batch(&self) -> Value {
         let answers: Vec<_> = self
             .questions
             .iter()
@@ -408,7 +413,7 @@ impl Ask {
                 answer
             })
             .collect();
-        Some(json!({"answers":answers}))
+        json!({"answers":answers})
     }
     /// The reply to a plan or consent card.
     pub fn decide(&self, approved: bool) -> Option<Value> {
