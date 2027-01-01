@@ -16,7 +16,7 @@ pub struct Place {
     folder: Folder,
     name: OsString,
     /// The file that the user agreed to replace.
-    before: Option<(u64, SystemTime, u64)>,
+    before: Option<State>,
 }
 impl Place {
     /// Hold on to the folder as soon as it is chosen.
@@ -69,16 +69,14 @@ impl Place {
         saved
     }
 }
-/// The size of a file, its last change, and its number.
-fn state(path: &Path) -> io::Result<Option<(u64, SystemTime, u64)>> {
-    match path.symlink_metadata() {
-        Ok(file) => {
-            #[cfg(unix)]
-            let number = std::os::unix::fs::MetadataExt::ino(&file);
-            // Windows only tells it about an open file.
-            #[cfg(windows)]
-            let number = 0;
-            Ok(Some((file.len(), file.modified()?, number)))
+/// What tells a file from the next one of its name: the size, the last change,
+/// when it was made, and its number. A number can be used again.
+type State = (u64, SystemTime, Option<SystemTime>, u64);
+fn state(path: &Path) -> io::Result<Option<State>> {
+    match look(path) {
+        Ok((file, number)) => {
+            let made = file.created().ok();
+            Ok(Some((file.len(), file.modified()?, made, number)))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -87,7 +85,7 @@ fn state(path: &Path) -> io::Result<Option<(u64, SystemTime, u64)>> {
 
 /// A folder that stays the same one, whatever happens to its path.
 #[cfg(unix)]
-use unix::Folder;
+use unix::{Folder, look};
 #[cfg(unix)]
 mod unix {
     use rustix::{
@@ -99,12 +97,17 @@ mod unix {
     };
     use std::{
         ffi::OsStr,
-        fs::File,
+        fs::{File, Metadata},
         io::{self, ErrorKind},
         os::unix::fs::MetadataExt,
         path::Path,
     };
 
+    pub fn look(path: &Path) -> io::Result<(Metadata, u64)> {
+        let file = path.symlink_metadata()?;
+        let number = file.ino();
+        Ok((file, number))
+    }
     pub struct Folder(File);
     impl Folder {
         pub fn open(path: &Path) -> io::Result<Self> {
@@ -187,17 +190,28 @@ mod unix {
 /// Windows has no names relative to a folder, but lets nobody move a folder
 /// that is open without FILE_SHARE_DELETE.
 #[cfg(windows)]
-use windows::Folder;
+use windows::{Folder, look};
 #[cfg(windows)]
 mod windows {
     use std::{
         ffi::OsStr,
-        fs::{self, File, OpenOptions},
+        fs::{self, File, Metadata, OpenOptions},
         io,
         os::windows::fs::OpenOptionsExt,
         path::{Path, PathBuf},
     };
 
+    /// Only an open file tells its number. Like this, nobody else is kept from
+    /// it, and it does not have to be readable.
+    pub fn look(path: &Path) -> io::Result<(Metadata, u64)> {
+        let file = OpenOptions::new()
+            .access_mode(0)
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+            .custom_flags(0x0220_0000)
+            .open(path)?;
+        let number = winapi_util::file::information(&file)?.file_index();
+        Ok((file.metadata()?, number))
+    }
     pub struct Folder {
         path: PathBuf,
         _open: File,
@@ -235,6 +249,10 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use std::os::macos::fs::FileTimesExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
     use std::{ffi::OsStr, fs, sync::Barrier, thread, time::Duration};
 
     /// A log that takes a while. Until it is there, others go on.
@@ -304,28 +322,49 @@ mod tests {
     /// The user agreed to lose the file that was there, and no other.
     #[test]
     fn a_file_replaces_only_what_it_was_chosen_to_replace() {
-        let set = |file: &Path, time| {
-            let file = fs::File::options().write(true).open(file).unwrap();
-            file.set_modified(time).unwrap();
-        };
+        let open = |file: &Path| fs::File::options().write(true).open(file).unwrap();
+        let set = |file: &Path, time| open(file).set_modified(time).unwrap();
         // Either the time or the size tells.
         let later = |file: &Path| set(file, SystemTime::now() + Duration::from_secs(60));
         let write = |file: &Path| {
             let before = state(file).unwrap();
             fs::write(file, "another").unwrap();
-            if let Some((_, time, _)) = before {
-                set(file, time);
+            if let Some(before) = before {
+                set(file, before.1);
             }
         };
-        // Another one can have the same of both.
+        // A copy can have all but the number.
         let replace = |file: &Path| {
-            let (new, old) = (file.with_extension("new"), state(file).unwrap().unwrap());
+            let (new, old) = (file.with_extension("new"), fs::metadata(file).unwrap());
             fs::write(&new, "new").unwrap();
-            set(&new, old.1);
+            let times = fs::FileTimes::new().set_modified(old.modified().unwrap());
+            #[cfg(not(target_os = "linux"))]
+            let times = times.set_created(old.created().unwrap());
+            open(&new).set_times(times).unwrap();
             fs::rename(new, file).unwrap();
         };
+        // The same file, which was made at another time.
+        #[cfg(not(target_os = "linux"))]
+        let made = |file: &Path| {
+            let old = fs::metadata(file).unwrap();
+            let made = old.created().unwrap() - Duration::from_secs(60);
+            let times = fs::FileTimes::new().set_modified(old.modified().unwrap());
+            open(file).set_times(times.set_created(made)).unwrap();
+        };
+        // Nobody can change that there.
+        #[cfg(target_os = "linux")]
+        let made = later;
         let remove = |file: &Path| fs::remove_file(file).unwrap();
-        let others: [&dyn Fn(&Path); 5] = [&|_| {}, &remove, &write, &later, &replace];
+        // The next file can get the number. Some clocks are not exact.
+        let again = |file: &Path| {
+            let old = state(file).unwrap().unwrap();
+            remove(file);
+            thread::sleep(Duration::from_millis(20));
+            fs::write(file, "new").unwrap();
+            set(file, old.1);
+        };
+        let others: [&dyn Fn(&Path); 7] =
+            [&|_| {}, &remove, &write, &later, &replace, &again, &made];
         for (before, others, kept) in [
             (None, others[0], None),
             (Some("old"), others[0], None),
@@ -334,10 +373,9 @@ mod tests {
             (Some("old"), others[2], Some("another")),
             (Some("old"), others[3], Some("old")),
             (Some("old"), others[4], Some("new")),
+            (Some("old"), others[5], Some("new")),
+            (Some("old"), others[6], Some("old")),
         ] {
-            if cfg!(windows) && kept == Some("new") {
-                continue;
-            }
             with_folder(|folder| {
                 let file = folder.join("log.zip");
                 if let Some(text) = before {

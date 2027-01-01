@@ -33,8 +33,9 @@ jiff = "1"
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-# Rename a file without replacing another one.
+# Rename without replacing, and tell files apart.
 tempfile = "3"
+winapi-util = "0.1"
 
 [dev-dependencies]
 # Draw real windows without a display in tests.
