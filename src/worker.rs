@@ -67,7 +67,7 @@ fn lane(job: &Job) -> Lane {
         Job::Follow(..) | Job::Watch(..) | Job::Unwatch(..) => Lane::Follow,
         Job::Older(..) => Lane::Page,
         Job::Picture(..) => Lane::Media,
-        Job::Long(..) => Lane::Slow,
+        Job::Long(..) | Job::Export(..) => Lane::Slow,
         Job::Call("session/cancel" | "$events/result", ..) => Lane::Control,
         Job::Call(
             "session/list"

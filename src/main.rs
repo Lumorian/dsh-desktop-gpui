@@ -827,7 +827,6 @@ impl Desktop {
         cx.notify();
     }
     fn prompt(&mut self, mut sent: Draft, cx: &App) {
-        let file = sent.file.as_ref().map(|file| file.path.clone());
         let version = sent.file.as_ref().map(pictures::Attached::version);
         let request_id = *sent
             .request
@@ -837,7 +836,7 @@ impl Desktop {
                 self.epoch,
                 self.session.clone(),
                 sent.text.clone(),
-                file,
+                sent.file.clone(),
                 request_id,
             ))
             .is_ok()

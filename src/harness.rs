@@ -2,7 +2,7 @@
 //! never open session databases or duplicate the profile in the client.
 use crate::{
     calls::Picture,
-    pictures::{PIXELS, Preview},
+    pictures::{Attached, PIXELS, Preview},
     timeline::{Batch, PAGE, Page, Timeline, s},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -339,15 +339,15 @@ impl Api {
         &self,
         id: &str,
         text: String,
-        file: Option<PathBuf>,
+        file: Option<Attached>,
         request_id: Uuid,
     ) -> Result<Value> {
         let mut content = Vec::new();
         if !text.trim().is_empty() {
             content.push(json!({"type":"text","text":text}));
         }
-        if let Some(path) = file {
-            content.push(self.attachment(id, &path)?);
+        if let Some(file) = file {
+            content.push(self.attachment(id, &file)?);
         }
         ensure!(!content.is_empty(), "请输入消息或选择文件");
         let result = self.rpc(
@@ -360,15 +360,15 @@ impl Api {
     }
     /// The wire form of a file. The model only sees an image that is sent as
     /// one, everything else is uploaded and named by its receipt.
-    fn attachment(&self, id: &str, path: &Path) -> Result<Value> {
+    fn attachment(&self, id: &str, file: &Attached) -> Result<Value> {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
-        let bytes = read_file(path)?;
-        let name = path
-            .file_name()
-            .context("附件缺少文件名")?
-            .to_string_lossy();
-        if let Some(format) = image_format(&bytes) {
+        let bytes = match &file.content {
+            Ok(bytes) => bytes,
+            Err(reason) => bail!("附件无法读取，请重新选择 · {reason}"),
+        };
+        let name = file.name();
+        if let Some(format) = image_format(bytes) {
             return Ok(json!({"type":"image","mediaType":format.mime_type(),
                 "name":name,"data":STANDARD.encode(bytes)}));
         }
@@ -738,15 +738,18 @@ pub enum Job {
     Older(u64, String, u64),
     Follow(u64, String),
     Begin(u64, Value, Option<(String, String)>, String),
-    Prompt(u64, String, String, Option<PathBuf>, Uuid),
+    Prompt(u64, String, String, Option<Attached>, Uuid),
     /// Subscribe under a key. A second watch with the key replaces the first.
     Watch(String, &'static str, Value),
     Unwatch(String),
     Picture(String, Picture),
     /// A request that may take minutes, or whose reply has to find what it
-    /// belongs to: subject, method, arguments and the file it sends or
-    /// writes. It holds back nothing else.
-    Long(String, &'static str, Value, Option<PathBuf>),
+    /// belongs to: subject, method, arguments and the file it sends. It holds
+    /// back nothing else.
+    Long(String, &'static str, Value, Option<Attached>),
+    /// Save the log of a session under a path. Like a [`Job::Long`], but the
+    /// reply is a file.
+    Export(String, PathBuf),
 }
 /// A new file that nobody else can read, like the session that it is for.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
@@ -866,20 +869,22 @@ fn execute(api: &Api, job: Job) -> Update {
             Update::Picture(picture.id, result)
         }
         Job::Long(subject, method, mut args, file) => {
-            let run = || match (method, file) {
-                ("session.export", Some(path)) => api.export(&subject, &path),
-                (_, Some(path)) => {
-                    let receipt = api.attachment(s(&args["agentId"]), &path)?;
+            let run = || {
+                if let Some(file) = file {
+                    let receipt = api.attachment(s(&args["agentId"]), &file)?;
                     args["submittedAttachments"] = json!([receipt]);
-                    api.rpc(method, args)
                 }
-                _ => api.rpc(method, args),
+                api.rpc(method, args)
             };
             let mut result = run();
             if let Ok(data) = &mut result {
                 project_response(method, data);
             }
             Update::Long(subject, method, result)
+        }
+        Job::Export(session, path) => {
+            let result = api.export(&session, &path);
+            Update::Long(session, "session.export", result)
         }
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
             "session/prompt",
@@ -1238,24 +1243,108 @@ mod tests {
         slow.join().unwrap().unwrap();
         assert_eq!(folder.files(), [("log.zip".into(), "AAAAAAAA".into())]);
     }
-    /// A reply names its request, and the file belongs to its session.
-    #[test]
-    fn the_file_of_a_command_goes_to_its_session() {
+    /// A Harness that takes everything, and what it was asked for.
+    fn recorder() -> (Api, mpsc::Receiver<(String, Value)>) {
         let (tx, calls) = mpsc::channel();
         let tx = Mutex::new(tx);
         let api = serve(move |path, body, stream| {
             let reply = json!({"type":"server-response","rpcId":body["rpcId"],
-                "result":{"ok":true,"value":{"receiptId":"receipt"}}});
+                "result":{"ok":true,"value":{"receiptId":"receipt","accepted":true}}});
             let reply = reply.to_string();
             let args = body["payload"]["args"].clone();
             tx.lock().unwrap().send((path.to_owned(), args)).unwrap();
             let _ = stream.write_all(format!("{}{reply}", head(reply.len())).as_bytes());
         });
+        (api, calls)
+    }
+    /// The two ways that a file can go.
+    fn taking(file: PathBuf) -> [Job; 2] {
+        let file = Attached::read(file);
+        let args = json!({"agentId":"session","line":"/plan"});
+        let id = String::from("session");
+        [
+            Job::Prompt(
+                0,
+                id.clone(),
+                "look".into(),
+                Some(file.clone()),
+                Uuid::nil(),
+            ),
+            Job::Long(id, "commands/execute", args, Some(file)),
+        ]
+    }
+    /// The user saw it in the composer. By the time it is sent, its path can
+    /// hold something else.
+    #[test]
+    fn a_file_is_sent_as_it_was_chosen() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let (api, calls) = recorder();
         let folder = Folder::new();
-        let file = folder.0.join("notes.txt");
-        std::fs::write(&file, "text").unwrap();
+        let path = folder.0.join("file");
+        let png = |width| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            let picture = image::RgbaImage::new(width, 1);
+            let format = image::ImageFormat::Png;
+            picture.write_to(&mut bytes, format).unwrap();
+            bytes.into_inner()
+        };
+        let text = |text: &str| text.as_bytes().to_vec();
+        for (chosen, later) in [
+            (png(1), Some(png(2))),
+            (text("one"), Some(text("two"))),
+            (text("one"), None),
+        ] {
+            std::fs::write(&path, &chosen).unwrap();
+            let jobs = taking(path.clone());
+            match &later {
+                Some(later) => std::fs::write(&path, later).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            for job in jobs {
+                let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
+                else {
+                    unreachable!()
+                };
+                result.unwrap();
+                let sent: String = calls.try_iter().map(|(_, args)| args.to_string()).collect();
+                assert!(sent.contains(&STANDARD.encode(&chosen)), "{sent}");
+                assert!(
+                    !later
+                        .as_ref()
+                        .is_some_and(|later| sent.contains(&STANDARD.encode(later)))
+                );
+            }
+        }
+    }
+    /// What belongs to a file is not sent without it.
+    #[test]
+    fn nothing_is_sent_when_its_file_could_not_be_read() {
+        let (api, calls) = recorder();
+        let folder = Folder::new();
+        let path = folder.0.join("late");
+        let jobs = taking(path.clone());
+        std::fs::write(&path, "text").unwrap();
+        for job in jobs {
+            let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
+            else {
+                unreachable!()
+            };
+            let reason = result.unwrap_err().to_string();
+            assert!(reason.contains("请重新选择") && reason.contains("附件不存在"));
+        }
+        assert!(calls.try_recv().is_err());
+    }
+    /// A reply names its request, and the file belongs to its session.
+    #[test]
+    fn the_file_of_a_command_goes_to_its_session() {
+        let (api, calls) = recorder();
+        let folder = Folder::new();
+        let path = folder.0.join("notes.txt");
+        std::fs::write(&path, "text").unwrap();
         let args = json!({"agentId":"session","line":"/plan","submittedAttachments":[]});
-        let job = Job::Long("request".into(), "commands/execute", args, Some(file));
+        let file = Some(Attached::read(path));
+        let job = Job::Long("request".into(), "commands/execute", args, file);
         let Update::Long(subject, _, result) = execute(&api, job) else {
             unreachable!()
         };

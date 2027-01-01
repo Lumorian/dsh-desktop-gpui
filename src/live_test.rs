@@ -364,7 +364,7 @@ fn live_harness() {
             2,
             sid.clone(),
             "continue".into(),
-            Some(path.clone()),
+            Some(Attached::read(path.clone())),
             request_id,
         ))
         .unwrap();
@@ -395,7 +395,7 @@ fn live_harness() {
             2,
             sid.clone(),
             "continue".into(),
-            Some(path),
+            Some(Attached::read(path)),
             request_id,
         ))
         .unwrap();

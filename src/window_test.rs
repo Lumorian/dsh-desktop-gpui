@@ -1510,7 +1510,7 @@ fn executed(jobs: &Receiver<Job>) -> Vec<(String, String, String, String)> {
         .filter_map(|job| match job {
             Job::Long(id, "commands/execute", args, file) => {
                 let text = |key: &str| args[key].as_str().unwrap().to_owned();
-                let file = file.map(|file| file.display().to_string());
+                let file = file.map(|file| file.path.display().to_string());
                 Some((id, text("agentId"), text("line"), file.unwrap_or_default()))
             }
             Job::Prompt(..) => panic!("a command was sent as a message"),
@@ -1869,8 +1869,9 @@ fn the_first_message_moves_into_its_session() {
             }
             _ => None,
         });
-        let (sent, done) = sent.unwrap();
-        assert_eq!(sent, ("new".into(), text.into(), Some("a.txt".into())));
+        let ((session, line, file), done) = sent.unwrap();
+        assert_eq!((&*session, &*line), ("new", text));
+        assert_eq!(file.unwrap().name(), "a.txt");
         let shown = (text.to_owned(), "a.txt".to_owned(), String::new());
         assert_eq!(composed(&mut stage), shown, "it is not certain yet");
         stage.tell(done);

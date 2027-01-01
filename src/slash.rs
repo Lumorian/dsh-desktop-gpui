@@ -435,9 +435,8 @@ impl Desktop {
     fn execute(&mut self, line: &str, draft: Option<Draft>, input: bool) -> bool {
         let id = uuid::Uuid::new_v4().to_string();
         let args = json!({"agentId":self.session,"line":line,"submittedAttachments":[]});
-        let file = draft.as_ref().and_then(|draft| draft.file.as_ref());
-        let path = file.map(|file| file.path.clone());
-        let started = self.start(id.clone(), "commands/execute", args, path);
+        let file = draft.as_ref().and_then(|draft| draft.file.clone());
+        let started = self.start(id.clone(), "commands/execute", args, file);
         if started {
             let session = self.session.clone();
             let sent = Sent {
@@ -455,9 +454,11 @@ impl Desktop {
         subject: String,
         method: &'static str,
         args: Value,
-        file: Option<std::path::PathBuf>,
+        file: Option<pictures::Attached>,
     ) -> bool {
-        let job = Job::Long(subject, method, args, file);
+        self.hand_over(Job::Long(subject, method, args, file))
+    }
+    fn hand_over(&self, job: Job) -> bool {
         self.jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send(job).is_ok())
@@ -524,7 +525,7 @@ impl Desktop {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.start(session, "session.export", Value::Null, Some(path)) {
+        if self.hand_over(Job::Export(session, path)) {
             self.slash.notice = "正在导出会话日志…".into();
         } else {
             self.error = "未连接 Harness，日志未导出".into();

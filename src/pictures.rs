@@ -122,8 +122,10 @@ pub struct Attached {
     /// Tells two choices of the same file apart.
     pub id: uuid::Uuid,
     pub path: std::path::PathBuf,
-    /// A hash of what it held when it was chosen.
-    content: Option<u64>,
+    /// What it held when it was chosen, or why it could not be read. This is
+    /// what the user saw and what is sent, whatever the path holds by then.
+    pub content: Result<Arc<[u8]>, String>,
+    hash: Option<u64>,
     /// Set when the file is sent as an image, which can be checked before.
     preview: Option<Preview>,
 }
@@ -136,23 +138,25 @@ impl PartialEq for Attached {
 impl Attached {
     /// Reads the file, so this belongs in the background.
     pub fn read(path: std::path::PathBuf) -> Self {
-        let bytes = harness::read_file(&path).ok();
+        let content = harness::read_file(&path);
+        let bytes = content.as_ref().ok();
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
-        let content = bytes.as_ref().map(|bytes| hasher.hash_one(bytes));
+        let hash = bytes.map(|bytes| hasher.hash_one(bytes));
         let preview = bytes.and_then(|bytes| {
-            let format = harness::image_format(&bytes)?;
-            Preview::read(format, bytes).ok()
+            let format = harness::image_format(bytes)?;
+            Preview::read(format, bytes.clone()).ok()
         });
         Self {
             id: uuid::Uuid::new_v4(),
             path,
-            content,
+            hash,
             preview,
+            content: content.map(Arc::from).map_err(|e| e.to_string()),
         }
     }
     /// The same for two choices, as long as the file did not change.
     pub fn version(&self) -> Version {
-        (self.path.clone(), self.content)
+        (self.path.clone(), self.hash)
     }
     pub fn name(&self) -> String {
         let name = self.path.file_name().unwrap_or_default();
