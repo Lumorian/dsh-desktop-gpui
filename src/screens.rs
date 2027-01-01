@@ -580,6 +580,18 @@ mod tests {
             !stage.act(|app, _, _| app.planning || app.running),
             "a command reached the model"
         );
+        // One that is refused can be corrected, and says why.
+        let refused = "/goal edit 先修终端";
+        stage.act(|app, w, cx| {
+            app.composer
+                .update(cx, |input, cx| input.set_value(refused, w, cx));
+            app.send(w, cx);
+        });
+        stage.until("the refusal", |app| {
+            !app.blocked() && app.error.contains("No goal")
+        });
+        assert_eq!(draft(&mut stage), refused);
+        stage.shot("slash-refused");
         // An alias, without the menu.
         stage.act(|app, w, cx| {
             app.composer

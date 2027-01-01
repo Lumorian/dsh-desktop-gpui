@@ -1332,6 +1332,9 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
         stage.tell(Update::Long(id.into(), "commands/execute", result));
     };
     let success = || Ok(json!({"result":{"kind":"success"}}));
+    let failure = || Ok(json!({"result":{"kind":"error","text":"refused"}}));
+    let cancelled = || Ok(json!({"result":{"kind":"error","text":"cancelled"}}));
+    let problem = |stage: &mut Stage| stage.act(|app, _, _| std::mem::take(&mut app.error));
     // Compacting takes minutes and leaves the composer free.
     let compact = send(&mut stage, "/compact");
     attach(&mut stage, "a.txt");
@@ -1341,7 +1344,13 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
     done(&mut stage, &compact, success());
     assert_eq!(state(&mut stage), pending, "another command ended");
     done(&mut stage, &plan, Err(anyhow::anyhow!("timeout")));
-    assert_eq!(state(&mut stage), (pending.0, pending.1, false));
+    let kept = (pending.0, pending.1, false);
+    assert_eq!(state(&mut stage), kept);
+    assert!(problem(&mut stage).contains("timeout"));
+    let plan = send(&mut stage, "/plan first");
+    done(&mut stage, &plan, failure());
+    assert_eq!(state(&mut stage), kept);
+    assert_eq!(problem(&mut stage), "refused");
     // Also a file that was chosen a second time is another attachment.
     for (text, name) in [("/plan second", "b.txt"), ("/plan third", "b.txt")] {
         let plan = send(&mut stage, text);
@@ -1353,6 +1362,26 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
             "this file was not sent"
         );
     }
+    // Without a file, a line that was refused can be corrected as well. The
+    // reason stays beside it when another command fails.
+    stage.act(|app, _, _| app.attachments.clear());
+    let compact = send(&mut stage, "/compact");
+    let plan = send(&mut stage, "/plan fourth");
+    done(&mut stage, &plan, failure());
+    done(&mut stage, &compact, cancelled());
+    assert_eq!(state(&mut stage), ("/plan fourth".into(), None, false));
+    assert_eq!(problem(&mut stage), "refused");
+    let plan = send(&mut stage, "/plan fifth");
+    done(&mut stage, &plan, success());
+    assert_eq!(state(&mut stage), (String::new(), None, false));
+    assert_eq!(problem(&mut stage), "");
+    // So can one that is refused while another session is open.
+    let plan = send(&mut stage, "/plan sixth");
+    stage.act(|app, w, cx| app.select("other".into(), w, cx));
+    done(&mut stage, &plan, failure());
+    assert_eq!(problem(&mut stage), "", "this is another session");
+    stage.act(|app, w, cx| app.select("test".into(), w, cx));
+    assert_eq!(state(&mut stage).0, "/plan sixth");
 }
 
 /// A plugin can add a command while the list is read. Its line must not
