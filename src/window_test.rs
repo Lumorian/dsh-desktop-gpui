@@ -2152,40 +2152,51 @@ fn a_command_only_uses_up_what_was_sent_with_it() {
 #[test]
 fn a_line_waits_for_the_current_commands() {
     let (mut stage, jobs) = Stage::alone();
-    stage.act(|app, w, cx| {
-        app.composer
-            .update(cx, |input, cx| input.set_value("/new x", w, cx));
-        app.send(w, cx);
-    });
-    let reads = |jobs: &Receiver<Job>| {
-        let sent = requests(jobs).into_iter();
-        sent.filter(|(method, _)| *method == "commands/list")
-            .count()
+    // Since the last call: how often the list was asked for, and everything
+    // that was sent to a session.
+    let phase = || {
+        let (mut reads, mut sent) = (0, Vec::new());
+        for job in jobs.try_iter() {
+            match job {
+                Job::Call("commands/list", ..) => reads += 1,
+                Job::Prompt(_, session, text, ..) => sent.push(("session/prompt", session, text)),
+                Job::Long(_, method @ "commands/execute", args, _) => {
+                    let text = |key: &str| args[key].as_str().unwrap().to_owned();
+                    sent.push((method, text("agentId"), text("line")));
+                }
+                _ => (),
+            }
+        }
+        (reads, sent)
     };
-    assert_eq!(reads(&jobs), 1);
-    let changed = json!({"type":"emit","event":"commands/change","args":[]});
-    stage.tell(Update::Interaction(changed));
+    let sent = |method, session: &str, text: &str| {
+        let sent = (method, session.to_owned(), text.to_owned());
+        (0, vec![sent])
+    };
+    let (reads, nothing) = ((1, vec![]), (0, vec![]));
+    compose(&mut stage, "/new x");
+    send(&mut stage);
+    assert_eq!(phase(), reads);
+    commands_changed(&mut stage);
+    assert_eq!(phase(), nothing, "one is on its way");
     let before = json!([{"name":"compact"}]);
     stage.tell(Update::Response("commands/list", 0, Ok(before)));
-    assert_eq!(reads(&jobs), 1, "the list is out of date");
-    let now = json!([{"name":"new","input":{}}]);
-    stage.tell(Update::Response("commands/list", 0, Ok(now)));
-    let sent = requests(&jobs);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        (sent[0].0, &sent[0].1["line"]),
-        ("commands/execute", &json!("/new x"))
-    );
+    assert_eq!(phase(), reads, "the list is out of date");
+    let now = || Ok(json!([{"name":"new","input":{}}]));
+    stage.tell(Update::Response("commands/list", 0, now()));
+    assert_eq!(phase(), sent("commands/execute", "test", "/new x"));
+    // The line stays until it is done. The next list does not send it again.
+    commands_changed(&mut stage);
+    assert_eq!(phase(), reads);
+    stage.tell(Update::Response("commands/list", 0, now()));
+    assert_eq!(phase(), nothing);
     // Another session has its own.
     enter(&mut stage, "other");
     compose(&mut stage, "/new y");
-    stage.act(|app, w, cx| app.send(w, cx));
-    assert_eq!(reads(&jobs), 1);
+    send(&mut stage);
+    assert_eq!(phase(), reads);
     stage.tell(Update::Response("commands/list", 1, Ok(json!([]))));
-    assert!(jobs.try_iter().any(|job| match job {
-        Job::Prompt(_, session, text, ..) => (&*session, &*text) == ("other", "/new y"),
-        _ => false,
-    }));
+    assert_eq!(phase(), sent("session/prompt", "other", "/new y"));
 }
 
 /// The user can go on with the next message while a line waits.
@@ -2199,16 +2210,20 @@ fn what_is_typed_after_a_waiting_line_stays() {
         });
     };
     let draft = |stage: &mut Stage| stage.act(|app, _, cx| app.composer.read(cx).value());
+    let lines = || {
+        let sent = executed(&jobs).into_iter();
+        sent.map(|(_, _, line, _)| line).collect::<Vec<_>>()
+    };
     for next in ["", "next", "/com"] {
         write(&mut stage, "/compact");
         stage.act(|app, w, cx| app.send(w, cx));
         if !next.is_empty() {
             write(&mut stage, next);
         }
-        requests(&jobs);
+        assert!(lines().is_empty(), "the list is still read");
         let list = json!([{"name":"compact"}]);
         stage.tell(Update::Response("commands/list", 0, Ok(list)));
-        assert_eq!(requests(&jobs)[0].1["line"], "/compact");
+        assert_eq!(lines(), ["/compact"]);
         assert_eq!(draft(&mut stage), next);
         stage.act(|app, _, cx| app.commands_changed(cx));
     }
@@ -2225,9 +2240,9 @@ fn what_is_typed_after_a_waiting_line_stays() {
     let list = json!([{"name":"compact"}]);
     stage.tell(Update::Response("commands/list", 0, Ok(list)));
     stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
-    requests(&jobs);
+    assert!(lines().is_empty());
     stage.key("enter");
-    assert_eq!(requests(&jobs)[0].1["line"], "/compact");
+    assert_eq!(lines(), ["/compact"]);
     assert_eq!(draft(&mut stage), "");
 }
 
