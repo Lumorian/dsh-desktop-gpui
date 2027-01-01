@@ -23,10 +23,11 @@ fn requests(jobs: &Receiver<Job>) -> Vec<(&'static str, Value)> {
         })
         .collect()
 }
-fn approval(event: &str, command: &str) -> Update {
+/// An approval that does not say which call it is for.
+fn approval(event: &str, reason: &str) -> Update {
     Update::Interaction(
         json!({"type":"waterfall","event":"approval/request","eventId":event,
-        "agentId":"test","request":{"toolName":"bash","reason":command}}),
+        "agentId":"test","request":{"toolName":"bash","reason":reason}}),
     )
 }
 
@@ -34,7 +35,7 @@ fn approval(event: &str, command: &str) -> Update {
 #[test]
 fn the_next_approval_has_to_be_selected_again() {
     let (mut stage, jobs) = Stage::alone();
-    stage.tell(approval("a", "ls"));
+    guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
     stage.key("enter");
     assert!(requests(&jobs).is_empty(), "nothing was selected");
     stage.click("approval");
@@ -49,7 +50,7 @@ fn the_next_approval_has_to_be_selected_again() {
         "a".into(),
         Ok(Value::Null),
     ));
-    stage.tell(approval("b", "rm -r build"));
+    guarded(&mut stage, "b", "bash", json!({"command":"rm -r build"}));
     stage.key("enter");
     stage.key("escape");
     assert!(
@@ -62,13 +63,39 @@ fn the_next_approval_has_to_be_selected_again() {
 }
 
 /// A tool call, and the approval that it waits for.
-fn guarded(stage: &mut Stage, name: &str, args: Value) {
-    let call = json!({"turn":90,"step":1,"callId":"call","name":name,"arguments":args.to_string()});
-    stage.tell(record(900_001, "tool/call", call));
+fn guarded(stage: &mut Stage, event: &str, name: &str, args: Value) {
+    let id = format!("call-{event}");
+    let call = json!({"turn":90,"step":1,"callId":id,"name":name,"arguments":args.to_string()});
+    let seq = stage.act(|app, _, _| app.timeline.last.unwrap_or(900_000) + 1);
+    stage.tell(record(seq, "tool/call", call));
     stage.tell(Update::Interaction(
-        json!({"type":"waterfall","event":"approval/request","eventId":"a",
-        "agentId":"test","request":{"callId":"call","toolName":name}}),
+        json!({"type":"waterfall","event":"approval/request","eventId":event,
+        "agentId":"test","request":{"callId":id,"toolName":name}}),
     ));
+}
+
+/// A reason is not what runs. When the request does not say which call it is
+/// for, nobody can see that here.
+#[test]
+fn a_request_without_a_call_can_only_be_refused() {
+    for key in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.tell(approval("a", "permission required"));
+        assert!(stage.shows("unread-call") && stage.shows("request-web"));
+        assert!(!stage.shows("laying-out"), "there is nothing to wait for");
+        stage.click("approval");
+        stage.key("enter");
+        stage.click("allow");
+        assert!(requests(&jobs).is_empty(), "nobody has seen it");
+        if key {
+            stage.key("escape");
+        } else {
+            stage.click("deny");
+        }
+        let sent = requests(&jobs);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["outcome"]["value"], "rejected");
+    }
 }
 
 /// Nothing is allowed that could not be read before.
@@ -78,7 +105,7 @@ fn a_request_can_be_read_to_its_end() {
     let tall = format!("{}rm -rf ~/important", "echo\n".repeat(260));
     for command in [wide, tall] {
         let (mut stage, _jobs) = Stage::alone();
-        guarded(&mut stage, "bash", json!({"command":command}));
+        guarded(&mut stage, "a", "bash", json!({"command":command}));
         assert!(
             stage.shows("request-cut"),
             "the card hides that something is missing"
@@ -92,11 +119,20 @@ fn a_request_can_be_read_to_its_end() {
     let path = format!("/work/{}/main.rs", "deep/".repeat(50));
     guarded(
         &mut stage,
+        "a",
         "edit",
         json!({"file_path":path,"old_string":"a","new_string":"b"}),
     );
     assert!(!stage.shows("request-cut"));
-    let verb = stage.act(|app, _, _| app.timeline.calls.get("call").unwrap().verb().1.to_owned());
+    let verb = stage.act(|app, _, _| {
+        app.timeline
+            .calls
+            .get("call-a")
+            .unwrap()
+            .verb()
+            .1
+            .to_owned()
+    });
     assert!(stage.shows(&format!("text {verb} · {path}")));
     stage.click("full-request");
     let text = stage.act(|app, _, _| app.detail.as_ref().unwrap().text.clone());

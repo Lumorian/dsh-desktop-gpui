@@ -1046,7 +1046,9 @@ impl Desktop {
             })
         });
         self.desk.request.clone_from(&ready);
-        let unread = ready.is_none() && !s(&request["callId"]).is_empty();
+        // Without a name, there is nothing to wait for.
+        let named = !s(&request["callId"]).is_empty();
+        let unread = ready.is_none() && named;
         if !unread {
             self.desk.unread = None;
         } else if !matches!(&self.desk.unread, Some((event, ..)) if *event == id) {
@@ -1062,12 +1064,16 @@ impl Desktop {
             });
             self.desk.unread = Some((id.clone(), false, timer));
         }
-        let late = matches!(self.desk.unread, Some((_, true, _)));
-        // Nobody can agree to what is not on screen yet, however long it takes.
-        let waiting = match &ready {
-            Some(ready) => !ready.lines.is_ready(),
-            None => unread,
+        let missing = if ready.is_some() {
+            None
+        } else if named {
+            let late = matches!(self.desk.unread, Some((_, true, _)));
+            late.then_some("没有读到这次调用的内容，暂时不能允许。")
+        } else {
+            Some("请求没有指明是哪次调用，无法核对内容，不能在这里允许。")
         };
+        // Nobody can agree to what is not on screen, however long it takes.
+        let waiting = ready.as_ref().is_none_or(|ready| !ready.lines.is_ready());
         let keys = if waiting {
             "选中卡片后可按 Esc 拒绝"
         } else {
@@ -1124,11 +1130,10 @@ impl Desktop {
                             .child(title),
                     )
                     .children(tool.map(|tool| text(tool).text_xs().text_color(rgb(MUTED))))
-                    .when(waiting && !late, |x| {
+                    .when(waiting && missing.is_none(), |x| {
                         x.child(small("正在整理内容…").mark("laying-out"))
                     })
-                    .when(late, |x| {
-                        let text = "没有读到这次调用的内容，暂时不能允许。";
+                    .when_some(missing, |x, text| {
                         x.child(small(text).text_color(rgb(ORANGE)).mark("unread-call"))
                     })
                     .children(sheet.filter(|sheet| !sheet.lines.is_empty()).map(|sheet| {
@@ -1173,7 +1178,7 @@ impl Desktop {
                             })),
                     )
             }))
-            .when(late, |x| {
+            .when(missing.is_some(), |x| {
                 x.child(
                     row().px_5().child(
                         button("request-web", "external-link", "打开网页")
