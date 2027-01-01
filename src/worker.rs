@@ -323,5 +323,9 @@ mod tests {
         let install = "pluginManager/installBundle";
         let install = Job::Long("package".into(), install, Value::Null, None);
         assert_eq!(lane(&install), Lane::Slow);
+        // Nor must a long log.
+        let place = crate::place::Place::choose(std::env::temp_dir().join("log.zip"));
+        let export = Job::Export("id".into(), "session".into(), place.unwrap());
+        assert_eq!(lane(&export), Lane::Slow);
     }
 }
