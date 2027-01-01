@@ -1434,7 +1434,7 @@ impl Desktop {
         if show && w.viewport_size().width < px(1000.) {
             self.sidebar = false;
         }
-        self.shells.update(cx, |shells, _| shells.wanted = show);
+        self.shells.update(cx, |shells, _| shells.toggled(show));
         if show {
             let focus = self.shells.read(cx).focus.clone();
             w.focus(&focus, cx);

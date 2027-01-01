@@ -248,6 +248,44 @@ impl Stage {
         }));
         self.draw();
     }
+    /// A click that comes right behind some news, before those are drawn.
+    pub fn early_click_at(
+        &mut self,
+        position: Point<Pixels>,
+        news: impl FnOnce(&mut Desktop, &mut Window, &mut Context<Desktop>),
+    ) {
+        let down = MouseDownEvent {
+            position,
+            click_count: 1,
+            ..Default::default()
+        };
+        let up = MouseUpEvent {
+            position,
+            click_count: 1,
+            ..Default::default()
+        };
+        self.early(
+            [PlatformInput::MouseDown(down), PlatformInput::MouseUp(up)],
+            news,
+        );
+    }
+    /// The same for any input.
+    pub fn early<const N: usize>(
+        &mut self,
+        input: [PlatformInput; N],
+        news: impl FnOnce(&mut Desktop, &mut Window, &mut Context<Desktop>),
+    ) {
+        let app = self.app.clone();
+        self.cx
+            .update_window(self.window, |_, w, cx| {
+                app.update(cx, |app, cx| news(app, w, cx));
+                for event in input {
+                    w.dispatch_event(event, cx);
+                }
+            })
+            .unwrap();
+        self.cx.run_until_parked();
+    }
     /// The second half of a double click that began on another button.
     pub fn click_again(&mut self, name: &str) {
         let position = self.place(name).center();

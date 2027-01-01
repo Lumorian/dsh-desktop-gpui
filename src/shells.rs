@@ -49,6 +49,16 @@ struct Shell {
     path: String,
     name: String,
 }
+/// Where the user turned to. What they write goes to no other terminal.
+#[derive(Default, PartialEq)]
+enum Turned {
+    /// To the one that opens next.
+    #[default]
+    Next,
+    One(String),
+    /// To one that did not open.
+    Nowhere,
+}
 /// What the input method writes belongs to the terminal in which it was begun,
 /// whichever is open when it is done.
 struct Composition {
@@ -65,6 +75,9 @@ pub struct Shells {
     roster: Vec<Info>,
     held: Vec<String>,
     active: Option<Screen>,
+    /// Another one can be open by itself, for example when this was closed
+    /// elsewhere.
+    turned: Turned,
     /// The tab that was open last, by session.
     last: HashMap<String, String>,
     /// Counts attachments, so late frames of an old one are ignored.
@@ -75,7 +88,7 @@ pub struct Shells {
     choosing: bool,
     creating: bool,
     /// Start a shell if the session turns out to have none.
-    pub wanted: bool,
+    wanted: bool,
     /// The terminal whose hand-back has to be confirmed.
     confirming: Option<String>,
     /// The open terminal is handed back when all input has arrived, and
@@ -115,6 +128,7 @@ impl Shells {
             roster: Vec::new(),
             held: Vec::new(),
             active: None,
+            turned: Turned::default(),
             last: HashMap::new(),
             attachment: 0,
             shells: None,
@@ -151,7 +165,7 @@ impl Shells {
         self.shells = None;
         self.limits = None;
         self.choosing = false;
-        self.creating = false;
+        self.not_created();
         self.confirming = None;
         self.renaming = false;
         self.lost = false;
@@ -190,6 +204,32 @@ impl Shells {
             }
         })
         .detach();
+    }
+    /// The user opened or closed the panel. What they write then is for the
+    /// terminal that it shows.
+    pub fn toggled(&mut self, show: bool) {
+        self.wanted = show;
+        if show {
+            let open = self.active.as_ref().map(|screen| screen.info.id.clone());
+            self.turned = open.map_or(Turned::Next, Turned::One);
+        }
+    }
+    fn turn_to(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        self.turned = Turned::One(id.into());
+        if !self.shows(id) {
+            self.attach(id.into(), cx);
+        }
+    }
+    /// Whether the user turned to the terminal that is open.
+    fn meant(&self) -> bool {
+        matches!(&self.turned, Turned::One(id) if self.shows(id))
+    }
+    /// The terminal that the user waits for does not come.
+    fn not_created(&mut self) {
+        if std::mem::take(&mut self.creating) && self.turned == Turned::Next {
+            self.turned = Turned::Nowhere;
+        }
     }
     fn stream(&self) -> String {
         format!("attach-{}", self.attachment)
@@ -305,6 +345,9 @@ impl Shells {
                 self.marked.clear();
             }
         }
+        if self.turned == Turned::Next {
+            self.turned = Turned::One(id.clone());
+        }
         self.last.insert(self.session.clone(), id.clone());
         self.renaming = false;
         self.confirming = None;
@@ -337,7 +380,9 @@ impl Shells {
         let value = match result {
             Ok(value) => value,
             Err(e) => {
-                self.creating = false;
+                if matches!(method, "terminal/environment" | "terminal/create") {
+                    self.not_created();
+                }
                 // Without the list, the default shell can still be started.
                 // What concerns another tab would be read as about this one.
                 let here = matches!(method, "terminal/create" | "terminal/close");
@@ -371,9 +416,12 @@ impl Shells {
                 });
                 self.shells = Some(shells.collect());
             }
+            // The user can have turned to another one by now.
             "terminal/create" => {
                 self.creating = false;
-                self.attach(s(&value["id"]).into(), cx);
+                if self.turned == Turned::Next || self.active.is_none() {
+                    self.attach(s(&value["id"]).into(), cx);
+                }
             }
             // Another tab may be open by now. It must not be handed back.
             "terminal/handBack" if self.shows(&id) => match s(&value) {
@@ -387,6 +435,9 @@ impl Shells {
     fn create(&mut self, path: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
         w.focus(&self.focus, cx);
         self.start(path, cx);
+        if self.creating {
+            self.turned = Turned::Next;
+        }
     }
     fn start(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.choosing = false;
@@ -492,6 +543,9 @@ impl Shells {
     }
     /// Input of the user, who keeps the terminal by going on.
     fn send(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
+        if !self.meant() {
+            return;
+        }
         self.handing = None;
         self.pass(cx, act);
     }
@@ -517,7 +571,9 @@ impl Shells {
         )
     }
     fn press(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        w.focus(&self.focus, cx);
+        if let Some(id) = self.active.as_ref().map(|screen| screen.info.id.clone()) {
+            self.turn_to(&id, w, cx);
+        }
         let (column, row, right) = self.cell(event.position);
         let reports = |screen: &Screen| {
             screen.mode().intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift
@@ -633,6 +689,7 @@ impl Shells {
                         let current = active == Some(info.id.as_str());
                         row()
                             .id(SharedString::from(format!("terminal-{}", info.id)))
+                            .mark(format!("terminal-{}", info.id))
                             .h(px(28.))
                             .max_w(px(160.))
                             .flex_shrink_0()
@@ -664,10 +721,9 @@ impl Shells {
                                     })),
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                                w.focus(&this.focus, cx);
-                                if this.active.as_ref().is_none_or(|s| s.info.id != show) {
-                                    this.attach(show.clone(), cx);
-                                } else if event.click_count() == 2 {
+                                let open = this.shows(&show);
+                                this.turn_to(&show, w, cx);
+                                if open && event.click_count() == 2 {
                                     this.edit_title(w, cx);
                                 }
                             }))
@@ -774,11 +830,14 @@ impl Shells {
             return Some(
                 line("输入由另一个窗口控制。".into()).child(
                     button("take-control", "keyboard", "接管输入")
+                        .mark("take-control")
                         .text_xs()
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            w.focus(&this.focus, cx);
-                            this.attach_again();
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.shows(&id) {
+                                this.turn_to(&id, w, cx);
+                                this.attach_again();
+                                cx.notify();
+                            }
                         })),
                 ),
             );
@@ -1040,6 +1099,9 @@ impl EntityInputHandler for Shells {
         if text.is_empty() {
             return self.break_off(cx);
         }
+        if !self.meant() {
+            return;
+        }
         let Some(open) = self.active.as_ref().map(|screen| &screen.info.id) else {
             return;
         };
@@ -1088,10 +1150,16 @@ impl EntityInputHandler for Shells {
 
 impl Render for Shells {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus.is_focused(w) && w.is_window_active();
+        // It gets nothing until the user turns to it, and looks like that.
+        let other = self.active.is_some() && self.turned != Turned::Next && !self.meant();
+        if other && self.focus.is_focused(w) {
+            w.blur(cx);
+        }
+        let focused = self.meant() && self.focus.is_focused(w) && w.is_window_active();
         let empty = self.active.is_none();
         let open = self.active.as_ref().map(|screen| screen.info.id.clone());
         let open = SharedString::from(open.unwrap_or_default());
+        let (shown, scrolled) = (open.clone(), open.clone());
         col()
             .size_full()
             .bg(rgb(BACKGROUND))
@@ -1160,6 +1228,7 @@ impl Render for Shells {
             } else {
                 div()
                     .id("terminal-screen")
+                    .mark("terminal-screen")
                     .key_context("Terminal")
                     .track_focus(&self.focus)
                     .flex_1()
@@ -1178,14 +1247,23 @@ impl Render for Shells {
                     .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event, w, cx| this.press(event, w, cx)),
+                        cx.listener(move |this, event, w, cx| {
+                            // Another one can be open by now.
+                            if this.shows(&shown) {
+                                this.press(event, w, cx);
+                            }
+                        }),
                     )
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, event, _, cx| this.release(event, cx)),
                     )
                     .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
-                    .on_scroll(cx.listener(|this, event, _, cx| this.scrolled(event, cx)))
+                    .on_scroll(cx.listener(move |this, event, _, cx| {
+                        if this.shows(&scrolled) {
+                            this.scrolled(event, cx);
+                        }
+                    }))
                     .child(self.canvas(focused, cx))
                     .into_any_element()
             })
@@ -1224,9 +1302,13 @@ mod tests {
     use super::{LATE, Limits, Link, Shells, Signal};
     use crate::screens::Stage;
     use gpui::{
-        ClipboardItem, Context, Entity, EntityInputHandler, ScrollDelta, ScrollEvent, Window, point,
+        ClipboardItem, Context, Entity, EntityInputHandler, Focusable, PlatformInput, ScrollDelta,
+        ScrollEvent, Window, point,
     };
     use serde_json::{Value, json};
+
+    /// What the key sends.
+    const UP: &str = "\u{1b}[A";
 
     /// Terminals of a session, and what is sent to them.
     struct Desk<F> {
@@ -1269,7 +1351,7 @@ mod tests {
         }
         /// Open a tab, as a click on it does.
         fn open(&mut self, id: &str) {
-            self.act(|shells, _, cx| shells.attach(id.into(), cx));
+            self.act(|shells, w, cx| shells.turn_to(id, w, cx));
             self.attached(id);
         }
         /// Each was begun by an Agent, and takes little at a time.
@@ -1339,6 +1421,40 @@ mod tests {
                 assert!(composing || shells.marked.is_empty(), "it is still shown");
                 composing
             })
+        }
+        /// The terminals of the session are these by now.
+        fn listed(&mut self, ids: &[&str]) {
+            let tabs = ids.iter().map(|id| json!({"id":id,"title":id}));
+            let roster = Signal::Item("roster".into(), tabs.collect());
+            self.act(|shells, _, cx| shells.signal(roster, cx));
+        }
+        /// Another window has the input of this one.
+        fn watched(&mut self, id: &str) {
+            let info = json!({"id":id,"title":id,"state":"running"});
+            self.frame(json!({"type":"state","writable":false,"info":info}));
+        }
+        fn created(&mut self, result: anyhow::Result<Value>) {
+            let reply = Signal::Reply("terminal/create", String::new(), result);
+            self.act(|shells, _, cx| shells.signal(reply, cx));
+        }
+        /// The panel lost its connection, or shows another session.
+        fn connect(&mut self, other: bool) {
+            self.act(|shells, _, cx| {
+                shells.lost = true;
+                let link = shells.link.take();
+                let session = if other { "other" } else { "test" };
+                shells.follow("", session, cx);
+                // The test still follows the session of the window.
+                shells.session = "test".into();
+                shells.url = "http://127.0.0.1:1".into();
+                shells.link = link;
+                shells.limits = Some(Limits::read(&Value::Null));
+            });
+        }
+        /// The user types on, without a click.
+        fn goes_on(&mut self) -> String {
+            self.stage.key("up");
+            self.typed()
         }
         fn key(&mut self, key: &'static str) -> String {
             self.act(|shells, w, cx| w.focus(&shells.focus, cx));
@@ -1660,6 +1776,184 @@ mod tests {
         assert_eq!(closed(), [] as [Value; 0]);
         stage.click_at(at);
         assert_eq!(closed(), ["c"]);
+    }
+
+    /// The user writes in one terminal, and another one takes its place. What
+    /// they go on to write is not for that one until they turn to it.
+    #[test]
+    fn the_next_terminal_has_to_be_selected_again() {
+        for way in [
+            "closed",
+            "connected again",
+            "another session",
+            "not created",
+        ] {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.attached("b");
+            desk.stage.click("terminal-b");
+            assert_eq!(desk.goes_on(), UP);
+            for ids in [&["a", "b", "c"][..], &["b", "c"]] {
+                desk.listed(ids);
+                assert_eq!(desk.goes_on(), UP, "it is still open");
+            }
+            desk.compose("ni");
+            let open = match way {
+                "not created" => {
+                    desk.stage.click("new-terminal");
+                    desk.created(Err(anyhow::anyhow!("no shell")));
+                    "b"
+                }
+                _ => {
+                    if way != "closed" {
+                        desk.connect(way == "another session");
+                    }
+                    desk.listed(&["c"]);
+                    desk.attached("c");
+                    "c"
+                }
+            };
+            // The first of it can arrive before the next frame.
+            desk.act(|shells, w, cx| {
+                shells.replace_text_in_range(None, "x", w, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("y".into()));
+                shells.paste(cx);
+            });
+            assert_eq!(desk.compose("ni"), "");
+            assert!(!desk.composing());
+            assert_eq!(desk.goes_on(), "", "{way}");
+            let focused = desk.act(|shells, w, _| shells.focus.is_focused(w));
+            assert!(!focused, "{way}: the cursor tells that it gets nothing");
+            desk.stage.click(&format!("terminal-{open}"));
+            assert_eq!(desk.goes_on(), UP, "{way}");
+        }
+        // A click on the picture of one is no click on the next, which can be
+        // there before it is drawn. The same holds for the button that takes
+        // the input back from another window.
+        for name in ["terminal-screen", "take-control"] {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.attached("b");
+            desk.watched("b");
+            let count = desk.act(|shells, _, _| shells.attachment);
+            let at = desk.stage.place(name).center();
+            let roster = Signal::Item("roster".into(), json!([{"id":"c"}]));
+            let shells = desk.shells.clone();
+            desk.stage.early_click_at(at, |_, _, cx| {
+                shells.update(cx, |shells, cx| shells.signal(roster, cx));
+            });
+            assert_eq!(desk.act(|shells, _, _| shells.attachment), count + 1);
+            desk.attached("c");
+            assert_eq!(desk.goes_on(), "", "{name}");
+            desk.watched("c");
+            desk.stage.click(name);
+            desk.attached("c");
+            assert_eq!(desk.goes_on(), UP, "{name}");
+        }
+        // The wheel moves like the arrow keys in some programs.
+        for replaced in [true, false] {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.attached("b");
+            let wheel = PlatformInput::Scroll(ScrollEvent {
+                position: desk.stage.place("terminal-screen").center(),
+                delta: ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            });
+            let shells = desk.shells.clone();
+            (desk.given)();
+            desk.stage.early([wheel], |_, _, cx| {
+                shells.update(cx, |shells, cx| {
+                    if replaced {
+                        let roster = Signal::Item("roster".into(), json!([{"id":"a"}]));
+                        shells.signal(roster, cx);
+                    }
+                    let info = json!({"id":if replaced { "a" } else { "b" },"state":"running"});
+                    let full = json!({"type":"snapshot","writable":true,"info":info,
+                        "screen":"\u{1b}[?1049h\u{1b}[?1007h"});
+                    shells.signal(Signal::Item(shells.stream(), full), cx);
+                });
+            });
+            let sent = (desk.given)().into_iter();
+            let sent = sent.filter(|(_, item)| item["data"] == UP).count();
+            assert_eq!(sent, usize::from(!replaced));
+        }
+        let mut desk = desk();
+        // Who writes a message is not disturbed.
+        let composer = desk.stage.act(|app, w, cx| {
+            let focus = app.composer.focus_handle(cx);
+            w.focus(&focus, cx);
+            focus
+        });
+        desk.listed(&["d"]);
+        assert!(desk.stage.act(|_, w, _| composer.is_focused(w)));
+        // To open the panel is to turn to what it shows.
+        desk.listed(&[]);
+        desk.stage.act(|app, w, cx| {
+            app.toggle_terminal(w, cx);
+            app.toggle_terminal(w, cx);
+        });
+        desk.listed(&["e"]);
+        desk.attached("e");
+        assert_eq!(desk.goes_on(), UP);
+    }
+
+    /// A new terminal takes a moment. What is written until then is for that
+    /// one, unless the user turns to another one meanwhile.
+    #[test]
+    fn a_new_terminal_gets_the_keys_if_the_user_waits_for_it() {
+        for next in [
+            "nothing",
+            "another tab",
+            "the same tab",
+            "a tab that goes",
+            "connected again",
+        ] {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.attached("b");
+            desk.stage.click("terminal-b");
+            desk.stage.click("new-terminal");
+            assert_eq!(desk.goes_on(), "", "it is not for this one");
+            let open = match next {
+                "another tab" => {
+                    desk.stage.click("terminal-a");
+                    desk.attached("a");
+                    "a"
+                }
+                "the same tab" => {
+                    desk.stage.click("terminal-b");
+                    "b"
+                }
+                "a tab that goes" => {
+                    desk.stage.click("terminal-a");
+                    desk.listed(&["b"]);
+                    desk.created(Ok(json!({"id":"new"})));
+                    desk.attached("new");
+                    assert!(desk.stage.shows("terminal-screen"));
+                    assert_eq!(desk.goes_on(), "");
+                    continue;
+                }
+                "connected again" => {
+                    desk.connect(false);
+                    desk.listed(&["a", "b", "new"]);
+                    desk.attached("b");
+                    assert_eq!(desk.goes_on(), "", "nobody knows whether it is there");
+                    continue;
+                }
+                _ => "new",
+            };
+            let goes_on = desk.goes_on();
+            assert_eq!(goes_on.is_empty(), open == "new", "{next}");
+            desk.created(Ok(json!({"id":"new"})));
+            desk.listed(&["a", "b", "new"]);
+            let shown = desk.act(|shells, _, _| shells.active.as_ref().unwrap().info.id.clone());
+            assert_eq!(shown, open, "{next}");
+            if open == "new" {
+                desk.attached("new");
+            }
+            assert_eq!(desk.goes_on(), UP, "{next}");
+        }
     }
 
     /// A program may run in the terminal that is handed back, so the user
