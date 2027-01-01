@@ -125,6 +125,9 @@ pub struct Attached {
     /// What it held when it was chosen, or why it could not be read. This is
     /// what the user saw and what is sent, whatever the path holds by then.
     pub content: Result<Arc<[u8]>, String>,
+    /// It was just chosen, and is not read yet. Until then, its draft is not
+    /// sent.
+    pub reading: bool,
     hash: Option<u64>,
     /// Set when the file is sent as an image, which can be checked before.
     preview: Option<Preview>,
@@ -136,9 +139,23 @@ impl PartialEq for Attached {
     }
 }
 impl Attached {
-    /// Reads the file, so this belongs in the background.
+    pub fn chosen(path: std::path::PathBuf) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            path,
+            content: Err("附件还没有读完".into()),
+            reading: true,
+            hash: None,
+            preview: None,
+        }
+    }
+    #[cfg(test)]
     pub fn read(path: std::path::PathBuf) -> Self {
-        let content = harness::read_file(&path);
+        Self::chosen(path).load()
+    }
+    /// Reads the file, so this belongs in the background.
+    pub fn load(self) -> Self {
+        let content = harness::read_file(&self.path);
         let bytes = content.as_ref().ok();
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
         let hash = bytes.map(|bytes| hasher.hash_one(bytes));
@@ -147,11 +164,11 @@ impl Attached {
             Preview::read(format, bytes.clone()).ok()
         });
         Self {
-            id: uuid::Uuid::new_v4(),
-            path,
+            content: content.map(Arc::from).map_err(|e| e.to_string()),
+            reading: false,
             hash,
             preview,
-            content: content.map(Arc::from).map_err(|e| e.to_string()),
+            ..self
         }
     }
     /// The same for two choices, as long as the file did not change.
@@ -282,9 +299,8 @@ impl Desktop {
             w.defer(cx, move |w, cx| release(old, w, cx));
         }
     }
-    /// Forget the attachment in the composer, and what is still read for it.
+    /// Forget the attachment in the composer.
     pub fn detach(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.choice += 1;
         if let Some(file) = self.attachment.take() {
             file.release(w, cx);
         }

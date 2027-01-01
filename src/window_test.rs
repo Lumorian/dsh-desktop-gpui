@@ -2819,9 +2819,9 @@ fn the_first_message_moves_into_its_session() {
         compose(&mut stage, text);
         stage.act(|app, w, cx| {
             app.add_file(Attached::read("a.txt".into()), w, cx);
-            let (draft, choice) = (app.switched, app.choice);
+            let draft = app.switched;
             app.send(w, cx);
-            app.file_read(Attached::read("late.txt".into()), draft, choice, w, cx);
+            app.file_chosen("late.txt".into(), app.epoch, draft, w, cx);
             app.error.clear();
         });
         assert_eq!(composed(&mut stage).1, "a.txt", "only this one is sent");
@@ -3889,8 +3889,57 @@ fn a_message_is_not_run_when_it_is_sent_again() {
     assert_eq!(executed(&jobs).remove(0).2, "/goal more");
 }
 
-/// A file is read in the background. By then, its draft can be sent, or
-/// another one can be in the composer.
+/// The user chose a file and sends the draft before it is read. Nothing goes
+/// out until then, and never the file that it replaced.
+#[test]
+fn a_draft_waits_for_the_file_that_was_chosen() {
+    let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["old.txt", "new.txt"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let went = |jobs: &Receiver<Job>| {
+        let file = |job| match job {
+            Job::Prompt(_, _, _, file, _) => Some(file.unwrap()),
+            Job::Long(_, "commands/execute", _, file) => Some(file.unwrap()),
+            _ => None,
+        };
+        jobs.try_iter().filter_map(file).collect::<Vec<_>>()
+    };
+    for (text, name) in [
+        ("hello", "new.txt"),
+        (LINE, "new.txt"),
+        ("hello", "missing.txt"),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        compose(&mut stage, text);
+        stage.act(|app, w, cx| {
+            app.add_file(Attached::read(folder.join("old.txt")), w, cx);
+        });
+        stage.poke(|app, w, cx| {
+            app.file_chosen(folder.join(name), app.epoch, app.switched, w, cx);
+        });
+        assert!(stage.shows(&format!("text 正在读取「{name}」…")));
+        assert!(!stage.shows("text old.txt"));
+        // What goes on in the background is done only after this.
+        send(&mut stage);
+        assert!(went(&jobs).is_empty(), "{name} was not read yet");
+        let kept = (text.to_owned(), name.to_owned(), String::new());
+        assert_eq!(composed(&mut stage), kept);
+        assert!(stage.shows(&format!("text {name}")));
+        send(&mut stage);
+        let sent = went(&jobs);
+        assert_eq!((sent.len(), sent[0].name()), (1, name.to_owned()));
+        // One that cannot be read says so when it is sent.
+        let whole = (name != "missing.txt").then_some(name.as_bytes());
+        assert_eq!(sent[0].content.as_deref().ok(), whole);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A file is read in the background. By then, the composer can hold another
+/// draft, or the one of another session.
 #[test]
 fn a_file_goes_to_the_draft_that_it_was_chosen_for() {
     let answered = |stage: &mut Stage| {
@@ -3899,95 +3948,113 @@ fn a_file_goes_to_the_draft_that_it_was_chosen_for() {
         let ended = json!({"type":"cancel","eventId":"e"});
         stage.tell(Update::Interaction(ended));
     };
-    type Way<'a> = (&'a str, &'a dyn Fn(&mut Stage), &'a str, &'a str);
+    let shown = |stage: &mut Stage, draft: (&str, &str), reading| {
+        let (text, file, _) = composed(stage);
+        assert_eq!((&*text, &*file), draft);
+        let file = stage.act(|app, _, _| app.attachment.clone());
+        assert_eq!(file.is_some_and(|file| file.reading), reading);
+    };
+    let switch = |stage: &mut Stage| stage.click("switch-draft");
+    let leave = |stage: &mut Stage| enter(stage, "other");
+    let back = |stage: &mut Stage| enter(stage, "test");
+    let late = "late.txt";
+    type Step<'a> = &'a dyn Fn(&mut Stage);
+    type Way<'a> = (&'a str, Step<'a>, (&'a str, &'a str), Step<'a>);
     let ways: [Way; 5] = [
-        ("next", &|_| (), "next", "late.txt"),
-        ("next", &|stage| stage.click("switch-draft"), LINE, "a.txt"),
-        ("next", &send, "next", ""),
-        ("", &answered, "?\ntyped", ""),
-        (
-            "next",
-            &|stage| {
-                send(stage);
-                reply(stage, true);
-            },
-            "",
-            "",
-        ),
+        ("next", &|_| (), ("next", late), &|_| ()),
+        ("next", &switch, (LINE, "a.txt"), &switch),
+        ("next", &leave, ("", ""), &back),
+        ("next", &reconnect, ("next", late), &back),
+        // The text is another draft then, and the file stays in this one.
+        ("", &answered, ("", late), &|_| ()),
     ];
-    for (next, change, text, file) in ways {
+    for (next, away, meanwhile, back) in ways {
         let (mut stage, jobs) = Stage::alone();
         commands(&mut stage);
         let id = run(&mut stage, &jobs, LINE, "a.txt");
         compose(&mut stage, next);
         end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
-        let (draft, choice) = stage.act(|app, _, _| (app.switched, app.choice));
-        change(&mut stage);
-        stage.act(|app, w, cx| {
-            app.file_read(Attached::read("late.txt".into()), draft, choice, w, cx);
-        });
-        let shown = composed(&mut stage);
-        assert_eq!((&*shown.0, &*shown.1), (text, file));
-        assert_eq!(shown.2.contains("late.txt"), file != "late.txt");
+        let chosen = Attached::chosen(late.into());
+        stage.act(|app, w, cx| app.add_file(chosen.clone(), w, cx));
+        away(&mut stage);
+        shown(&mut stage, meanwhile, meanwhile.1 == late);
+        stage.act(|app, _, cx| app.file_read(chosen.load(), cx));
+        shown(&mut stage, meanwhile, false);
+        back(&mut stage);
+        shown(&mut stage, (next, late), false);
     }
-    // A command can fail after the file was chosen. Its own comes back.
+    // A command can fail after the file was chosen. Its own comes back beside.
     for next in [LINE, "next"] {
         let (mut stage, jobs) = Stage::alone();
         commands(&mut stage);
         let id = run(&mut stage, &jobs, LINE, "a.txt");
         compose(&mut stage, next);
-        let (draft, choice) = stage.act(|app, _, _| (app.switched, app.choice));
+        let chosen = Attached::chosen(late.into());
+        stage.act(|app, w, cx| app.add_file(chosen.clone(), w, cx));
         end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
-        stage.act(|app, w, cx| {
-            app.file_read(Attached::read("late.txt".into()), draft, choice, w, cx);
-        });
-        let file = if next == LINE { "a.txt" } else { "late.txt" };
-        let shown = composed(&mut stage);
-        assert_eq!((&*shown.0, &*shown.1), (next, file));
+        stage.act(|app, _, cx| app.file_read(chosen.load(), cx));
+        shown(&mut stage, (next, late), false);
+        assert!(hint(&mut stage).contains("timeout"));
+        switch(&mut stage);
+        shown(&mut stage, (LINE, "a.txt"), false);
     }
 }
 
 /// A large file takes longer to read than a small one that was chosen later.
 #[test]
 fn the_last_choice_of_a_file_stays() {
-    type Choice = (&'static str, usize, usize);
     let (mut stage, _jobs) = Stage::alone();
-    let choose = |stage: &mut Stage, name: &'static str| -> Choice {
-        stage.poke(|app, w, cx| {
-            app.file_chosen(name.into(), app.epoch, app.switched, w, cx);
-            (name, app.switched, app.choice)
-        })
+    let choose = |stage: &mut Stage, name: &str| {
+        let file = Attached::chosen(name.into());
+        stage.act(|app, w, cx| app.add_file(file.clone(), w, cx));
+        file
     };
-    let read = |stage: &mut Stage, (name, draft, choice): Choice| {
-        let file = Attached::read(name.into());
-        stage.act(|app, w, cx| app.file_read(file, draft, choice, w, cx));
-        composed(stage).1
+    let read = |stage: &mut Stage, file: Attached| {
+        stage.act(|app, _, cx| app.file_read(file.load(), cx));
+        let file = stage.act(|app, _, _| app.attachment.clone());
+        file.map(|file| (file.name(), file.reading))
     };
-    for old_first in [true, false] {
-        let (old, new) = (choose(&mut stage, "old"), choose(&mut stage, "new"));
-        if old_first {
-            read(&mut stage, old);
-            assert_eq!(read(&mut stage, new), "new");
-        } else {
-            read(&mut stage, new);
-            assert_eq!(read(&mut stage, old), "new");
-        }
-    }
-    // Without a file, there is also nothing to wait for.
+    let new = |reading| Some(("new".to_owned(), reading));
+    let (old, last) = (choose(&mut stage, "old"), choose(&mut stage, "new"));
+    assert_eq!(read(&mut stage, old), new(true));
+    assert_eq!(read(&mut stage, last), new(false));
+    let (old, last) = (choose(&mut stage, "old"), choose(&mut stage, "new"));
+    assert_eq!(read(&mut stage, last), new(false));
+    assert_eq!(read(&mut stage, old), new(false));
+    // Without a file, there is also nothing to wait for. A draft that is kept
+    // for later has its own.
+    stage.act(|app, _, _| {
+        let file = Some(Attached::read("kept".into()));
+        let draft = Draft {
+            file,
+            ..Default::default()
+        };
+        app.drafts.save("test", draft);
+    });
     let late = choose(&mut stage, "late");
     stage.click("remove-file");
-    assert_eq!(read(&mut stage, late), "", "it was taken out");
+    assert_eq!(read(&mut stage, late), None, "it was taken out");
+    let kept = stage.act(|app, _, _| app.drafts.restore("test").file);
+    assert_eq!(kept.unwrap().name(), "kept");
     // A dialog can still be open for a draft that is gone.
-    let chosen = choose(&mut stage, "chosen");
-    stage.poke(|app, w, cx| {
+    choose(&mut stage, "chosen");
+    stage.act(|app, w, cx| {
         app.file_chosen("other".into(), app.epoch, app.switched + 1, w, cx);
     });
-    assert_eq!(read(&mut stage, chosen), "chosen");
-    assert!(composed(&mut stage).2.contains("没有添加「other」"));
-    // Another session hears nothing about it.
-    choose(&mut stage, "late");
-    stage.act(|app, w, cx| app.select("other".into(), w, cx));
-    assert_eq!(composed(&mut stage), Default::default());
+    let (_, file, error) = composed(&mut stage);
+    assert_eq!(file, "chosen");
+    assert!(error.contains("没有添加「other」"));
+    // So can the connection, or the session. Nothing else tells the user that
+    // the file is missing.
+    for (session, file) in [("test", "chosen"), ("other", "")] {
+        let (epoch, draft) = stage.act(|app, _, _| (app.epoch, app.switched));
+        reconnect(&mut stage);
+        enter(&mut stage, session);
+        stage.act(|app, w, cx| app.file_chosen("late".into(), epoch, draft, w, cx));
+        let (_, kept, error) = composed(&mut stage);
+        assert_eq!(kept, file);
+        assert!(error.contains("没有添加「late」"), "{error}");
+    }
 }
 
 /// What is being sent must not change, and neither must its settings.

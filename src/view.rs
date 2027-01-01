@@ -820,13 +820,22 @@ impl Desktop {
                                 }])
                                 .p_2()
                                 .when_some(self.attachment.as_ref(), |x, file| {
+                                    let name = match file.reading {
+                                        true => format!("正在读取「{}」…", file.name()),
+                                        false => file.name(),
+                                    };
                                     x.child(
                                         row()
                                             .bg(rgb(PAPER))
                                             .rounded_lg()
                                             .pl_2()
                                             .child(self.attached(file, cx))
-                                            .child(fill().truncate().child(file.name()))
+                                            .child(
+                                                fill()
+                                                    .truncate()
+                                                    .mark(format!("text {name}"))
+                                                    .child(name),
+                                            )
                                             .child(
                                                 button("remove-file", "close", "")
                                                     .mark("remove-file")

@@ -170,8 +170,6 @@ struct Desktop {
     failed: Draft,
     /// How often the draft in the composer was sent or exchanged.
     switched: usize,
-    /// How often a file was chosen for the draft, or taken out of it.
-    choice: usize,
     /// The message that is on its way.
     pending: Option<Draft>,
     loaded: bool,
@@ -356,7 +354,6 @@ impl Desktop {
             attachment: None,
             failed: Draft::default(),
             switched: 0,
-            choice: 0,
             pending: None,
             loaded: false,
             loading_page: false,
@@ -485,6 +482,7 @@ impl Desktop {
             || self.option_pending.is_some()
             || !self.failed_options.is_empty()
             || self.slash.busy(&self.session)
+            || self.attachment.as_ref().is_some_and(|file| file.reading)
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
@@ -525,8 +523,8 @@ impl Desktop {
         })
         .detach();
     }
-    /// Read a file that was chosen for a draft. It takes a while, in which
-    /// another one can be chosen.
+    /// A file was chosen for a draft. It is the one of that draft from now on,
+    /// and what was there before is not sent any more.
     fn file_chosen(
         &mut self,
         path: std::path::PathBuf,
@@ -535,36 +533,29 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.switched == switched {
-            self.choice += 1;
+        let file = pictures::Attached::chosen(path);
+        // The draft can be gone before the dialog is.
+        if (self.epoch, self.switched) != (epoch, switched) {
+            let name = file.name();
+            self.error = format!("原来的草稿已发送、切换或重新载入，没有添加「{name}」");
+            cx.notify();
+            return;
         }
-        let choice = self.choice;
-        let file = cx.background_spawn(async move { pictures::Attached::read(path) });
-        cx.spawn_in(w, async move |view, cx| {
+        self.add_file(file.clone(), w, cx);
+        let file = cx.background_spawn(async move { file.load() });
+        cx.spawn(async move |view, cx| {
             let file = file.await;
-            let _ = view.update_in(cx, |this, w, cx| {
-                if this.epoch == epoch {
-                    this.file_read(file, switched, choice, w, cx);
-                }
-            });
+            let _ = view.update(cx, |this, cx| this.file_read(file, cx));
         })
         .detach();
     }
-    /// A chosen file is there. It is only for the draft that it was chosen
-    /// for, and only as long as it is the last choice.
-    fn file_read(
-        &mut self,
-        file: pictures::Attached,
-        switched: usize,
-        choice: usize,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.switched != switched {
-            self.error = format!("原来的草稿已发送或切换，没有添加「{}」", file.name());
+    /// A chosen file is read. Its draft can be in the composer or kept for
+    /// later. If neither has it, it was taken out or replaced.
+    fn file_read(&mut self, file: pictures::Attached, cx: &mut Context<Self>) {
+        let here = self.attachment.as_mut().filter(|chosen| **chosen == file);
+        if let Some(chosen) = here.or_else(|| self.drafts.attached(&file)) {
+            *chosen = file;
             cx.notify();
-        } else if self.choice == choice {
-            self.add_file(file, w, cx);
         }
     }
     /// Take a file along with the next message.

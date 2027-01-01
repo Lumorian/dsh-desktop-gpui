@@ -125,6 +125,13 @@ impl Drafts {
         Some(next)
     }
 
+    /// Where a kept draft has this file.
+    pub fn attached(&mut self, file: &Attached) -> Option<&mut Attached> {
+        let drafts = self.0.values_mut().flatten();
+        let mut files = drafts.filter_map(|draft| draft.file.as_mut());
+        files.find(|kept| *kept == file)
+    }
+
     /// A message arrived, so it is not offered again. It may have been kept
     /// when nobody knew.
     pub fn arrived(&mut self, session: &str, request: Uuid) {
