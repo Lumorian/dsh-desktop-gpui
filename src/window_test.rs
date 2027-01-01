@@ -4,6 +4,7 @@
 use crate::{
     Desktop,
     ask::Wait,
+    drafts::Draft,
     harness::{Job, Update},
     pictures::Attached,
     screens::{Stage, record},
@@ -486,35 +487,216 @@ fn a_draft_returns_to_its_own_question() {
     drop(jobs);
 }
 
-/// Without a call, only the deadline tells two questions apart. Without that
-/// as well, a draft is better lost than given to the wrong one.
+/// A question that no tool call asked. A list does not have it.
+fn unlisted(event: &str, timeout: Option<&str>) -> Update {
+    let timeout = timeout.map(|id| json!({"id":id}));
+    Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":event,
+        "agentId":"test","request":{"questions":choices("?"),"timeout":timeout}}),
+    )
+}
+
+/// A question that is still open comes back with the number that it had.
+/// Another one can ask the same, and its answer may not be the same.
 #[test]
 fn a_draft_is_not_given_to_a_question_that_looks_the_same() {
-    let ask = |event: &str, timeout: Option<&str>| {
-        let timeout = timeout.map(|id| json!({"id":id}));
-        Update::Interaction(
-            json!({"type":"waterfall","event":"user-questions/request","eventId":event,
-            "agentId":"test","request":{"questions":choices("?"),"timeout":timeout}}),
-        )
-    };
-    let restored = |before: &[Option<&str>], after: Option<&str>| {
-        let (mut stage, _jobs) = Stage::alone();
-        for (i, timeout) in before.iter().enumerate() {
-            stage.tell(ask(&format!("old-{i}"), *timeout));
-            stage.act(|app, _, _| app.desk.asks[i].engage());
+    for timeout in [None, Some("t")] {
+        for (next, left) in [("new", "onetwo"), ("one", "two"), ("two", "one")] {
+            let (mut stage, _jobs) = Stage::alone();
+            for (i, event) in ["one", "two"].into_iter().enumerate() {
+                stage.tell(unlisted(event, timeout));
+                stage.act(|app, _, _| {
+                    app.desk.asks[i].engage();
+                    app.desk.asks[i].write(event);
+                });
+            }
+            reconnect(&mut stage);
+            stage.tell(unlisted(next, timeout));
+            let typed = if next == "new" { "" } else { next };
+            let kept = stage.act(|app, _, _| {
+                let ask = &app.desk.asks[0];
+                assert_eq!(
+                    (&*ask.draft().custom, ask.engaged),
+                    (typed, !typed.is_empty())
+                );
+                let kept = [(); 2].map(|_| app.drafts.restore("test").text);
+                kept.map(|text| text.replace("?\n", ""))
+            });
+            assert_eq!(kept.iter().rev().cloned().collect::<String>(), left);
         }
-        stage.act(|app, _, cx| {
-            let jobs = app.jobs.take();
-            app.offline("测试".into(), cx);
-            (app.jobs, app.client) = (jobs, "window".into());
+    }
+}
+
+/// Nothing tells whether such a question ended while the connection was lost.
+/// So its text has to be within reach without it.
+#[test]
+fn text_for_an_unlisted_question_outlasts_the_connection() {
+    for case in 0..8 {
+        let [away, written, busy] = [1, 2, 4].map(|bit| case & bit > 0);
+        let next = if written { "next" } else { "" };
+        let (mut stage, _jobs) = Stage::alone();
+        compose(&mut stage, next);
+        stage.tell(unlisted("e", Some("t")));
+        stage.click("answer-text");
+        stage.write("typed");
+        if busy {
+            stage.click("submit-answer");
+        }
+        if away {
+            enter(&mut stage, "other");
+        }
+        // It can break off more than once.
+        for _ in 0..2 {
+            reconnect(&mut stage);
+        }
+        assert_eq!(stage.shows("switch-draft"), !away);
+        enter(&mut stage, "test");
+        let epoch = stage.act(|app, _, _| app.epoch);
+        let none = json!({"userQuestions":null});
+        stage.tell(Update::Projections(epoch, 10, none));
+        assert_eq!(composed(&mut stage).0, next);
+        let hint = hint(&mut stage);
+        assert!(hint.contains("连接中断"), "{hint}");
+        assert_eq!(hint.contains("未知"), busy, "{hint}");
+        stage.click("switch-draft");
+        assert_eq!(composed(&mut stage).0, "?\ntyped");
+        assert_eq!(stage.shows("switch-draft"), written, "there is one copy");
+    }
+}
+
+/// If such a question is still open, it comes back with its text. Then a copy
+/// would only be in the way, unless the user went on with it.
+#[test]
+fn text_for_an_unlisted_question_returns_with_it() {
+    for (away, taken, edit) in [
+        (false, false, ""),
+        (true, false, ""),
+        (false, true, ""),
+        (true, true, ""),
+        (false, true, "!"),
+        (true, true, "!"),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.act(|app, _, _| {
+            let earlier = crate::drafts::Draft {
+                text: "earlier".into(),
+                ..Default::default()
+            };
+            app.drafts.save("test", earlier);
         });
-        stage.tell(ask("new", after));
-        stage.act(|app, _, _| app.desk.asks[0].engaged)
+        stage.tell(unlisted("e", Some("t")));
+        stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+        for said in ["", "something else"] {
+            reconnect(&mut stage);
+            if taken {
+                stage.click("switch-draft");
+                stage.write(edit);
+            }
+            if !said.is_empty() {
+                stage.act(|app, _, _| app.error = said.into());
+            }
+            if away {
+                enter(&mut stage, "other");
+            }
+            stage.tell(unlisted("e", Some("t")));
+            if away {
+                enter(&mut stage, "test");
+            }
+            let typed = stage.act(|app, _, _| app.desk.asks[0].draft().custom.clone());
+            assert_eq!(typed, "typed");
+            let (text, _, error) = composed(&mut stage);
+            if edit.is_empty() {
+                let said = if away { "" } else { said };
+                assert_eq!((&*text, &*error), ("", said));
+            } else {
+                assert_eq!(text, format!("?\ntyped{edit}"));
+            }
+            let next = stage.act(|app, _, _| app.drafts.next("test").unwrap().text.clone());
+            assert_eq!(next, "earlier", "the copy is still there");
+            compose(&mut stage, "");
+        }
+    }
+}
+
+/// The user can have written the same words before. They are not a copy, so
+/// they stay when the question is back with its text.
+#[test]
+fn a_question_leaves_the_same_words_alone() {
+    let own = || Draft {
+        text: "?\ntyped".into(),
+        ..Draft::default()
     };
-    assert!(restored(&[Some("a")], Some("a")));
-    assert!(!restored(&[Some("a")], Some("b")));
-    assert!(restored(&[None], None));
-    assert!(!restored(&[None, None], None), "it could be either");
+    for (kept, taken) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut stage, _jobs) = Stage::alone();
+        if kept {
+            stage.act(|app, _, _| app.drafts.save("test", own()));
+        } else {
+            compose(&mut stage, &own().text);
+        }
+        stage.tell(unlisted("e", Some("t")));
+        stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+        reconnect(&mut stage);
+        if taken {
+            stage.click("switch-draft");
+        }
+        stage.tell(unlisted("e", Some("t")));
+        stage.act(|app, _, cx| {
+            assert_eq!(app.desk.asks[0].draft().custom, "typed");
+            let mut left = [app.written(cx), app.drafts.restore("test")];
+            left.sort_by_key(Draft::empty);
+            assert!(left == [own(), Draft::default()], "there is one");
+        });
+    }
+}
+
+/// Once a copy is sent, it is a message like any other. If nobody knows whether
+/// it arrived, it is still needed when the question is back.
+#[test]
+fn a_copy_that_was_sent_outlasts_its_question() {
+    for (next, early) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.tell(unlisted("e", Some("t")));
+        stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+        reconnect(&mut stage);
+        enter(&mut stage, "test");
+        stage.click("switch-draft");
+        requests(&jobs);
+        send(&mut stage);
+        let (text, number) = messages(&jobs).remove(0);
+        assert_eq!(text, "?\ntyped");
+        if next {
+            compose(&mut stage, "next");
+        }
+        if early {
+            stage.tell(unlisted("e", Some("t")));
+        }
+        reply(&mut stage, false);
+        if !early {
+            stage.tell(unlisted("e", Some("t")));
+        }
+        let failed = stage.act(|app, _, cx| match next {
+            true => app.drafts.restore("test"),
+            false => app.written(cx),
+        });
+        assert_eq!((failed.text, failed.request), (text, Some(number)));
+        assert!(failed.note.contains("timeout"), "{}", failed.note);
+    }
+}
+
+/// The list tells about the questions of tool calls.
+#[test]
+fn a_lost_connection_copies_no_other_text() {
+    for (ask, typed) in [
+        (question("e", "call", "?"), "typed"),
+        (unlisted("e", Some("t")), ""),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(ask);
+        stage.act(|app, _, _| app.desk.asks[0].write(typed));
+        reconnect(&mut stage);
+        assert_eq!(composed(&mut stage), Default::default());
+        assert!(!stage.shows("switch-draft"));
+    }
 }
 
 /// The news about a deadline can break off before the question is settled.
@@ -1718,10 +1900,13 @@ fn failures() -> [(&'static str, Option<anyhow::Result<Value>>); 4] {
 }
 /// Without a reply, the connection is lost and then there again.
 fn end(stage: &mut Stage, id: &str, result: Option<anyhow::Result<Value>>) {
-    if let Some(result) = result {
-        stage.tell(Update::Long(id.into(), "commands/execute", result));
-        return;
+    match result {
+        Some(result) => stage.tell(Update::Long(id.into(), "commands/execute", result)),
+        None => reconnect(stage),
     }
+}
+/// The connection breaks off, and there is another one.
+fn reconnect(stage: &mut Stage) {
     stage.act(|app, _, cx| {
         app.url = "http://127.0.0.1:1/?token=a".into();
         let jobs = app.jobs.take();

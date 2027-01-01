@@ -8,6 +8,7 @@ use crate::{
 };
 use gpui_component::input::Textarea;
 use std::{collections::HashSet, time::Instant};
+use uuid::Uuid;
 
 /// Pause before a subscription that broke off is started again.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
@@ -169,22 +170,21 @@ impl Desktop {
         if self.desk.asks.iter().any(|other| key(other) == id) {
             return;
         }
-        // Two calls can ask the same, so the text alone is no identity.
-        let same = |old: &Ask| {
-            let deadline = !ask.call.is_empty() || old.timeout == ask.timeout;
-            (&old.agent, &old.call) == (&ask.agent, &ask.call)
-                && deadline
-                && old.questions == ask.questions
+        // The text is no identity, because two can ask the same. An open
+        // question has the same event in every connection. That of a call can
+        // also go on without one.
+        let same = |old: &Ask| match ask.call.is_empty() {
+            true => old.event == ask.event,
+            false => {
+                (&old.agent, &old.call) == (&ask.agent, &ask.call) && old.questions == ask.questions
+            }
         };
-        let lost = self.desk.lost.iter().position(same);
-        let named = !ask.call.is_empty() || !ask.timeout.is_empty();
-        let certain = named || {
-            let mut others = self.desk.lost.iter().filter(|old| same(old));
-            others.nth(1).is_none()
-        };
-        if let Some(at) = lost.filter(|_| certain) {
+        if let Some(at) = self.desk.lost.iter().position(same) {
             let old = self.desk.lost.remove(at);
             (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
+            if let Some(copy) = old.copy {
+                self.drop_copy(&ask.agent, copy, w, cx);
+            }
         }
         if let Some((key, method, args)) = ask.watch()
             && let Some(jobs) = &self.jobs
@@ -534,10 +534,45 @@ impl Desktop {
         }
         self.sync_ask(w, cx);
     }
-    pub fn asks_disconnected(&mut self) {
-        for mut ask in self.desk.asks.drain(..) {
+    /// What is still open will be named again. Only for a question of a tool
+    /// call, it is also told when it ended. The text for any other one stays
+    /// within reach as a draft.
+    pub fn asks_disconnected(&mut self, cx: &App) {
+        for mut ask in std::mem::take(&mut self.desk.asks) {
+            let text = ask.leftover();
+            if ask.call.is_empty() && !text.is_empty() {
+                let note = if ask.busy {
+                    "连接中断，回答的提交结果未知，填写的内容保留在这份草稿里"
+                } else {
+                    "连接中断，为提问填写的内容保留在这份草稿里"
+                };
+                ask.copy = Some(Uuid::new_v4());
+                let copy = Draft {
+                    text,
+                    note: note.into(),
+                    copy: ask.copy,
+                    ..Draft::default()
+                };
+                self.keep(&ask.agent, copy, cx);
+            }
             ask.busy = false;
             self.desk.lost.push(ask);
+        }
+    }
+    /// A question is back with its text. The copy goes, unless the user has
+    /// changed it.
+    fn drop_copy(&mut self, session: &str, copy: Uuid, w: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor(session, cx);
+        let unchanged = editor.copy == Some(copy);
+        self.drafts.returned(session, copy);
+        if session != self.session {
+            let editor = if unchanged { Draft::default() } else { editor };
+            self.drafts.save(session, editor);
+        } else if unchanged {
+            if self.error == editor.note {
+                self.error.clear();
+            }
+            self.show_draft(Draft::default(), w, cx);
         }
     }
     fn dismiss_ask(&mut self, at: usize, cx: &App) {

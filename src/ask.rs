@@ -4,6 +4,7 @@
 use crate::timeline::s;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
@@ -87,6 +88,9 @@ pub struct Ask {
     pub folded: bool,
     pub remember: bool,
     pub error: String,
+    /// The number of the draft that keeps its text while the connection is
+    /// lost.
+    pub copy: Option<Uuid>,
 }
 
 fn local(v: &Value) -> Option<&str> {
@@ -226,6 +230,7 @@ impl Ask {
             folded: false,
             remember: false,
             error: String::new(),
+            copy: None,
         })
     }
     /// A `user-questions/request` event.

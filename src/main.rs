@@ -424,7 +424,7 @@ impl Desktop {
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
-        self.asks_disconnected();
+        self.asks_disconnected(cx);
         self.reconnect = true;
         self.workspace_ready = false;
         self.loaded = false;
@@ -818,10 +818,12 @@ impl Desktop {
         if self.blocked() || self.panel != Panel::Chat {
             return;
         }
-        let sent = self.written(cx);
+        let mut sent = self.written(cx);
         if sent.empty() {
             return;
         }
+        // Once it is sent, it is not a copy any more.
+        sent.copy = None;
         self.error.clear();
         if self.session.is_empty() {
             if self.registry.current().is_none() {

@@ -19,6 +19,9 @@ pub struct Draft {
     /// The number that a message was sent with. It may have arrived, so a
     /// retry gets the same one, whatever else was sent in between.
     pub request: Option<Uuid>,
+    /// Set for a copy of what was written for a question. It goes when the
+    /// question is back.
+    pub copy: Option<Uuid>,
 }
 
 impl Draft {
@@ -39,13 +42,15 @@ impl Draft {
         if file == earlier.file.as_ref().map(Attached::version) {
             self.note = earlier.note.clone();
             self.request = earlier.request;
+            self.copy = earlier.copy;
         }
     }
     /// Whether something is known about it, because it was here before.
     fn known(&self) -> bool {
         !self.note.is_empty() || self.command.is_some() || self.request.is_some()
     }
-    /// Whether nothing is lost when only the other one stays.
+    /// Whether nothing is lost when only the other one stays. The copy of an
+    /// answer may go, so it stands in for no other text.
     fn copy_of(&self, other: &Self) -> bool {
         let unsent = Self {
             note: String::new(),
@@ -125,6 +130,12 @@ impl Drafts {
     pub fn arrived(&mut self, session: &str, request: Uuid) {
         if let Some(drafts) = self.0.get_mut(session) {
             drafts.retain(|draft| draft.request != Some(request));
+        }
+    }
+    /// The question that a copy is from is back.
+    pub fn returned(&mut self, session: &str, copy: Uuid) {
+        if let Some(drafts) = self.0.get_mut(session) {
+            drafts.retain(|draft| draft.copy != Some(copy));
         }
     }
 }
