@@ -13,7 +13,10 @@ use crate::{
 };
 use gpui::{AppContext, Context, Window};
 use serde_json::{Value, json};
-use std::sync::mpsc::Receiver;
+use std::{
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
 
 /// Requests since the last call, as method and arguments.
 fn requests(jobs: &Receiver<Job>) -> Vec<(&'static str, Value)> {
@@ -724,6 +727,54 @@ fn a_lost_deadline_is_asked_for_again() {
     assert_eq!(watches(&jobs), 1);
     stage.tell(Update::Watched("ask:e".into(), left(60_000)));
     assert!(matches!(wait(&mut stage), Wait::Continue(_)));
+}
+
+/// Nobody else ends this wait, so the session goes on when this client says
+/// that the time is up: once, and for no other question.
+#[test]
+fn a_wait_ends_once_when_its_time_is_up() {
+    let (mut stage, jobs) = Stage::alone();
+    let news = |event: &str, frame| Update::Watched(format!("ask:{event}"), Some(frame));
+    let over = || json!({"remainingMs":0});
+    // The user is at this one.
+    stage.tell(question("started", "1", "?"));
+    stage.click("choice-1");
+    stage.tell(news("started", over()));
+    // Another client holds this one before anybody looks at the clock.
+    stage.tell(question("held", "2", "?"));
+    stage.hear(news("held", over()));
+    stage.tell(news("held", json!({"held":true})));
+    // This deadline belongs to the Harness.
+    stage.tell(unlisted("not ours", Some("t")));
+    stage.tell(news("not ours", over()));
+    stage.tell(question("ours", "3", "?"));
+    // Each time, the client looks at the clock once.
+    let look = |stage: &mut Stage| {
+        stage.cx.advance_clock(Duration::from_millis(500));
+        stage.cx.run_until_parked();
+        requests(&jobs)
+    };
+    let (start, time) = (Instant::now(), Duration::from_millis(200));
+    stage.tell(news("ours", json!({"remainingMs":200})));
+    let (told, mut sent) = (Instant::now(), Vec::new());
+    while sent.is_empty() {
+        let over = told.elapsed() >= time;
+        sent = look(&mut stage);
+        assert!(!over || !sent.is_empty(), "it waits on");
+    }
+    assert!(start.elapsed() >= time, "the user had more time");
+    // Its reply can take a while, and the clock is still looked at.
+    for _ in 0..3 {
+        sent.extend(look(&mut stage));
+    }
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (method, args) = &sent[0];
+    let outcome = &args["outcome"];
+    assert_eq!(
+        (*method, &args["eventId"], &outcome["kind"]),
+        ("$events/result", &json!("ours"), &json!("rejected"))
+    );
+    assert_eq!(outcome["error"]["code"], "ASK_TIMED_OUT");
 }
 
 /// The Harness enforces some deadlines itself, until it agrees to wait.

@@ -199,7 +199,10 @@ impl Desktop {
     fn count_down(&self, id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |view, cx| {
             loop {
-                async_io::Timer::after(Duration::from_millis(500)).await;
+                // A test moves this clock on. With a real one, and a slow frame
+                // after each tick, it would never catch up.
+                let timer = cx.background_executor().timer(Duration::from_millis(500));
+                timer.await;
                 let open = view.update(cx, |this, cx| {
                     let at = this.desk.asks.iter().position(|ask| key(ask) == id);
                     let Some(at) = at else { return false };
