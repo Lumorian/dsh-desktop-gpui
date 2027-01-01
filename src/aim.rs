@@ -10,8 +10,8 @@ pub enum Target {
     Draft(usize, String, Option<(uuid::Uuid, bool)>),
     /// The open menu, and the entry that is highlighted.
     Menu(Option<Meaning>),
-    /// A question, and its step.
-    Question(String, usize),
+    /// A question, its step, and whether its content can be read.
+    Question(String, usize, bool),
     /// A request, and whether its content can be read.
     Approval(String, bool),
 }

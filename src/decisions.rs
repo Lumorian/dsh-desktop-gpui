@@ -372,7 +372,7 @@ impl Desktop {
         self.settle_ask(at, json!({"kind":"result","value":answer}), cx);
     }
     fn submit_ask(&mut self, at: usize, cx: &App) {
-        if self.desk.asks[at].busy {
+        if self.desk.asks[at].busy || !self.readable(at) {
             return;
         }
         self.engage_ask(at);
@@ -691,6 +691,16 @@ impl Desktop {
             ask.folded = true;
         }
     }
+    /// Whether all of a question is on screen. Before that, nobody can answer.
+    fn readable(&self, at: usize) -> bool {
+        let ask = &self.desk.asks[at];
+        let id = format!("{}#{}", key(ask), ask.index);
+        let detail = self.desk.detail.as_ref().filter(|(shown, _)| *shown == id);
+        let plain = matches!(ask.form, Form::Consent { .. });
+        plain
+            || ask.question().detail.is_empty()
+            || detail.is_some_and(|(_, blocks)| blocks.is_ready())
+    }
     fn detail_blocks(&mut self, at: usize, cx: &mut Context<Self>) -> chat::Laid<Vec<Block>> {
         let ask = &self.desk.asks[at];
         let id = format!("{}#{}", key(ask), ask.index);
@@ -739,13 +749,13 @@ impl Desktop {
         if ask.folded {
             return None;
         }
-        let id = key(ask);
-        let target = Target::Question(id.clone(), ask.index);
+        let (id, step) = (key(ask), ask.index);
         let body = match &ask.form {
             Form::Questions => self.question_card(at, cx),
             Form::Plan { .. } => self.plan_card(at, cx),
             Form::Consent { .. } => self.consent_card(at, cx),
         };
+        let target = Target::Question(id.clone(), step, self.readable(at));
         Some((target, seat(id, body)))
     }
     /// Each folded question leaves one line above the composer.
@@ -805,6 +815,7 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_default()
         });
+        let waiting = !self.readable(at);
         let ask = &self.desk.asks[at];
         let (question, draft) = (ask.question(), ask.draft());
         let busy = ask.busy;
@@ -891,7 +902,7 @@ impl Desktop {
                                 )
                             }),
                     )
-                    .when(!busy, |x| {
+                    .when(!busy && !waiting, |x| {
                         x.cursor_pointer()
                             .hover(|x| x.bg(rgb(PAPER)))
                             .on_click(on_ask(ask, cx, move |this, at, _, _| {
@@ -901,7 +912,8 @@ impl Desktop {
                     })
             })
             .collect();
-        let ready = !busy && (!draft.selected.is_empty() || !draft.custom.trim().is_empty());
+        let answered = !draft.selected.is_empty() || !draft.custom.trim().is_empty();
+        let ready = !busy && !waiting && answered;
         let status = Self::wait_label(ask);
         let step = |by: isize| on_ask(ask, cx, move |this, at, _, _| this.desk.asks[at].go(by));
         let (back, forward) = (step(-1), step(1));
@@ -955,6 +967,9 @@ impl Desktop {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(question.text.clone()),
                     )
+                    .when(waiting, |x| {
+                        x.child(small("正在整理内容…").mark("laying-out").px_2().pb_2())
+                    })
                     .children(detail.map(|blocks| {
                         div().px_2().pb_2().children(
                             blocks
@@ -992,14 +1007,16 @@ impl Desktop {
                     .when(count > 1, |x| {
                         x.child(
                             button("previous-question", "chevron-left", "")
+                                .mark("previous-question")
                                 .opacity(if index == 0 { 0.3 } else { 1. })
                                 .on_click(back),
                         )
                         .child(div().text_sm().child(format!("{} / {count}", index + 1)))
                         .child(
                             button("next-question", "chevron-right", "")
-                                .opacity(if last { 0.3 } else { 1. })
-                                .on_click(forward),
+                                .mark("next-question")
+                                .opacity(if last || waiting { 0.3 } else { 1. })
+                                .when(!waiting, |x| x.on_click(forward)),
                         )
                     })
                     .child(small(ask.error.clone()).flex_1().text_color(rgb(RED)))
@@ -1758,5 +1775,65 @@ mod tests {
         assert!(!stage.shows("laying-out"));
         stage.click("approve-plan");
         assert_eq!(answers(), 1);
+    }
+    /// What belongs to a question can change the answer.
+    #[test]
+    fn a_question_is_on_screen_before_it_can_be_answered() {
+        let waiting = |next: &[Value]| {
+            let (mut stage, jobs) = Stage::alone();
+            stage.slow();
+            let first = json!({"id":"q","question":"?","detail":"# 步骤",
+                "options":[{"label":"yes (Recommended)"},{"label":"no"}]});
+            let questions = [&[first], next].concat();
+            stage.hear(Update::Interaction(
+                json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+                "agentId":"test","request":{"questions":questions}}),
+            ));
+            assert!(stage.shows("laying-out"));
+            (stage, jobs)
+        };
+        let answers = |jobs: &Receiver<Job>| {
+            let jobs = jobs.try_iter();
+            jobs.filter(|job| matches!(job, Job::Call("$events/result", ..)))
+                .count()
+        };
+        // As if it took longer than everything that follows.
+        let slow = |stage: &mut Stage| {
+            stage.poke(|app, _, _| app.desk.detail.as_mut().unwrap().1 = Default::default());
+        };
+        let (mut stage, jobs) = waiting(&[]);
+        slow(&mut stage);
+        stage.click("choice-1");
+        let chosen = stage.act(|app, _, _| app.desk.asks[0].draft().selected.clone());
+        assert_eq!(chosen, [0], "nobody has seen what it is about");
+        stage.click("submit-answer");
+        stage.click("answer-text");
+        stage.key("enter");
+        assert_eq!(answers(&jobs), 0);
+        // The last question answers all of them, also what was passed by.
+        let (mut stage, jobs) = waiting(&[json!({"id":"r","question":"!"})]);
+        slow(&mut stage);
+        stage.click("next-question");
+        assert_eq!(stage.act(|app, _, _| app.desk.asks[0].index), 0);
+        stage.poke(|app, _, _| app.desk.detail = None);
+        stage.act(|_, _, _| ());
+        stage.click("next-question");
+        stage.click("previous-question");
+        stage.click("next-question");
+        stage.click("answer-text");
+        stage.write("ok");
+        stage.click("submit-answer");
+        assert_eq!(answers(&jobs), 1);
+        // Enter can also come right before it is on screen.
+        for early in [true, false] {
+            let (mut stage, jobs) = waiting(&[]);
+            stage.poke(|app, w, cx| app.ask_input.update(cx, |input, cx| input.focus(w, cx)));
+            stage.act(|_, _, _| ());
+            if !early {
+                stage.draw();
+            }
+            stage.early_key("enter");
+            assert_eq!(answers(&jobs), usize::from(!early));
+        }
     }
 }
