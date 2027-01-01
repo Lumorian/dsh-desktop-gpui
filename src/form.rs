@@ -838,6 +838,7 @@ impl Desktop {
         let open = self.form.as_ref().is_some_and(|form| form.ns == ns);
         match result {
             Ok(view) => {
+                self.just_saved.insert(ns.to_owned());
                 // A later change can be known before this reply comes.
                 let mut later = false;
                 if let Some(old) = self.settings.iter_mut().find(|old| old["ns"] == ns) {
@@ -885,8 +886,29 @@ impl Desktop {
             }
         }
     }
+    /// Lists are read one after another. Only the first one that arrives after
+    /// a save can be older than it.
+    pub fn settings_listed(
+        &mut self,
+        mut views: Vec<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = std::mem::take(&mut self.just_saved);
+        for view in &mut views {
+            let mut known = self.settings.iter();
+            if saved.contains(s(&view["ns"]))
+                && let Some(known) = known.find(|known| known["ns"] == view["ns"])
+                && known["revision"].as_u64() > view["revision"].as_u64()
+            {
+                *view = known.clone();
+            }
+        }
+        self.settings = views;
+        self.form_refreshed(w, cx);
+    }
     /// The latest settings arrived. Keep what is being edited.
-    pub fn form_refreshed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn form_refreshed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut().filter(|form| !form.saving) else {
             return;
         };

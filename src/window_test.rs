@@ -1149,6 +1149,49 @@ fn shown(stage: &mut Stage, field: &str) -> String {
     stage.act(|app, _, cx| app.form.as_ref().unwrap().editor_text(field, cx).0)
 }
 
+/// Settings are read and saved by different threads. What was read before a
+/// save can arrive after it.
+#[test]
+fn a_confirmed_save_outlasts_an_older_list() {
+    let (mut stage, _jobs) = Stage::alone();
+    let size = |size: u64| {
+        let mut value = first();
+        value["size"] = json!(size);
+        value
+    };
+    let list = |stage: &mut Stage, other: u64, view: Value| {
+        let all = json!({"namespaces":[{"ns":"other","revision":other},view]});
+        stage.tell(Update::Response("settings/describe", 0, Ok(all)));
+        // The rest of the list is always news.
+        let known = stage.act(|app, _, _| app.settings[0]["revision"].clone());
+        assert_eq!(known, other);
+        shown(stage, "size")
+    };
+    let save = |stage: &mut Stage, value: u64, revision: u64| {
+        retype(stage, "field-size", &value.to_string());
+        stage.click("save-form");
+        let done = Ok(settings(revision, size(value)));
+        stage.tell(Update::Long("demo".into(), "settings/mutate", done));
+        assert_eq!(shown(stage, "size"), value.to_string());
+    };
+    open_settings(&mut stage, settings(4, first()));
+    save(&mut stage, 2, 5);
+    assert_eq!(list(&mut stage, 9, settings(4, size(1))), "2");
+    assert_eq!(list(&mut stage, 9, settings(6, size(3))), "3");
+    // The first list can also be newer.
+    save(&mut stage, 4, 7);
+    assert_eq!(list(&mut stage, 9, settings(8, size(5))), "5");
+    // Lists are read one by one, so that the second one is not older, even if
+    // its numbers start again.
+    save(&mut stage, 6, 9);
+    assert_eq!(list(&mut stage, 9, settings(8, size(5))), "6");
+    assert_eq!(list(&mut stage, 0, settings(0, size(7))), "7");
+    // So do those of another Harness.
+    save(&mut stage, 8, 1);
+    reconnect(&mut stage);
+    assert_eq!(list(&mut stage, 0, settings(0, size(9))), "9");
+}
+
 /// A list changed elsewhere is shown before it can be edited again.
 #[test]
 fn a_conflict_shows_the_latest_value_of_every_field() {

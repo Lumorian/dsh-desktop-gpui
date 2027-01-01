@@ -131,6 +131,9 @@ struct Desktop {
     models: Vec<(String, String)>,
     plugins: Vec<Value>,
     settings: Vec<Value>,
+    /// Settings that were saved since the last list. The next one can have
+    /// been read before that.
+    just_saved: std::collections::HashSet<String>,
     panel: Panel,
     list: ListState,
     wheel: scroll::Wheel,
@@ -322,6 +325,7 @@ impl Desktop {
             models: vec![],
             plugins: vec![],
             settings: vec![],
+            just_saved: Default::default(),
             panel: Panel::Chat,
             dirty_tail: None,
             wheel: Default::default(),
@@ -434,6 +438,7 @@ impl Desktop {
         self.bundles.disconnected();
         let forms = self.form.iter_mut().chain(self.shelf.values_mut());
         forms.for_each(form::Form::disconnected);
+        self.just_saved.clear();
         self.running = false;
         self.queue = 0;
         self.option_pending = None;
@@ -1217,8 +1222,8 @@ impl Desktop {
                         self.plugins = data.as_array().cloned().unwrap_or_default()
                     }
                     "settings/describe" => {
-                        self.settings = data["namespaces"].as_array().cloned().unwrap_or_default();
-                        self.form_refreshed(w, cx);
+                        let views = data["namespaces"].as_array().cloned().unwrap_or_default();
+                        self.settings_listed(views, w, cx);
                     }
                     _ => (),
                 }
