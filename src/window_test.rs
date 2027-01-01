@@ -2197,6 +2197,25 @@ fn text_for_a_question_waits_in_its_session() {
     }
 }
 
+/// A question can look like a command, and so can an answer. Neither was
+/// written to be run.
+#[test]
+fn text_for_a_question_is_sent_as_a_message() {
+    for (asked, typed) in [("/goal example", "my answer"), ("", "/goal example")] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        stage.tell(question("e", "call", asked));
+        stage.click("answer-text");
+        stage.write(typed);
+        let ended = json!({"type":"cancel","eventId":"e"});
+        stage.tell(Update::Interaction(ended));
+        let text = composed(&mut stage).0;
+        assert!(text.contains(asked) && text.contains(typed), "{text}");
+        send(&mut stage);
+        assert_eq!(messages(&jobs)[0].0, text);
+    }
+}
+
 /// Each line keeps its own file and reason, whatever came after it.
 #[test]
 fn several_lines_that_failed_are_all_kept() {

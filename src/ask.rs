@@ -423,15 +423,21 @@ impl Ask {
         };
         Some(json!({"answers":[{"id":self.questions[0].id,"selected":[label]}]}))
     }
-    /// Text worth keeping when the Harness withdraws the request.
+    /// Text worth keeping when the Harness withdraws the request. It goes to
+    /// the composer, where a slash at the start would make it a command.
     pub fn leftover(&self) -> String {
-        self.questions
+        let text = self
+            .questions
             .iter()
             .zip(&self.drafts)
             .filter(|(_, draft)| !draft.custom.trim().is_empty())
             .map(|(question, draft)| format!("{}\n{}", question.text, draft.custom.trim()))
             .collect::<Vec<_>>()
-            .join("\n\n")
+            .join("\n\n");
+        if text.trim_start().starts_with('/') {
+            return format!("提问：{text}");
+        }
+        text
     }
 }
 
@@ -505,6 +511,19 @@ mod tests {
         ask.go(-2);
         ask.choose(0);
         assert_eq!(ask.drafts[0].custom, "", "a choice replaces the text");
+    }
+    #[test]
+    fn what_is_left_of_a_question_is_not_a_command() {
+        for (asked, typed, left) in [
+            ("/goal a", "b", "提问：/goal a\nb"),
+            (" /goal a", "b", "提问： /goal a\nb"),
+            ("", "/goal a", "提问：\n/goal a"),
+            ("a", "/goal b", "a\n/goal b"),
+        ] {
+            let mut ask = Ask::request(&request(json!([{"id":"q","question":asked}]))).unwrap();
+            ask.write(typed);
+            assert_eq!(ask.leftover(), left);
+        }
     }
     #[test]
     fn a_suffix_that_tells_choices_apart_is_kept() {
