@@ -394,8 +394,11 @@ impl Desktop {
         w.focus(&self.overlay_focus, cx);
         cx.notify();
     }
-    /// An image that the old connection still owed is loaded again.
+    /// An image that the old connection still owed is loaded again, and so is
+    /// each one that was drawn since.
     pub fn pictures_connected(&mut self) {
+        let slots = &mut self.pictures.slots;
+        slots.retain(|_, slot| !matches!(slot, Slot::Failed(_)));
         let viewer = self.pictures.viewer.as_ref();
         if viewer.is_some_and(|viewer| viewer.full.is_none()) {
             self.load_full();
@@ -778,7 +781,8 @@ mod tests {
             let message = json!({"seq":900_001,"time":1,"type":"user/message",
                 "data":{"content":content,"source":{"kind":"user"}}});
             let batch = Batch::read(&message);
-            let event = Update::Event(0, 900_001, "user/message".into(), batch, json!(null));
+            let epoch = stage.act(|app, _, _| app.epoch);
+            let event = Update::Event(epoch, 900_001, "user/message".into(), batch, json!(null));
             stage.tell(event);
             stage.act(|app, _, _| app.list.scroll_to_end());
             stage.shows("");
@@ -847,6 +851,27 @@ mod tests {
             });
             wanted(&jobs);
             stage.tell(Update::Ready("http://127.0.0.1:1/?token=b".into()));
+            assert_eq!(wanted(&jobs), [Arc::from("a")]);
+        }
+        /// Without a connection, no picture can be loaded. Later it can.
+        #[test]
+        fn a_picture_drawn_offline_is_loaded_after_a_reconnect() {
+            let (mut stage, jobs) = Stage::alone();
+            send(&mut stage, &["a", "b"]);
+            arrive(&mut stage, "b", &read(800));
+            let sender = stage.act(|app, _, cx| {
+                app.url = "http://127.0.0.1:1/?token=a".into();
+                let jobs = app.jobs.take();
+                app.offline("测试".into(), cx);
+                cx.notify();
+                jobs
+            });
+            stage.shows("");
+            assert!(stage.act(|app, _, _| matches!(app.pictures.slots["a"], Slot::Failed(_))));
+            wanted(&jobs);
+            stage.act(|app, _, _| app.jobs = sender);
+            stage.tell(Update::Ready("http://127.0.0.1:1/?token=b".into()));
+            send(&mut stage, &["a", "b"]);
             assert_eq!(wanted(&jobs), [Arc::from("a")]);
         }
         fn path() -> std::path::PathBuf {
