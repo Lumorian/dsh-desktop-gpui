@@ -868,6 +868,111 @@ fn a_button_sends_the_decision_that_it_names() {
     }
 }
 
+/// A card can end while its button is held, or after the first half of a
+/// double click. The next one, which nobody has read yet, is in its place then.
+#[test]
+fn a_click_on_one_card_decides_nothing_on_the_next() {
+    let plan = json!({"id":"q","question":"?","detail":"步骤",
+        "intent":{"kind":"plan-review","approve":"run"},"options":[{"label":"run"}]});
+    let consent = json!({"id":"q","question":"?","intent":{"kind":"approval",
+        "approve":"yes","reject":"no","subject":{"name":"app"}}});
+    let question = choices("?")[0].clone();
+    for (buttons, question) in [
+        (&["allow", "deny"][..], Value::Null),
+        (&["submit-answer", "skip-question", "dismiss-ask"], question),
+        (&["text 同意执行", "text 要求修改"], plan),
+        (&["text 允许", "text 拒绝"], consent),
+    ] {
+        for (button, twice) in buttons
+            .iter()
+            .flat_map(|button| [(button, false), (button, true)])
+        {
+            let (mut stage, jobs) = Stage::alone();
+            for event in ["a", "b"] {
+                if question.is_null() {
+                    guarded(&mut stage, event, "bash", json!({"command":"ls"}));
+                    continue;
+                }
+                let Update::Interaction(mut ask) = decision(question.clone()) else {
+                    unreachable!();
+                };
+                ask["eventId"] = json!(event);
+                stage.tell(Update::Interaction(ask));
+            }
+            // The first approval is on top, and the last question.
+            let (shown, next) = match question.is_null() {
+                true => ("a", "b"),
+                false => ("b", "a"),
+            };
+            let at = stage.place(button).center();
+            if twice {
+                stage.click_at(at);
+                assert_eq!(answers(&jobs)[0]["eventId"], shown, "{button}");
+                let taken = Update::Answered("window".into(), shown.into(), Ok(Value::Null));
+                stage.tell(taken);
+                stage.click_again_at(at);
+            } else {
+                stage.press_at(at);
+                stage.tell(Update::Interaction(
+                    json!({"type":"cancel","eventId":shown}),
+                ));
+                stage.release_at(at);
+            }
+            assert_eq!(answers(&jobs), [] as [Value; 0], "{button} {twice}");
+            stage.click_at(at);
+            assert_eq!(answers(&jobs)[0]["eventId"], next, "{button} {twice}");
+        }
+    }
+    // The next question of the same request comes with a choice as well.
+    for button in ["submit-answer", "skip-question"] {
+        let (mut stage, jobs) = Stage::alone();
+        let mut both = [choices("1")[0].clone(), choices("2")[0].clone()];
+        both[1]["id"] = json!("r");
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":both}}),
+        ));
+        let at = stage.place(button).center();
+        stage.click_at(at);
+        stage.click_again_at(at);
+        assert_eq!(asked(&mut stage).unwrap(), ("2".into(), false), "{button}");
+        assert_eq!(answers(&jobs), [] as [Value; 0], "{button}");
+        stage.click_at(at);
+        assert_eq!(answers(&jobs).len(), 1, "{button}");
+    }
+}
+
+/// After the last card, the composer is back in that place, with its draft.
+#[test]
+fn a_double_click_on_the_last_card_does_not_reach_the_composer() {
+    let sent = |jobs: &Receiver<Job>| -> Vec<&'static str> {
+        let name = |job| match job {
+            Job::Prompt(..) => "a message",
+            Job::Call(method, ..) | Job::Long(_, method, ..) => method,
+            _ => "something else",
+        };
+        jobs.try_iter().map(name).collect()
+    };
+    for (button, does) in [
+        ("send", "a message"),
+        ("cancel", "session/cancel"),
+        ("plan-mode", "commands/execute"),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.act(|app, _, _| (app.running, app.planning) = (true, true));
+        compose(&mut stage, "not finished");
+        guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+        stage.click("allow");
+        assert_eq!(answers(&jobs).len(), 1);
+        let taken = Update::Answered("window".into(), "a".into(), Ok(Value::Null));
+        stage.tell(taken);
+        stage.click_again(button);
+        assert_eq!(sent(&jobs), [""; 0], "{button}");
+        stage.click(button);
+        assert_eq!(sent(&jobs), [does]);
+    }
+}
+
 /// A plan is shown in full, whatever its code blocks are called.
 #[test]
 fn a_plan_hides_no_block() {
@@ -1005,12 +1110,13 @@ fn the_version_on_the_card_is_the_one_that_is_installed() {
         assert_eq!(address, typed.starts_with("git+"), "this is its title");
         for approved in [Value::Null, json!(["dep@1"])] {
             requests(&jobs);
-            let retry = !approved.is_null();
-            stage.click(if retry {
-                "approve-builds"
-            } else {
-                "install-bundle"
-            });
+            let button = match approved.is_null() {
+                true => "install-bundle",
+                false => "approve-builds",
+            };
+            stage.click_again(button);
+            assert!(requests(&jobs).is_empty(), "nobody has read it yet");
+            stage.click(button);
             let (method, mut args) = requests(&jobs).remove(0);
             assert_eq!(method, INSTALL);
             args["options"]
@@ -1154,6 +1260,8 @@ fn plugins_change_one_at_a_time() {
     let found = json!({"status":"accepted","kind":"registry","bundle":true,
         "registry":"https://registry.npmjs.org","name":"other","version":"2"});
     plugins(&mut stage, ("other@2", "pluginManager/inspect", found));
+    stage.click_again("confirm-bundle");
+    assert!(requests(&jobs).is_empty(), "nobody has read it yet");
     stage.click("confirm-bundle");
     assert_eq!(requests(&jobs)[0].0, "pluginManager/setBundleEnabled");
     // Two clicks can arrive before the button is gone.
@@ -1169,6 +1277,35 @@ fn plugins_change_one_at_a_time() {
     stage.click("stop-install");
     let id = &sent[0].1["options"]["requestId"];
     assert_eq!(&requests(&jobs)[0].1["requestId"], id);
+}
+
+/// The list can name another package while the button is held.
+#[test]
+fn a_plugin_is_confirmed_as_it_was_shown() {
+    let list = |title: &str, source: &str| {
+        let list = json!([{"name":"calendar","meta":{"title":{"zh":title}},"source":source,
+            "installed":true,"enabled":false}]);
+        Update::Response("pluginManager/listBundles", 0, Ok(list))
+    };
+    let seen = ("日历", "calendar@1");
+    for (title, source) in [seen, ("日记", "calendar@1"), ("日历", "calendar@2")] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.act(|app, _, cx| app.panel(crate::Panel::Plugins, cx));
+        stage.tell(list(seen.0, seen.1));
+        stage.click("switch-calendar");
+        requests(&jobs);
+        let at = stage.place("confirm-bundle").center();
+        stage.press_at(at);
+        stage.tell(list(title, source));
+        stage.release_at(at);
+        let same = (title, source) == seen;
+        assert_eq!(requests(&jobs).len(), usize::from(same), "{title} {source}");
+        if !same {
+            assert!(stage.shows(&format!("about 包名 calendar · 来源 {source}")));
+            stage.click_at(at);
+            assert_eq!(requests(&jobs)[0].0, "pluginManager/setBundleEnabled");
+        }
+    }
 }
 
 /// Documentation that arrives late does not describe the next package, nor
@@ -1501,7 +1638,43 @@ fn a_conflict_shows_the_latest_value_of_every_field() {
     describe(&mut stage, settings(5, latest));
     assert_eq!(shown(&mut stage, "tags"), json!(["a", "b"]).pretty());
     assert_eq!(shown(&mut stage, "size"), "2", "the edit is kept");
-    assert_eq!(saved(&jobs), None, "only the user saves it");
+    stage.click_again("save-form");
+    assert_eq!(
+        saved(&jobs),
+        None,
+        "only the user saves it, and reads it first"
+    );
+    stage.click("save-form");
+    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 5);
+}
+
+/// The button can be pressed before that, and released after it.
+#[test]
+fn a_save_from_before_a_conflict_replaces_nothing() {
+    for refused in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        open_settings(&mut stage, settings(4, first()));
+        retype(&mut stage, "field-size", "2");
+        let at = stage.place("save-form").center();
+        stage.click_at(at);
+        assert!(saved(&jobs).is_some());
+        // Either the save still runs, or the latest values are still read.
+        if refused {
+            save_failed(&mut stage, "revision conflict");
+        }
+        stage.press_at(at);
+        if !refused {
+            save_failed(&mut stage, "revision conflict");
+        }
+        let mut theirs = first();
+        theirs["size"] = json!(3);
+        describe(&mut stage, settings(5, theirs));
+        assert!(stage.shows("elsewhere-size"));
+        stage.release_at(at);
+        assert_eq!(saved(&jobs), None, "{refused}");
+        stage.click_at(at);
+        assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 5);
+    }
 }
 
 /// What cannot be merged is shown, before a save replaces it.

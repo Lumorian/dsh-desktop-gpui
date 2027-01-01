@@ -628,11 +628,11 @@ impl Shells {
                     .min_w_0()
                     .gap_1()
                     .overflow_x_scroll()
-                    .children(self.roster.iter().enumerate().map(|(i, info)| {
+                    .children(self.roster.iter().map(|info| {
                         let (show, close) = (info.id.clone(), info.id.clone());
                         let current = active == Some(info.id.as_str());
                         row()
-                            .id(("terminal", i))
+                            .id(SharedString::from(format!("terminal-{}", info.id)))
                             .h(px(28.))
                             .max_w(px(160.))
                             .flex_shrink_0()
@@ -655,7 +655,7 @@ impl Shells {
                             .child(div().min_w_0().truncate().child(info.title.clone()))
                             .child(
                                 button("close-terminal", "close", "")
-                                    .id(("close-terminal", i))
+                                    .mark(format!("close-{}", info.id))
                                     .size(px(22.))
                                     .px_0()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -750,9 +750,9 @@ impl Shells {
                         button("confirm-hand-back", "check", "交还")
                             .mark("confirm-hand-back")
                             .text_xs()
-                            .on_click(
+                            .on_click(once(
                                 cx.listener(move |this, _, _, cx| this.hand_back(&id, true, cx)),
-                            ),
+                            )),
                     ),
             );
         }
@@ -1629,6 +1629,39 @@ mod tests {
         });
     }
 
+    /// Tabs move when one before them is closed, also while a button is held.
+    #[test]
+    fn a_press_on_one_tab_does_not_close_the_next() {
+        let Desk {
+            mut stage,
+            shells,
+            given,
+        } = desk();
+        let list = |stage: &mut Stage, ids: &[&str]| {
+            let tabs = ids.iter().map(|id| json!({"id":id,"title":"zsh"}));
+            let roster = Signal::Item("roster".into(), tabs.collect());
+            stage.act(|_, _, cx| {
+                shells.update(cx, |shells, cx| {
+                    shells.signal(roster, cx);
+                    cx.notify();
+                });
+            });
+        };
+        let closed = || -> Vec<Value> {
+            let sent = given().into_iter();
+            let closed = sent.filter(|(name, _)| name == "terminal/close");
+            closed.map(|(_, args)| args["id"].clone()).collect()
+        };
+        list(&mut stage, &["a", "b", "c"]);
+        let at = stage.place("close-b").center();
+        stage.press_at(at);
+        list(&mut stage, &["b", "c"]);
+        stage.release_at(at);
+        assert_eq!(closed(), [] as [Value; 0]);
+        stage.click_at(at);
+        assert_eq!(closed(), ["c"]);
+    }
+
     /// A program may run in the terminal that is handed back, so the user
     /// has to confirm it for that one.
     #[test]
@@ -1714,6 +1747,8 @@ mod tests {
             assert_ne!(reply(&mut stage, result), "");
         }
         assert!(asks(&mut stage));
+        // The warning comes up under the pointer.
+        stage.click_again("confirm-hand-back");
         stage.click("confirm-hand-back");
         assert_eq!(
             sent(),

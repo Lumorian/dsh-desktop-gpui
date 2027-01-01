@@ -1034,9 +1034,14 @@ impl Desktop {
                                 "保存"
                             },
                         )
+                        // Another revision can come while it is pressed.
+                        .id(SharedString::from(format!(
+                            "save-{}",
+                            form.view["revision"]
+                        )))
                         .mark("save-form")
                         .when(blocked, |x| x.opacity(0.45))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
+                        .on_click(once(cx.listener(|this, _, _, cx| this.save_form(cx)))),
                     ),
             )
     }

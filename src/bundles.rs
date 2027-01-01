@@ -506,6 +506,8 @@ impl Desktop {
                 Change::Remove => format!("卸载 {title}？插件文件会从当前配置中移除。"),
             };
             let about = found.map_or_else(|| format!("包名 {name}"), identity);
+            // It only confirms what was there when it was pressed.
+            let asked = SharedString::from(format!("{text} {about}"));
             let question = col().flex_1().min_w_0().gap_1().child(text);
             return Some(
                 base(0xfff6e0).child(
@@ -519,8 +521,11 @@ impl Desktop {
                         )))
                         .child(
                             primary("apply", "check", "确认")
+                                .id(asked)
                                 .mark("confirm-bundle")
-                                .on_click(cx.listener(|this, _, _, cx| this.change_bundle(cx))),
+                                .on_click(once(
+                                    cx.listener(|this, _, _, cx| this.change_bundle(cx)),
+                                )),
                         ),
                 ),
             );
@@ -562,9 +567,9 @@ impl Desktop {
                                     .mark("approve-builds")
                                     .border_1()
                                     .border_color(rgb(LINE_COLOR))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(once(cx.listener(move |this, _, _, cx| {
                                         this.install(target.clone(), builds.clone(), cx);
-                                    })),
+                                    }))),
                             ),
                         )
                 })
@@ -668,9 +673,9 @@ impl Desktop {
                     x.child(
                         primary("apply", "check", "安装")
                             .mark("install-bundle")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 this.install(target.clone(), Vec::new(), cx);
-                            })),
+                            }))),
                     )
                 }),
         )

@@ -715,13 +715,13 @@ impl Desktop {
             .bg(rgb(0xeef3ff))
             .text_color(rgb(BLUE))
             .child(icon("x").size(px(11.)).text_color(rgb(BLUE)))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(once(cx.listener(|this, _, _, cx| {
                 // Nothing is sent in between, as if it were typed.
                 if !this.execute("/plan off", None, true) {
                     this.error = "未连接 Harness，计划模式未关闭".into();
                 }
                 cx.notify();
-            }));
+            })));
         Some(chip)
     }
 }

@@ -684,9 +684,9 @@ impl Desktop {
                                 .when(locked && !local, |x| x.opacity(0.5))
                                 .child(label)
                                 .when(!locked || local, |x| {
-                                    x.on_click(cx.listener(move |this, _, _, cx| {
+                                    x.on_click(once(cx.listener(move |this, _, _, cx| {
                                         this.act_card(&card, verb, cx);
-                                    }))
+                                    })))
                                 })
                         })),
                 )
@@ -1136,6 +1136,9 @@ mod tests {
                 assert!(sent(&jobs, ACT).is_empty(), "it was clicked before");
                 current(&mut stage, &read, seq, "creating");
                 assert!(stage.shows("card-cancel") && !stage.shows("card-create"));
+                // It is where the other button was.
+                stage.click_again("card-cancel");
+                assert!(sent(&jobs, ACT).is_empty());
             }
         }
         /// Then nobody knows whether the card is up to date.

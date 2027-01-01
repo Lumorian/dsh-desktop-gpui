@@ -54,6 +54,19 @@ thread_local! {
     pub(crate) static MARKS: std::cell::RefCell<HashMap<String, Bounds<Pixels>>> = Default::default();
 }
 
+/// A click that decides something, or confirms a warning. The second half of a
+/// double click does not: the button may have come up under the pointer, and
+/// nobody has read yet what it is for.
+pub(crate) fn once(
+    act: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, w, cx| {
+        if event.click_count() < 2 {
+            act(event, w, cx);
+        }
+    }
+}
+
 pub(crate) fn row() -> Div {
     div().flex().items_center().gap_2()
 }
@@ -888,24 +901,29 @@ impl Desktop {
                                         .when(self.running, |x| {
                                             x.child(
                                                 button("cancel", "square", "")
+                                                    .mark("cancel")
                                                     .rounded_full()
                                                     .bg(rgb(TINT))
-                                                    .on_click(cx.listener(|this, _, _, _| {
-                                                        this.call(
-                                                "session/cancel",
-                                                json!({"request":{"sessionId":this.session}}),
-                                            );
-                                                    })),
+                                                    .on_click(once(cx.listener(
+                                                        |this, _, _, _| {
+                                                            let id = &this.session;
+                                                            this.call(
+                                                                "session/cancel",
+                                                                json!({"request":{"sessionId":id}}),
+                                                            );
+                                                        },
+                                                    ))),
                                             )
                                         })
                                         .child(
                                             primary("send", "send", "")
+                                                .mark("send")
                                                 .rounded_full()
                                                 .size(px(32.))
                                                 .when(disabled, |x| x.bg(rgb(0xb1c9fb)))
-                                                .on_click(
+                                                .on_click(once(
                                                     cx.listener(|this, _, w, cx| this.send(w, cx)),
-                                                ),
+                                                )),
                                         ),
                                 ),
                         ),

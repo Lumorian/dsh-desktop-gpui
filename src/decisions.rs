@@ -603,9 +603,11 @@ impl Desktop {
         blocks
     }
     /// The card for the visible session, if it waits for a decision.
-    pub fn decision(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let seat = |body: Div| {
+    pub fn decision(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        // A press on the button of one card is no click on that of the next.
+        let seat = |id: String, body: Div| {
             div()
+                .id(SharedString::from(id))
                 .w_full()
                 .flex_shrink_0()
                 .px_4()
@@ -622,18 +624,21 @@ impl Desktop {
             .find(|item| item["agentId"] == self.session)
             .cloned();
         if let Some(approval) = approval {
-            return Some(seat(self.approval_card(&approval, cx)));
+            let id = s(&approval["eventId"]).to_owned();
+            return Some(seat(id, self.approval_card(&approval, cx)));
         }
         let at = self.ask_index()?;
         let ask = &self.desk.asks[at];
         if ask.folded {
             return None;
         }
-        Some(seat(match &ask.form {
+        let id = key(ask);
+        let body = match &ask.form {
             Form::Questions => self.question_card(at, cx),
             Form::Plan { .. } => self.plan_card(at, cx),
             Form::Consent { .. } => self.consent_card(at, cx),
-        }))
+        };
+        Some(seat(id, body))
     }
     /// Each folded question leaves one line above the composer.
     pub fn folded_asks(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
@@ -817,11 +822,13 @@ impl Desktop {
                             })),
                     )
                     .when(!busy, |x| {
-                        x.child(button("dismiss-ask", "close", "").on_click(on_ask(
-                            ask,
-                            cx,
-                            |this, at, _, cx| this.dismiss_ask(at, cx),
-                        )))
+                        x.child(
+                            button("dismiss-ask", "close", "")
+                                .mark("dismiss-ask")
+                                .on_click(once(on_ask(ask, cx, |this, at, _, cx| {
+                                    this.dismiss_ask(at, cx)
+                                }))),
+                        )
                     }),
             )
             .child(
@@ -892,14 +899,14 @@ impl Desktop {
                         light("skip-question", "跳过")
                             .mark("skip-question")
                             .when(!busy, |x| {
-                                x.on_click(on_ask(ask, cx, |this, at, _, cx| {
+                                x.on_click(once(on_ask(ask, cx, |this, at, _, cx| {
                                     this.engage_ask(at);
                                     if this.desk.asks[at].skip()
                                         && let Some(answer) = this.desk.asks[at].answer()
                                     {
                                         this.answer_ask(at, answer, cx);
                                     }
-                                }))
+                                })))
                             }),
                     )
                     .child(
@@ -916,7 +923,9 @@ impl Desktop {
                         )
                         .mark("submit-answer")
                         .when(ready, |x| {
-                            x.on_click(on_ask(ask, cx, |this, at, _, cx| this.submit_ask(at, cx)))
+                            x.on_click(once(on_ask(ask, cx, |this, at, _, cx| {
+                                this.submit_ask(at, cx)
+                            })))
                         }),
                     ),
             )
@@ -959,21 +968,21 @@ impl Desktop {
                         light("change-plan", "要求修改")
                             .mark("change-plan")
                             .when(!busy, |x| {
-                                x.on_click(on_ask(ask, cx, |this, at, w, cx| {
+                                x.on_click(once(on_ask(ask, cx, |this, at, w, cx| {
                                     this.settle_ask(at, rejection(false), cx);
                                     this.composer.update(cx, |input, cx| input.focus(w, cx));
-                                }))
+                                })))
                             }),
                     )
                     .child(
                         dark("approve-plan", "同意执行", !busy && !waiting)
                             .mark("approve-plan")
                             .when(!busy && !waiting, |x| {
-                                x.on_click(on_ask(ask, cx, |this, at, _, cx| {
+                                x.on_click(once(on_ask(ask, cx, |this, at, _, cx| {
                                     if let Some(answer) = this.desk.asks[at].decide(true) {
                                         this.answer_ask(at, answer, cx);
                                     }
-                                }))
+                                })))
                             }),
                     ),
             )
@@ -989,12 +998,12 @@ impl Desktop {
         };
         let checked = ask.remember;
         let decide = |approved: bool| {
-            on_ask(ask, cx, move |this, at, _, cx| {
+            once(on_ask(ask, cx, move |this, at, _, cx| {
                 if let Some(answer) = this.desk.asks[at].decide(approved) {
                     this.engage_ask(at);
                     this.answer_ask(at, answer, cx);
                 }
-            })
+            }))
         };
         let (reject, allow) = (decide(false), decide(true));
         card()
@@ -1244,9 +1253,9 @@ impl Desktop {
                     .py_3()
                     .child(small(keys).flex_1().mark(keys))
                     .child(light("deny", "拒绝").mark("deny").when(!busy, |x| {
-                        x.on_click(cx.listener(move |this, _, _, cx| {
+                        x.on_click(once(cx.listener(move |this, _, _, cx| {
                             this.decide_approval(&reject, false, cx)
-                        }))
+                        })))
                     }))
                     .child(
                         dark(
@@ -1256,9 +1265,9 @@ impl Desktop {
                         )
                         .mark("allow")
                         .when(!busy && !waiting, |x| {
-                            x.on_click(cx.listener(move |this, _, _, cx| {
+                            x.on_click(once(cx.listener(move |this, _, _, cx| {
                                 this.decide_approval(&allow, true, cx)
-                            }))
+                            })))
                         }),
                     ),
             )

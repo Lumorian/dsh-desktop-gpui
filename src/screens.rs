@@ -248,6 +248,24 @@ impl Stage {
         }));
         self.draw();
     }
+    /// The second half of a double click that began on another button.
+    pub fn click_again(&mut self, name: &str) {
+        let position = self.place(name).center();
+        self.click_again_at(position);
+    }
+    pub fn click_again_at(&mut self, position: Point<Pixels>) {
+        self.send(PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            click_count: 2,
+            ..Default::default()
+        }));
+        self.send(PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            click_count: 2,
+            ..Default::default()
+        }));
+        self.draw();
+    }
     pub fn key(&mut self, key: &'static str) {
         let key = Keystroke::parse(key).unwrap();
         self.draw();
