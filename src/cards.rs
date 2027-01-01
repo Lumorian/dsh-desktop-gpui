@@ -226,13 +226,19 @@ pub struct Cards {
     found: HashMap<String, Option<Value>>,
     /// The latest request for each of them.
     lookups: HashMap<String, String>,
-    /// The click that waits for its reply, by card.
-    pending: HashMap<String, &'static str>,
+    /// The clicks that are not done yet, by request.
+    pending: HashMap<String, Click>,
     problems: HashMap<String, &'static str>,
     places: HashMap<String, &'static str>,
     custom: HashMap<String, Entity<InputState>>,
     /// The last two of the sessions that are not open.
     kept: HashMap<String, Chosen>,
+}
+/// A click waits for its reply, and then for the state that it led to.
+struct Click {
+    session: String,
+    card: String,
+    verb: &'static str,
 }
 type Chosen = (
     HashMap<String, &'static str>,
@@ -240,7 +246,8 @@ type Chosen = (
 );
 impl Cards {
     /// Another session has other cards, maybe with the same ids. What was
-    /// chosen on a card, and not sent, waits for its session.
+    /// chosen on a card, and not sent, waits for its session. A click that was
+    /// sent still gets its reply.
     pub fn switch(&mut self, from: &str, to: &str) {
         let mut kept = std::mem::take(&mut self.kept);
         let places = std::mem::take(&mut self.places);
@@ -249,6 +256,7 @@ impl Cards {
         }
         let (places, custom) = kept.remove(to).unwrap_or_default();
         *self = Self {
+            pending: std::mem::take(&mut self.pending),
             places,
             custom,
             kept,
@@ -330,22 +338,54 @@ impl Desktop {
         known.iter().for_each(|id| self.look_up(id));
         cx.notify();
     }
-    /// `subject` is the card, or the latest request about its plugin.
+    /// Read the state that a click led to. The Harness has recorded it by now,
+    /// but it may not be here yet, or another client has already changed it.
+    fn confirm_card(&mut self, click: Click) {
+        let args = json!({"request":{"sessionId":click.session}});
+        let request = uuid::Uuid::new_v4().to_string();
+        if self.start(request.clone(), "session/projections", args, None) {
+            self.cards.pending.insert(request, click);
+        }
+    }
+    pub fn card_confirmed(
+        &mut self,
+        request: &str,
+        result: anyhow::Result<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let click = self.cards.pending.remove(request);
+        let Some(click) = click.filter(|click| click.session == self.session) else {
+            return;
+        };
+        let values = result.unwrap_or_default();
+        // A session that is gone has no state.
+        if let Some(seq) = values["asOf"].as_u64() {
+            self.projected(seq, &values, w, cx);
+        } else {
+            let problem = reason("transport");
+            self.cards.problems.insert(click.card.clone(), problem);
+        }
+        self.remeasure_card(&click.card);
+        cx.notify();
+    }
     pub fn card_reply(
         &mut self,
-        subject: &str,
+        request: &str,
         method: &str,
         result: anyhow::Result<Value>,
         cx: &mut Context<Self>,
     ) {
+        let click = self.cards.pending.remove(request);
         let mut lookups = self.cards.lookups.iter();
-        let lookup = lookups.find(|(_, request)| *request == subject);
-        let id = &match (method, lookup) {
-            ("pluginRecommendations/describe", Some((id, _))) => id.clone(),
-            ("pluginRecommendations/describe", None) => return,
-            _ => subject.to_owned(),
+        let lookup = lookups.find(|(_, latest)| *latest == request);
+        let id = &match (&click, lookup) {
+            (Some(click), _) if click.session == self.session => click.card.clone(),
+            (None, Some((id, _))) => id.clone(),
+            // Another session is open, or a later request counts.
+            _ => return,
         };
-        // Another session is open, or the connection was replaced.
+        // The connection was replaced, or the plugin is gone.
         if self.cards.view["proposals"][id].is_null() {
             return;
         }
@@ -355,7 +395,6 @@ impl Desktop {
                 .found
                 .insert(id.into(), Some(result.unwrap_or_default()));
         } else {
-            self.cards.pending.remove(id);
             match result {
                 Err(_) => {
                     self.cards.problems.insert(id.into(), reason("transport"));
@@ -365,10 +404,15 @@ impl Desktop {
                         .problems
                         .insert(id.into(), reason(s(&done["reason"])));
                 }
+                // Only records change what is on screen. Unlike this reply,
+                // they tell their order. It has no decision when the work has
+                // only begun.
                 Ok(done) => {
-                    // The recorded decision also arrives with the session.
-                    if done["decision"].is_object() {
-                        self.cards.view["decisions"][id] = done["decision"].clone();
+                    let decision = &done["decision"];
+                    if let Some(click) = click
+                        && (decision.is_null() || decision != self.cards.decision(id))
+                    {
+                        self.confirm_card(click);
                     }
                 }
             }
@@ -422,8 +466,14 @@ impl Desktop {
                         return;
                     }
                 }
-                if self.start(id.into(), "actionCards/act", args, None) {
-                    self.cards.pending.insert(id.into(), verb);
+                let request = uuid::Uuid::new_v4().to_string();
+                if self.start(request.clone(), "actionCards/act", args, None) {
+                    let click = Click {
+                        session: self.session.clone(),
+                        card: id.into(),
+                        verb,
+                    };
+                    self.cards.pending.insert(request, click);
                 } else {
                     self.cards.problems.insert(id.into(), reason("transport"));
                 }
@@ -484,7 +534,9 @@ impl Desktop {
         let found = self.cards.found.get(id).and_then(Option::as_ref);
         let mut face = face(&card, self.cards.decision(id), found);
         face.problems.extend(self.cards.problems.get(id));
-        let pending = self.cards.pending.get(id).copied();
+        let mut clicks = self.cards.pending.values();
+        let pending = clicks.find(|click| click.card == id && click.session == self.session);
+        let pending = pending.map(|click| click.verb);
         // What the button would do can have changed.
         let locked = pending.is_some() || self.cards.lookups.contains_key(id);
         let place = self.cards.place(id);
@@ -608,6 +660,7 @@ impl Desktop {
                     .line_height(px(18.))
                     .text_color(rgb(RED))
                     .child(problem)
+                    .mark("card-problem")
             }))
             .when(!face.actions.is_empty(), |x| {
                 x.child(
@@ -796,6 +849,7 @@ mod tests {
             timeline::Batch,
         };
         use serde_json::{Value, json};
+        use std::sync::mpsc::Receiver;
 
         /// A reply that offers a card, in a turn that ended.
         fn reply(stage: &mut Stage) {
@@ -936,6 +990,173 @@ mod tests {
                 _ => None,
             });
             assert_eq!(sent.unwrap()["payload"]["customLocation"], "报告旁边");
+        }
+        fn view(phase: &str) -> Value {
+            let decisions = json!({"m":{"cardId":"m","phase":phase}});
+            json!({"proposals":{"m":page()},"decisions":decisions})
+        }
+        /// The page of a card, in the state that a record brought.
+        fn state(epoch: u64, seq: u64, phase: &str) -> Update {
+            Update::Projections(epoch, seq, json!({"actionCards":view(phase)}))
+        }
+        fn phase(stage: &mut Stage) -> Value {
+            stage.act(|app, _, _| app.cards.decision("m")["phase"].clone())
+        }
+        /// The requests of one kind since the last call.
+        fn sent(jobs: &Receiver<Job>, kind: &str) -> Vec<String> {
+            let jobs = jobs.try_iter().filter_map(|job| match job {
+                Job::Long(id, method, ..) if method == kind => Some(id),
+                _ => None,
+            });
+            jobs.collect()
+        }
+        const ACT: &str = "actionCards/act";
+        const READ: &str = "session/projections";
+        fn settled(stage: &mut Stage, id: &str, phase: &str) {
+            let decision = json!({"cardId":"m","phase":phase});
+            let done = json!({"status":"settled","decision":decision});
+            stage.tell(Update::Long(id.into(), ACT, Ok(done)));
+        }
+        /// The request for the state of a session.
+        fn read(jobs: &Receiver<Job>, session: &str) -> String {
+            let read = jobs.try_iter().find_map(|job| match job {
+                Job::Long(id, READ, args, _) => Some((id, args)),
+                _ => None,
+            });
+            let (id, args) = read.unwrap();
+            assert_eq!(args, json!({"request":{"sessionId":session}}));
+            id
+        }
+        /// The state of the session up to one record.
+        fn current(stage: &mut Stage, id: &str, seq: u64, phase: &str) {
+            let now = json!({"asOf":seq,"actionCards":view(phase)});
+            stage.tell(Update::Long(id.into(), READ, Ok(now)));
+        }
+        /// Another client can act on the card before the reply arrives.
+        #[test]
+        fn a_late_reply_does_not_bring_back_an_older_decision() {
+            let (mut stage, jobs) = Stage::alone();
+            reply(&mut stage);
+            stage.tell(state(0, 900_010, "installed"));
+            let undo = |stage: &mut Stage| {
+                stage.click("card-undo");
+                stage.click("card-undo");
+                sent(&jobs, ACT)
+            };
+            // The reply comes before the record that it is about.
+            let click = undo(&mut stage);
+            assert_eq!(click.len(), 1, "it waits for the reply");
+            settled(&mut stage, &click[0], "removed");
+            let read = sent(&jobs, READ);
+            assert_eq!(read.len(), 1);
+            assert!(undo(&mut stage).is_empty(), "and for the new state");
+            current(&mut stage, &read[0], 900_011, "removed");
+            assert_eq!(phase(&mut stage), "removed");
+            // The record comes first, and nothing is missing.
+            stage.tell(state(0, 900_012, "installed"));
+            let click = undo(&mut stage);
+            stage.tell(state(0, 900_013, "removed"));
+            settled(&mut stage, &click[0], "removed");
+            assert!(sent(&jobs, READ).is_empty());
+            // It was restored elsewhere before the reply.
+            stage.tell(state(0, 900_014, "installed"));
+            let click = undo(&mut stage);
+            stage.tell(state(0, 900_015, "removed"));
+            stage.tell(state(0, 900_016, "installed"));
+            settled(&mut stage, &click[0], "removed");
+            assert_eq!(phase(&mut stage), "installed");
+            let read = sent(&jobs, READ);
+            assert!(undo(&mut stage).is_empty());
+            current(&mut stage, &read[0], 900_016, "installed");
+            assert_eq!(phase(&mut stage), "installed");
+            // What was read can be older than what arrived since.
+            let click = undo(&mut stage);
+            assert_eq!(click.len(), 1, "the wait is over");
+            settled(&mut stage, &click[0], "removed");
+            let read = sent(&jobs, READ);
+            stage.tell(state(0, 900_018, "kept"));
+            current(&mut stage, &read[0], 900_017, "removed");
+            assert_eq!(phase(&mut stage), "kept");
+        }
+        /// A page is created for minutes, but the reply comes at once. It does
+        /// not tell the state.
+        #[test]
+        fn a_page_that_is_being_created_waits_for_its_state() {
+            let (mut stage, jobs) = Stage::alone();
+            reply(&mut stage);
+            let new = json!({"actionCards":{"proposals":{"m":page()},"decisions":{}}});
+            let first = Update::Projections(0, 900_010, new);
+            for (before, seq) in [(first, 900_011), (state(0, 900_012, "failed"), 900_013)] {
+                stage.tell(before);
+                stage.act(|app, _, _| app.list.scroll_to_end());
+                stage.click("card-create");
+                let click = sent(&jobs, ACT).remove(0);
+                let begun = json!({"status":"accepted"});
+                stage.tell(Update::Long(click, ACT, Ok(begun)));
+                let read = read(&jobs, "test");
+                stage.click("card-create");
+                assert!(sent(&jobs, ACT).is_empty(), "it was clicked before");
+                current(&mut stage, &read, seq, "creating");
+                assert!(stage.shows("card-cancel") && !stage.shows("card-create"));
+            }
+        }
+        /// Then nobody knows whether the card is up to date.
+        #[test]
+        fn a_state_that_cannot_be_read_is_reported() {
+            let (mut stage, jobs) = Stage::alone();
+            reply(&mut stage);
+            stage.tell(state(0, 900_010, "installed"));
+            let gone = json!({"asOf":null,"actionCards":null});
+            for lost in [Err(anyhow::anyhow!("timeout")), Ok(gone)] {
+                stage.click("card-undo");
+                settled(&mut stage, &sent(&jobs, ACT)[0], "removed");
+                assert!(!stage.shows("card-problem"));
+                stage.tell(Update::Long(read(&jobs, "test"), READ, lost));
+                assert!(stage.shows("card-problem"));
+                assert_eq!(phase(&mut stage), "installed");
+            }
+            stage.click("card-undo");
+            assert_eq!(sent(&jobs, ACT).len(), 1);
+        }
+        /// A session that was forked has cards with the same ids.
+        #[test]
+        fn a_reply_belongs_to_the_session_of_the_click() {
+            let (mut stage, jobs) = Stage::alone();
+            let open = |stage: &mut Stage, session: &str| {
+                stage.act(|app, w, cx| app.select(session.into(), w, cx));
+                reply(stage);
+                let epoch = stage.act(|app, _, _| app.epoch);
+                stage.tell(state(epoch, 900_010, "installed"));
+            };
+            let free = |stage: &mut Stage| {
+                stage.click("card-undo");
+                sent(&jobs, ACT).pop()
+            };
+            open(&mut stage, "test");
+            let click = free(&mut stage).unwrap();
+            open(&mut stage, "fork");
+            let other = free(&mut stage).unwrap();
+            settled(&mut stage, &click, "removed");
+            assert!(free(&mut stage).is_none(), "this one is still waiting");
+            // Back in the first session, where the click was settled.
+            open(&mut stage, "test");
+            let click = free(&mut stage).unwrap();
+            settled(&mut stage, &click, "removed");
+            let first = read(&jobs, "test");
+            // The other still waits, and the answer is not about it.
+            open(&mut stage, "fork");
+            current(&mut stage, &first, 900_020, "removed");
+            assert_eq!(phase(&mut stage), "installed");
+            assert!(free(&mut stage).is_none());
+            settled(&mut stage, &other, "removed");
+            current(&mut stage, &read(&jobs, "fork"), 900_020, "removed");
+            assert_eq!(phase(&mut stage), "removed");
+            // An old connection has nothing to say anymore.
+            stage.click("card-restore");
+            let lost = sent(&jobs, ACT).pop().unwrap();
+            stage.act(|app, _, _| app.cards.disconnected());
+            settled(&mut stage, &lost, "installed");
+            assert!(sent(&jobs, READ).is_empty());
         }
         #[test]
         fn a_page_is_created_again_in_the_same_place() {

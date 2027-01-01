@@ -1172,6 +1172,7 @@ impl Desktop {
                         self.projected(seq, &values, w, cx);
                     }
                 }
+                "session/projections" => self.card_confirmed(&subject, result, w, cx),
                 "settings/mutate" => self.form_saved(&subject, result, w, cx),
                 "userQuestions/answer" => self.late_answered(&subject, result, w, cx),
                 "userQuestions/holdTimeout" => self.hold_replied(&subject, result),
