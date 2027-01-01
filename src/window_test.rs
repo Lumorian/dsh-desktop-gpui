@@ -3629,6 +3629,65 @@ fn plugin_state_is_read_again_after_a_change() {
     assert_eq!(state(&mut stage), (false, 0));
 }
 
+/// Reads run side by side. For the same record, the one that was asked for
+/// last is the newest.
+#[test]
+fn the_latest_read_of_plugin_state_counts() {
+    let (mut stage, jobs) = Stage::alone();
+    let ask = |stage: &mut Stage| {
+        let changed = json!({"type":"emit","event":"plugin-manager/changed","args":[]});
+        stage.tell(Update::Interaction(changed));
+        let read = jobs.try_iter().find_map(|job| match job {
+            Job::Long(id, "session/projections", ..) => Some(id),
+            _ => None,
+        });
+        read.unwrap()
+    };
+    let plan = |on: bool| {
+        if on {
+            json!({"active":true})
+        } else {
+            Value::Null
+        }
+    };
+    let answer = |stage: &mut Stage, id: String, seq: u64, on: bool| {
+        let state = Ok(json!({"asOf":seq,"plan":plan(on)}));
+        stage.tell(Update::Long(id, "session/projections", state));
+        stage.act(|app, _, _| app.planning)
+    };
+    for last in [false, true] {
+        let (first, second) = (ask(&mut stage), ask(&mut stage));
+        assert_eq!(answer(&mut stage, second, 9, last), last);
+        assert_eq!(answer(&mut stage, first, 9, !last), last, "it is older");
+        let (first, second) = (ask(&mut stage), ask(&mut stage));
+        answer(&mut stage, first, 9, !last);
+        assert_eq!(answer(&mut stage, second, 9, last), last);
+    }
+    // What a stream still has is older, unless it has another record.
+    for (seq, on) in [(9, true), (10, false)] {
+        let state = json!({"asOf":seq,"plan":plan(false)});
+        stage.tell(Update::Projections(0, seq, state.clone()));
+        assert_eq!(stage.act(|app, _, _| app.planning), on);
+        stage.tell(Update::Snapshot(0, Default::default(), state));
+        assert_eq!(stage.act(|app, _, _| app.planning), on);
+    }
+    // The first request can have been answered last.
+    let (first, second) = (ask(&mut stage), ask(&mut stage));
+    assert!(!answer(&mut stage, second, 10, false));
+    assert!(answer(&mut stage, first, 11, true));
+    // A session that was left is read anew.
+    let old = ask(&mut stage);
+    enter(&mut stage, "other");
+    let epoch = stage.act(|app, w, cx| {
+        app.select("test".into(), w, cx);
+        app.epoch
+    });
+    assert!(!answer(&mut stage, old, 11, true));
+    let now = json!({"asOf":11,"plan":plan(true)});
+    stage.tell(Update::Snapshot(epoch, Default::default(), now));
+    assert!(stage.act(|app, _, _| app.planning));
+}
+
 /// Compaction can rewrite an old reply while a new one arrives.
 #[test]
 fn a_replacement_leaves_the_current_reply_alone() {

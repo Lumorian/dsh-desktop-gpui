@@ -341,28 +341,17 @@ impl Desktop {
     /// Read the state that a click led to. The Harness has recorded it by now,
     /// but it may not be here yet, or another client has already changed it.
     fn confirm_card(&mut self, click: Click) {
-        let args = json!({"request":{"sessionId":click.session}});
-        let request = uuid::Uuid::new_v4().to_string();
-        if self.start(request.clone(), "session/projections", args, None) {
+        if let Some(request) = self.read_projections() {
             self.cards.pending.insert(request, click);
         }
     }
-    pub fn card_confirmed(
-        &mut self,
-        request: &str,
-        result: anyhow::Result<Value>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The state is here, or could not be read.
+    pub fn card_confirmed(&mut self, request: &str, read: bool, cx: &mut Context<Self>) {
         let click = self.cards.pending.remove(request);
         let Some(click) = click.filter(|click| click.session == self.session) else {
             return;
         };
-        let values = result.unwrap_or_default();
-        // A session that is gone has no state.
-        if let Some(seq) = values["asOf"].as_u64() {
-            self.projected(seq, &values, w, cx);
-        } else {
+        if !read {
             let problem = reason("transport");
             self.cards.problems.insert(click.card.clone(), problem);
         }
@@ -1077,6 +1066,25 @@ mod tests {
             stage.tell(state(0, 900_018, "kept"));
             current(&mut stage, &read[0], 900_017, "removed");
             assert_eq!(phase(&mut stage), "kept");
+        }
+        /// The plugin can go while the state after a click is read.
+        #[test]
+        fn a_click_does_not_bring_back_a_plugin() {
+            let (mut stage, jobs) = Stage::alone();
+            reply(&mut stage);
+            stage.tell(state(0, 900_010, "installed"));
+            stage.click("card-undo");
+            stage.click("card-undo");
+            settled(&mut stage, &sent(&jobs, ACT)[0], "removed");
+            let clicked = sent(&jobs, READ);
+            let changed = json!({"type":"emit","event":"plugin-manager/changed","args":[]});
+            stage.tell(Update::Interaction(changed));
+            let gone = Ok(json!({"asOf":900_011,"actionCards":null}));
+            stage.tell(Update::Long(sent(&jobs, READ).remove(0), READ, gone));
+            current(&mut stage, &clicked[0], 900_011, "removed");
+            assert!(
+                stage.act(|app, _, _| app.cards.view.is_null() && app.cards.pending.is_empty())
+            );
         }
         /// A page is created for minutes, but the reply comes at once. It does
         /// not tell the state.

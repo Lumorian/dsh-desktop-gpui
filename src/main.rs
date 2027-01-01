@@ -84,6 +84,18 @@ impl Change {
     }
 }
 
+/// How new the plugin state of the open session is. It comes from two streams
+/// and from reads that run side by side.
+#[derive(Default)]
+struct Projections {
+    /// The record that each state belongs to, and the read that brought it. A
+    /// stream counts as zero, because a read at the same record is newer.
+    known: HashMap<&'static str, (u64, usize)>,
+    /// Reads without an answer, in the order in which they were asked for.
+    reads: HashMap<String, usize>,
+    count: usize,
+}
+
 struct Desktop {
     detail: Option<timeline::Detail>,
     detail_list: ListState,
@@ -150,8 +162,7 @@ struct Desktop {
     planning: bool,
     /// The last frame showed the terminal panel.
     terminal_seen: bool,
-    /// The record that each plugin state of this session is from.
-    projections: HashMap<&'static str, u64>,
+    projections: Projections,
     drafts: Drafts,
     attachment: Option<pictures::Attached>,
     /// The last draft that was put back into the composer. What is known about
@@ -340,7 +351,7 @@ impl Desktop {
             cards: Default::default(),
             planning: false,
             terminal_seen: false,
-            projections: HashMap::new(),
+            projections: Default::default(),
             drafts: Drafts::default(),
             attachment: None,
             failed: Draft::default(),
@@ -793,7 +804,7 @@ impl Desktop {
         self.permission.clear();
         self.mode.clear();
         self.planning = false;
-        self.projections.clear();
+        self.projections = Default::default();
         self.inspector &= self.terminal && !self.session.is_empty();
         self.sync_shells(cx);
         self.sync_ask(w, cx);
@@ -1241,7 +1252,7 @@ impl Desktop {
                 self.list.reset(self.timeline.rows.len());
                 self.list.set_follow_mode(FollowMode::Tail);
                 let seq = model["asOf"].as_u64().unwrap_or_default();
-                self.projected(seq, &model, w, cx);
+                self.projected((seq, 0), &model, w, cx);
             }
             Update::Older(n, page) if n == self.epoch => {
                 self.flush_tail();
@@ -1325,20 +1336,24 @@ impl Desktop {
                 }
             }
             Update::Projections(n, seq, values) if n == self.epoch => {
-                self.projected(seq, &values, w, cx);
+                self.projected((seq, 0), &values, w, cx);
             }
             Update::Watched(key, Some(value)) => self.ask_frame(&key, &value),
             Update::Watched(key, None) => self.ask_unwatched(&key, cx),
             Update::Long(subject, method, result) => match method {
                 "commands/execute" => self.command_done(&subject, result, w, cx),
                 "session.export" => self.archive_saved(&subject, result, cx),
-                "session/projections" if subject == self.session => {
-                    if let Ok(values) = result {
-                        let seq = values["asOf"].as_u64().unwrap_or_default();
-                        self.projected(seq, &values, w, cx);
+                "session/projections" => {
+                    let values = result.unwrap_or_default();
+                    // A session that is gone has no state.
+                    let seq = values["asOf"].as_u64();
+                    // Another session can be open by now.
+                    let read = self.projections.reads.remove(&subject);
+                    if let (Some(seq), Some(read)) = (seq, read) {
+                        self.projected((seq, read), &values, w, cx);
                     }
+                    self.card_confirmed(&subject, seq.is_some(), cx);
                 }
-                "session/projections" => self.card_confirmed(&subject, result, w, cx),
                 "settings/mutate" => self.form_saved(&subject, result, w, cx),
                 "userQuestions/answer" => self.late_answered(&subject, result, w, cx),
                 "userQuestions/holdTimeout" => self.hold_replied(&subject, result),
@@ -1353,20 +1368,25 @@ impl Desktop {
         }
         true
     }
-    /// Session state that plugins publish beside the conversation.
-    /// `seq` is the record that the values belong to. The snapshot and later
-    /// changes come from two streams, so that an older value can arrive last.
-    fn projected(&mut self, seq: u64, values: &Value, w: &mut Window, cx: &mut Context<Self>) {
+    /// Session state that plugins publish beside the conversation. An older
+    /// value can arrive last.
+    fn projected(
+        &mut self,
+        from: (u64, usize),
+        values: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for key in harness::PROJECTIONS {
             // A missing key has not changed. Null means the plugin is gone.
             let Some(value) = values.get(key) else {
                 continue;
             };
-            let known = self.projections.entry(key).or_default();
-            if seq < *known {
+            let known = self.projections.known.entry(key).or_default();
+            if from < *known {
                 continue;
             }
-            *known = seq;
+            *known = from;
             match key {
                 "userQuestions" => self.continued_questions(value, w, cx),
                 "actionCards" => self.cards_changed(value),
@@ -1375,12 +1395,20 @@ impl Desktop {
             }
         }
     }
-    /// The Harness does not say when a plugin takes its state away.
-    fn read_projections(&self) {
-        if !self.session.is_empty() {
-            let args = json!({"request":{"sessionId":self.session}});
-            self.start(self.session.clone(), "session/projections", args, None);
+    /// The Harness does not say when a plugin takes its state away. Returns
+    /// the request.
+    fn read_projections(&mut self) -> Option<String> {
+        let request = uuid::Uuid::new_v4().to_string();
+        let args = json!({"request":{"sessionId":self.session}});
+        if self.session.is_empty()
+            || !self.start(request.clone(), "session/projections", args, None)
+        {
+            return None;
         }
+        self.projections.count += 1;
+        let count = self.projections.count;
+        self.projections.reads.insert(request.clone(), count);
+        Some(request)
     }
     /// Told by each frame, which alone knows what fits into the window.
     fn terminal_seen(&mut self, seen: bool, cx: &mut Context<Self>) {
