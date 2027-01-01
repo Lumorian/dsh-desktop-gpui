@@ -1258,7 +1258,7 @@ mod tests {
         ]
     }
     /// The user saw it in the composer. By the time it is sent, its path can
-    /// hold something else.
+    /// hold something else. The model only sees an image that goes as one.
     #[test]
     fn a_file_is_sent_as_it_was_chosen() {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1266,38 +1266,53 @@ mod tests {
         let (api, calls) = recorder();
         let folder = Folder::new();
         let path = folder.0.join("file");
-        let png = |width| {
+        let picture = |format, width| {
             let mut bytes = std::io::Cursor::new(Vec::new());
             let picture = image::RgbaImage::new(width, 1);
-            let format = image::ImageFormat::Png;
             picture.write_to(&mut bytes, format).unwrap();
             bytes.into_inner()
         };
+        let (png, gif) = (image::ImageFormat::Png, image::ImageFormat::Gif);
         let text = |text: &str| text.as_bytes().to_vec();
-        for (chosen, later) in [
-            (png(1), Some(png(2))),
-            (text("one"), Some(text("two"))),
-            (text("one"), None),
+        for (media, chosen, later) in [
+            (Some("image/png"), picture(png, 1), Some(picture(png, 2))),
+            (Some("image/gif"), picture(gif, 1), Some(picture(png, 1))),
+            (None, text("one"), Some(text("two"))),
+            (None, text("one"), None),
         ] {
             std::fs::write(&path, &chosen).unwrap();
             let jobs = taking(path.clone());
-            match &later {
+            match later {
                 Some(later) => std::fs::write(&path, later).unwrap(),
                 None => std::fs::remove_file(&path).unwrap(),
             }
-            for job in jobs {
+            let data = STANDARD.encode(&chosen);
+            let upload = json!({"agentId":"session","request":{"name":"file","data":data}});
+            let upload = ("/api/fileUploads/upload".to_owned(), upload);
+            let (upload, file) = match media {
+                Some(media) => (
+                    None,
+                    json!({"type":"image","mediaType":media,"name":"file","data":data}),
+                ),
+                None => (Some(upload), json!({"type":"file","receiptId":"receipt"})),
+            };
+            let message = json!({"request":{"sessionId":"session","mode":"queue",
+                "requestId":Uuid::nil().to_string(),
+                "content":[{"type":"text","text":"look"},file]}});
+            let command = json!({"agentId":"session","line":"/plan","submittedAttachments":[file]});
+            let sent = [
+                ("/api/session/prompt", message),
+                ("/api/commands/execute", command),
+            ];
+            for (job, (path, args)) in jobs.into_iter().zip(sent) {
                 let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
                 else {
                     unreachable!()
                 };
                 result.unwrap();
-                let sent: String = calls.try_iter().map(|(_, args)| args.to_string()).collect();
-                assert!(sent.contains(&STANDARD.encode(&chosen)), "{sent}");
-                assert!(
-                    !later
-                        .as_ref()
-                        .is_some_and(|later| sent.contains(&STANDARD.encode(later)))
-                );
+                let mut expected = Vec::from_iter(upload.clone());
+                expected.push((path.to_owned(), args));
+                assert_eq!(Vec::from_iter(calls.try_iter()), expected);
             }
         }
     }
