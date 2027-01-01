@@ -1461,6 +1461,9 @@ impl Render for Desktop {
         } else {
             None
         };
+        let (target, decision) = decision.unzip();
+        let target = target.unwrap_or_else(|| self.draft_target(w, cx));
+        self.take_aim(target, w, cx);
         row()
             .size_full()
             .gap_0()

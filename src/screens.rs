@@ -305,8 +305,12 @@ impl Stage {
         self.draw();
     }
     pub fn key(&mut self, key: &'static str) {
-        let key = Keystroke::parse(key).unwrap();
         self.draw();
+        self.early_key(key);
+    }
+    /// The same, before the next frame is on screen.
+    pub fn early_key(&mut self, key: &'static str) {
+        let key = Keystroke::parse(key).unwrap();
         self.cx
             .update_window(self.window, |_, w, cx| w.dispatch_keystroke(key, cx))
             .unwrap();
@@ -336,11 +340,14 @@ impl Stage {
         let image = self.cx.capture_screenshot(self.window).unwrap();
         image.save(self.out.join(format!("{name}.png"))).unwrap();
     }
-    fn draw(&mut self) {
+    /// The next frame, which is on screen after that.
+    pub fn draw(&mut self) {
         self.cx
             .update_window(self.window, |_, w, cx| {
                 w.refresh();
                 w.draw(cx).clear(cx);
+                // There is no display to do that.
+                w.simulate_next_frame(cx);
             })
             .unwrap();
     }

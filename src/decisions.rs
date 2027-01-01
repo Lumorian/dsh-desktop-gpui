@@ -2,6 +2,7 @@
 //! place of the composer until the session can go on.
 use super::*;
 use crate::{
+    aim::Target,
     ask::{Ask, Form, Wait, rejection},
     markdown::{self, Block},
     view::*,
@@ -356,7 +357,7 @@ impl Desktop {
         }
     }
     pub fn ask_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(at) = self.ask_index() {
+        if let Some(at) = self.ask_index().filter(|_| self.aim.seen) {
             self.submit_ask(at, cx);
             self.sync_ask(w, cx);
         }
@@ -602,8 +603,9 @@ impl Desktop {
         self.desk.detail = Some((id, blocks.clone()));
         blocks
     }
-    /// The card for the visible session, if it waits for a decision.
-    pub fn decision(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    /// The card for the visible session, if it waits for a decision, and what
+    /// Enter decides there.
+    pub fn decision(&mut self, cx: &mut Context<Self>) -> Option<(Target, Stateful<Div>)> {
         // A press on the button of one card is no click on that of the next.
         let seat = |id: String, body: Div| {
             div()
@@ -625,7 +627,10 @@ impl Desktop {
             .cloned();
         if let Some(approval) = approval {
             let id = s(&approval["eventId"]).to_owned();
-            return Some(seat(id, self.approval_card(&approval, cx)));
+            let card = self.approval_card(&approval, cx);
+            let content = self.desk.request.as_ref().map(|shown| &shown.lines);
+            let readable = content.is_some_and(chat::Laid::is_ready);
+            return Some((Target::Approval(id.clone(), readable), seat(id, card)));
         }
         let at = self.ask_index()?;
         let ask = &self.desk.asks[at];
@@ -633,12 +638,13 @@ impl Desktop {
             return None;
         }
         let id = key(ask);
+        let target = Target::Question(id.clone(), ask.index);
         let body = match &ask.form {
             Form::Questions => self.question_card(at, cx),
             Form::Plan { .. } => self.plan_card(at, cx),
             Form::Consent { .. } => self.consent_card(at, cx),
         };
-        Some(seat(id, body))
+        Some((target, seat(id, body)))
     }
     /// Each folded question leaves one line above the composer.
     pub fn folded_asks(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
@@ -1167,7 +1173,7 @@ impl Desktop {
                             return;
                         }
                         match event.keystroke.key.as_str() {
-                            "enter" if waiting => (),
+                            "enter" if waiting || !this.aim.seen => (),
                             "enter" => this.decide_approval(&keyed, true, cx),
                             "escape" => this.decide_approval(&keyed, false, cx),
                             _ => return,

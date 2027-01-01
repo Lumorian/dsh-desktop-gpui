@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod aim;
 mod ask;
 mod bundles;
 mod calls;
@@ -113,6 +114,7 @@ struct Desktop {
     terminal: bool,
     dock_width: f32,
     desk: decisions::Desk,
+    aim: aim::Aim,
     ask_input: Entity<TextareaState>,
     decision_focus: FocusHandle,
     overlay_focus: FocusHandle,
@@ -293,6 +295,7 @@ impl Desktop {
             terminal: false,
             dock_width: 520.,
             desk: Default::default(),
+            aim: Default::default(),
             ask_input,
             decision_focus: cx.focus_handle(),
             full: None,

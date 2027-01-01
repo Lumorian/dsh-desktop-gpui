@@ -1,7 +1,7 @@
 //! Commands and skills, typed after a slash. A line that names a command runs
 //! it and never reaches the model.
 use super::*;
-use crate::{place::Place, view::*};
+use crate::{aim::Target, place::Place, view::*};
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 
 /// First-party commands: definition, Chinese spelling, title, description and
@@ -230,6 +230,8 @@ struct Sent {
 pub struct Slash {
     /// Commands of the open session. `None` until they are known.
     commands: Option<Vec<Value>>,
+    /// What the menu shows while the commands are read again.
+    before: Option<Vec<Value>>,
     skills: Option<Vec<Value>>,
     /// What the name in the composer stands for. It stays that until the user
     /// writes the name again, or picks another one.
@@ -237,8 +239,10 @@ pub struct Slash {
     loading: bool,
     /// The commands changed after the request that is still running.
     outdated: bool,
-    /// The entry that the user moved to, by its name.
-    selected: Option<String>,
+    /// The highlighted entry. The first one when the user typed, or the one
+    /// that they moved to. It can be gone, and then nothing is highlighted
+    /// until the user decides again.
+    selected: Option<Meaning>,
     /// The text whose menu stays closed. The user closed it, or this line is
     /// complete. With the next change, the menu opens again.
     pub closed: String,
@@ -275,6 +279,16 @@ impl Slash {
             }
         }
         self.commands = Some(list);
+    }
+    /// Entries for a text that is only a name so far.
+    fn entries(&self, text: &str) -> Vec<Entry> {
+        let name = text.strip_prefix('/');
+        let name = name.filter(|name| !name.contains(char::is_whitespace));
+        let commands = self.commands.as_ref().or(self.before.as_ref());
+        let (Some(name), Some(commands)) = (name, commands) else {
+            return Vec::new();
+        };
+        matches(commands, self.skills.as_deref().unwrap_or_default(), name)
     }
     fn seen(&self, session: &str) -> &[Value] {
         self.seen.get(session).map_or(&[], Vec::as_slice)
@@ -371,9 +385,10 @@ impl Desktop {
     }
     /// Commands follow plugins and the preset of a session.
     pub fn commands_changed(&mut self, cx: &App) {
-        self.slash.commands = None;
+        let before = self.slash.commands.take().or(self.slash.before.take());
         self.slash.outdated = self.slash.loading;
         if self.composer.read(cx).value().starts_with('/') {
+            self.slash.before = before;
             self.load_commands();
         }
     }
@@ -433,11 +448,15 @@ impl Desktop {
         if self.slash.meant(&text).is_none_or(open) {
             self.slash.meant = found;
         }
+        if self.slash.selected.is_none() {
+            let first = self.slash.entries(&text).into_iter().next();
+            self.slash.selected = first.map(|entry| entry.meaning());
+        }
     }
     pub fn slash_typed(&mut self, cx: &App) {
+        self.slash.selected = None;
         self.name_written(cx);
         self.slash.saved.remove(&self.session);
-        self.slash.selected = None;
         self.slash.scroll = ScrollHandle::new();
         let text = self.composer.read(cx).value();
         if self.slash.closed != text.as_ref() {
@@ -450,22 +469,23 @@ impl Desktop {
     /// Entries of the open menu, or none when it is closed.
     fn slash_entries(&self, w: &Window, cx: &App) -> Vec<Entry> {
         let text = self.composer.read(cx).value();
-        let Some(query) = text.strip_prefix('/') else {
-            return Vec::new();
-        };
-        let Some(commands) = &self.slash.commands else {
-            return Vec::new();
-        };
         if self.slash.closed == text.as_ref()
             || self.session.is_empty()
             || self.blocked()
-            || query.contains(char::is_whitespace)
             || !self.composer.focus_handle(cx).is_focused(w)
         {
             return Vec::new();
         }
-        let skills = self.slash.skills.as_deref().unwrap_or_default();
-        matches(commands, skills, query)
+        self.slash.entries(&text)
+    }
+    /// What Enter is for when no card takes the place of the composer.
+    pub fn draft_target(&self, w: &Window, cx: &App) -> Target {
+        let entries = self.slash_entries(w, cx);
+        if entries.is_empty() {
+            return self.draft_shown();
+        }
+        let at = self.highlighted(&entries);
+        Target::Menu(at.map(|at| entries[at].meaning()))
     }
     /// Surrounds the composer. An open menu takes the keys that would move the
     /// caret or send the message.
@@ -476,10 +496,19 @@ impl Desktop {
             .capture_action(cx.listener(|this, _: &MoveDown, w, cx| this.slash_move(1, w, cx)))
             .capture_action(cx.listener(|this, _: &Escape, w, cx| this.slash_close(w, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
-                this.slash_pick(false, w, cx);
+                if this.aim.seen {
+                    this.slash_pick(false, w, cx);
+                } else {
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(cx.listener(|this, key: &Enter, w, cx| {
-                if !key.shift && !key.secondary {
+                if key.shift {
+                    return;
+                }
+                if !this.aim.seen {
+                    cx.stop_propagation();
+                } else if !key.secondary {
                     this.slash_pick(true, w, cx);
                 }
             }))
@@ -487,18 +516,22 @@ impl Desktop {
     }
     /// The entry that is highlighted, which Enter takes. The list can be read
     /// again while it is open.
-    fn highlighted(&self, entries: &[Entry]) -> usize {
-        let named = |entry: &Entry| self.slash.selected.as_ref() == Some(&entry.name);
-        entries.iter().position(named).unwrap_or(0)
+    fn highlighted(&self, entries: &[Entry]) -> Option<usize> {
+        let selected = self.slash.selected.as_ref()?;
+        entries
+            .iter()
+            .position(|entry| entry.meaning() == *selected)
     }
     fn slash_move(&mut self, by: isize, w: &Window, cx: &mut Context<Self>) {
         let entries = self.slash_entries(w, cx);
         if entries.is_empty() {
             return;
         }
-        let at = self.highlighted(&entries) as isize + by;
+        // Without a highlight, it starts at the near end.
+        let at = self.highlighted(&entries).map(|at| at as isize);
+        let at = at.unwrap_or(if by > 0 { -1 } else { 0 }) + by;
         let next = at.rem_euclid(entries.len() as isize) as usize;
-        self.slash.selected = Some(entries[next].name.clone());
+        self.slash.selected = Some(entries[next].meaning());
         self.slash.scroll.scroll_to_item(next);
         cx.stop_propagation();
         cx.notify();
@@ -513,9 +546,12 @@ impl Desktop {
     /// Enter runs a command that reads nothing, Tab only completes its name.
     fn slash_pick(&mut self, run: bool, w: &mut Window, cx: &mut Context<Self>) {
         let entries = self.slash_entries(w, cx);
-        if let Some(entry) = entries.get(self.highlighted(&entries)).cloned() {
-            cx.stop_propagation();
-            self.slash_take(entry, run, w, cx);
+        if entries.is_empty() {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some(at) = self.highlighted(&entries) {
+            self.slash_take(entries[at].clone(), run, w, cx);
         }
     }
     fn slash_take(&mut self, entry: Entry, run: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -746,7 +782,10 @@ impl Desktop {
             let name = format!("/{}", entry.name);
             let kind = if entry.skill { "skill" } else { "command" };
             row()
-                .id(SharedString::from(format!("{kind}-{}", entry.name)))
+                .id(SharedString::from(format!(
+                    "{kind}-{}-{}",
+                    entry.name, entry.definition
+                )))
                 .mark(format!("slash-{}", entry.name))
                 .h(px(34.))
                 .flex_shrink_0()
@@ -754,7 +793,7 @@ impl Desktop {
                 .gap_2()
                 .rounded_md()
                 .cursor_pointer()
-                .when(i == selected, |x| {
+                .when(Some(i) == selected, |x| {
                     x.bg(rgb(TINT)).mark(format!("highlight-{}", entry.name))
                 })
                 .hover(|x| x.bg(rgb(PAPER)))

@@ -3571,7 +3571,7 @@ fn the_menu_opens_for_what_is_typed() {
 }
 
 /// The commands can change while the menu is open. The keys go by what it
-/// shows, and the highlight stays on its command.
+/// shows, and the highlight stays on its command, or goes with it.
 #[test]
 fn the_highlighted_command_is_the_one_that_runs() {
     let list = |stage: &mut Stage, names: &[&str]| {
@@ -3579,13 +3579,18 @@ fn the_highlighted_command_is_the_one_that_runs() {
         let list = Ok(list.collect());
         stage.tell(Update::Response("commands/list", 0, list));
     };
-    for (names, kept, next) in [
-        (&["compact"][..], "compact", "compact"),
-        (&["code", "compact"], "code", "compact"),
-        (&["code", "compact", "copy"], "copy", "code"),
-        (&["copy", "compact"], "copy", "compact"),
+    for (names, kept, down, up) in [
+        (&["compact"][..], None, "compact", "compact"),
+        (&["code", "compact"], None, "code", "compact"),
+        (
+            &["code", "compact", "copy"],
+            Some("copy"),
+            "code",
+            "compact",
+        ),
+        (&["copy", "compact"], Some("copy"), "compact", "compact"),
     ] {
-        for moved in [false, true] {
+        for (moved, expected) in [("", kept), ("down", Some(down)), ("up", Some(up))] {
             let (mut stage, jobs) = Stage::alone();
             list(&mut stage, &["compact", "copy"]);
             stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
@@ -3594,17 +3599,17 @@ fn the_highlighted_command_is_the_one_that_runs() {
             assert!(stage.shows("highlight-copy"));
             commands_changed(&mut stage);
             list(&mut stage, names);
-            let mut expected = kept;
-            if moved {
-                stage.key("down");
-                expected = next;
+            if !moved.is_empty() {
+                stage.key(moved);
             }
             for name in names {
                 let shown = stage.shows(&format!("highlight-{name}"));
-                assert_eq!(shown, *name == expected, "{name} of {names:?}");
+                assert_eq!(shown, Some(*name) == expected, "{name} of {names:?}");
             }
             stage.key("enter");
-            assert_eq!(executed(&jobs)[0].2, format!("/{expected}"));
+            let lines = executed(&jobs).into_iter().map(|sent| sent.2);
+            let expected = expected.map(|name| format!("/{name}"));
+            assert_eq!(lines.collect::<Vec<_>>(), Vec::from_iter(expected));
         }
     }
     // Entries move, also while the button is held.
@@ -3631,6 +3636,14 @@ fn the_highlighted_command_is_the_one_that_runs() {
     list(&mut stage, &["note"]);
     stage.release_at(at);
     assert!(executed(&jobs).is_empty());
+    // Or that of another command.
+    stage.press_at(at);
+    let other = json!([{"name":"note","description":"other"}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(other)));
+    stage.release_at(at);
+    assert!(executed(&jobs).is_empty());
+    stage.click_at(at);
+    assert_eq!(executed(&jobs)[0].2, "/note");
     // For another text, the first one is the best.
     let (mut stage, _jobs) = Stage::alone();
     list(&mut stage, &["compact", "copy"]);
@@ -4470,6 +4483,204 @@ impl Pretty for Value {
     fn pretty(&self) -> String {
         serde_json::to_string_pretty(self).unwrap()
     }
+}
+
+/// The user goes on in the composer.
+fn focus(stage: &mut Stage) {
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.draw();
+}
+
+/// The menu does not close under the user when the commands are read again.
+/// What they take from it is only sent if it is still there.
+#[test]
+fn the_menu_stays_while_the_commands_are_read_again() {
+    let list = |stage: &mut Stage, names: &[&str]| {
+        let list = names.iter().map(|name| json!({"name":name}));
+        let list = Ok(list.collect());
+        stage.tell(Update::Response("commands/list", 0, list));
+    };
+    for names in [&["compact"][..], &["compact", "copy"]] {
+        let (mut stage, jobs) = Stage::alone();
+        list(&mut stage, &["compact", "copy"]);
+        focus(&mut stage);
+        stage.write("/co");
+        stage.key("down");
+        for _ in 0..2 {
+            commands_changed(&mut stage);
+            assert!(stage.shows("highlight-copy") && stage.shows("slash-compact"));
+        }
+        stage.key("enter");
+        assert!(executed(&jobs).is_empty(), "it may be gone");
+        // The change came after the first list was asked for.
+        list(&mut stage, &["compact", "copy"]);
+        assert!(executed(&jobs).is_empty(), "the list is out of date");
+        list(&mut stage, names);
+        let sent = executed(&jobs);
+        if names.contains(&"copy") {
+            assert_eq!(sent[0].2, "/copy");
+        } else {
+            assert!(sent.is_empty());
+            let (text, _, error) = composed(&mut stage);
+            assert!(text == "/copy" && error.contains("没有这条指令"), "{error}");
+        }
+    }
+    // When nobody looks at the menu, it opens with the commands of now.
+    let (mut stage, _jobs) = Stage::alone();
+    list(&mut stage, &["compact"]);
+    commands_changed(&mut stage);
+    focus(&mut stage);
+    stage.write("/co");
+    assert!(!stage.shows("slash-compact"));
+    list(&mut stage, &["copy"]);
+    assert!(stage.shows("highlight-copy"));
+}
+
+/// News can arrive right before a key. The key is still for what was on
+/// screen, and does nothing when that has changed.
+#[test]
+fn a_key_is_for_the_menu_that_is_on_screen() {
+    let list = |names: &[&str]| {
+        // "copy2" is another command that is called "copy".
+        let list = names.iter().map(|id| {
+            let name = id.trim_end_matches('2');
+            json!({"name":name,"definitionId":id})
+        });
+        Update::Response("commands/list", 0, Ok(list.collect()))
+    };
+    let sent = |jobs: &Receiver<Job>| {
+        let lines = jobs.try_iter().filter_map(|job| match job {
+            Job::Long(_, "commands/execute", args, _) => args["line"].as_str().map(str::to_owned),
+            // A test also writes the key into the text.
+            Job::Prompt(_, _, text, ..) => Some(format!("message {}", text.trim())),
+            _ => None,
+        });
+        lines.collect::<Vec<_>>()
+    };
+    let mac = cfg!(target_os = "macos");
+    let secondary = if mac { "cmd-enter" } else { "ctrl-enter" };
+    let (none, nothing) = (&[][..], &[][..]);
+    for (before, now, early, later) in [
+        // The highlighted command is gone, or not the same any more.
+        (&["compact", "copy"][..], &["compact"][..], nothing, nothing),
+        (
+            &["compact", "copy"],
+            &["compact", "copy2"],
+            nothing,
+            nothing,
+        ),
+        // The menu is gone, or only there by now.
+        (&["compact", "copy"], none, nothing, &["message /co"]),
+        (none, &["compact"], nothing, &["/compact"]),
+        // Only the others changed.
+        (&["compact", "copy"], &["code", "copy"], &["/copy"], nothing),
+    ] {
+        for key in ["enter", secondary, "tab"] {
+            let (mut stage, jobs) = Stage::alone();
+            stage.tell(list(before));
+            focus(&mut stage);
+            stage.write("/co");
+            stage.key("down");
+            stage.draw();
+            stage.hear(Update::Interaction(
+                json!({"type":"emit","event":"commands/change","args":[]}),
+            ));
+            stage.hear(list(now));
+            stage.early_key(key);
+            if !early.is_empty() && key != "enter" {
+                continue;
+            }
+            assert_eq!(sent(&jobs), early, "{key} for {now:?}");
+            if early.is_empty() {
+                assert_eq!(composed(&mut stage).0, "/co", "{key} for {now:?}");
+            }
+            if key == "enter" {
+                stage.key(key);
+                assert_eq!(sent(&jobs), later, "{now:?}");
+            }
+        }
+    }
+}
+
+/// The same for everything else that Enter is for.
+#[test]
+fn enter_is_for_what_is_on_screen() {
+    // A text that comes back while the composer is empty.
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(question("a", "1", "first"));
+    stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+    stage.click("fold-ask");
+    focus(&mut stage);
+    stage.hear(Update::Interaction(json!({"type":"cancel","eventId":"a"})));
+    let text = composed(&mut stage).0;
+    assert!(text.contains("typed"));
+    stage.early_key("enter");
+    assert!(messages(&jobs).is_empty());
+    stage.key("enter");
+    assert_eq!(messages(&jobs)[0].0.trim(), text);
+    // The folder of a new session.
+    let (mut stage, jobs) = Stage::alone();
+    home(&mut stage);
+    let other = json!({"type":"upsert","workspace":{"workspaceId":"other"}});
+    stage.tell(Update::Workspace(other));
+    compose(&mut stage, "hello");
+    focus(&mut stage);
+    let folders = || {
+        let begun = jobs.try_iter().filter_map(|job| match job {
+            Job::Begin(_, request, ..) => Some(request["workspaceId"].clone()),
+            _ => None,
+        });
+        begun.collect::<Vec<_>>()
+    };
+    let gone = json!({"type":"remove","workspaceId":"w"});
+    stage.hear(Update::Workspace(gone));
+    stage.early_key("enter");
+    assert!(folders().is_empty());
+    stage.key("enter");
+    assert_eq!(folders(), ["other"]);
+    // The file that goes along, once it is read.
+    let (mut stage, jobs) = Stage::alone();
+    compose(&mut stage, "hello");
+    focus(&mut stage);
+    stage.act(|app, w, cx| app.add_file(Attached::chosen("Cargo.toml".into()), w, cx));
+    stage.draw();
+    stage.poke(|app, _, cx| app.file_read(app.attachment.clone().unwrap().load(), cx));
+    stage.early_key("enter");
+    assert!(messages(&jobs).is_empty());
+    stage.key("enter");
+    assert_eq!(messages(&jobs).len(), 1);
+    // The next step of a question, where a choice is already selected.
+    for early in [true, false] {
+        let (mut stage, jobs) = Stage::alone();
+        let steps = [choices("one"), choices("two")];
+        let steps: Vec<_> = steps.iter().map(|step| step[0].clone()).collect();
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"a",
+            "agentId":"test","request":{"questions":steps}}),
+        ));
+        stage.click("answer-text");
+        stage.key("enter");
+        assert_eq!(asked(&mut stage).unwrap().0, "two");
+        if !early {
+            stage.draw();
+        }
+        stage.early_key("enter");
+        assert_eq!(answers(&jobs).is_empty(), early);
+    }
+    // The content of a request, which comes from another stream.
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"approval/request","eventId":"a",
+        "agentId":"test","request":{"callId":"c","toolName":"bash"}}),
+    ));
+    stage.click("approval");
+    let args = json!({"command":"ls"}).to_string();
+    let call = json!({"turn":90,"step":1,"callId":"c","name":"bash","arguments":args});
+    stage.hear(record(900_001, "tool/call", call));
+    stage.early_key("enter");
+    assert!(requests(&jobs).is_empty());
+    stage.key("enter");
+    assert_eq!(requests(&jobs)[0].1["outcome"]["value"], "allowed-once");
 }
 
 /// Many tools draw a progress symbol over itself, in color.
