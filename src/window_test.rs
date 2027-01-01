@@ -1417,14 +1417,24 @@ fn select(stage: &mut Stage, field: &str) {
         "ctrl-a"
     });
 }
+/// The change that was sent since the last call. Nothing sends two.
 fn saved(jobs: &Receiver<Job>) -> Option<Value> {
-    let sent = requests(jobs).into_iter();
-    sent.rev()
-        .find_map(|(method, args)| (method == "settings/mutate").then_some(args))
+    let mut sent = requests(jobs);
+    sent.retain(|(method, _)| *method == "settings/mutate");
+    assert!(sent.len() < 2, "{sent:?}");
+    sent.pop().map(|(_, args)| args)
 }
 fn save_failed(stage: &mut Stage, why: &'static str) {
     let refused = Err(anyhow::anyhow!("settings/mutate · {why}"));
     stage.tell(Update::Long("demo".into(), "settings/mutate", refused));
+}
+/// Save after someone else did, and return what was sent. Until the user saves
+/// again, [`saved`] has to find nothing.
+fn conflict(stage: &mut Stage, jobs: &Receiver<Job>) -> Value {
+    stage.click("save-form");
+    let sent = saved(jobs).unwrap();
+    save_failed(stage, "revision conflict");
+    sent
 }
 /// Text on screen in a field.
 fn shown(stage: &mut Stage, field: &str) -> String {
@@ -1480,14 +1490,13 @@ fn a_conflict_shows_the_latest_value_of_every_field() {
     let (mut stage, jobs) = Stage::alone();
     open_settings(&mut stage, settings(4, first()));
     retype(&mut stage, "field-size", "2");
-    stage.click("save-form");
-    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 4);
-    save_failed(&mut stage, "revision conflict");
+    assert_eq!(conflict(&mut stage, &jobs)["expectedRevision"], 4);
     let mut latest = first();
     latest["tags"] = json!(["a", "b"]);
     describe(&mut stage, settings(5, latest));
     assert_eq!(shown(&mut stage, "tags"), json!(["a", "b"]).pretty());
     assert_eq!(shown(&mut stage, "size"), "2", "the edit is kept");
+    assert_eq!(saved(&jobs), None, "only the user saves it");
 }
 
 /// What cannot be merged is shown, before a save replaces it.
@@ -1546,19 +1555,23 @@ fn a_change_made_elsewhere_is_shown_before_it_is_replaced() {
         let (mut stage, jobs) = Stage::alone();
         open_settings(&mut stage, settings(4, old.clone()));
         retype(&mut stage, &format!("field-{field}"), &text(&with(&mine)));
-        stage.click("save-form");
-        save_failed(&mut stage, "revision conflict");
+        let sent = conflict(&mut stage, &jobs);
+        assert_eq!(sent["expectedRevision"], 4);
         let note = format!("text 别处{note}");
         assert!(!stage.shows(&note));
         describe(&mut stage, settings(5, with(&theirs)));
         assert!(stage.shows(&note), "{note}");
+        assert_eq!(saved(&jobs), None, "only the user saves it");
+        // The user has seen it, and saves the same again.
+        let again = conflict(&mut stage, &jobs);
+        assert_eq!(again["expectedRevision"], 5);
+        assert_eq!(again["ops"], sent["ops"]);
         // It stays while both differ, also after another change elsewhere.
         let mut later = with(&theirs);
         later["size"] = json!(if field == "size" { 3 } else { 9 });
-        stage.act(|app, _, _| app.form.as_mut().unwrap().disconnected());
         describe(&mut stage, settings(6, later.clone()));
         assert!(stage.shows(&note), "{note}");
-        saved(&jobs);
+        assert_eq!(saved(&jobs), None, "only the user saves it");
         retype(&mut stage, &format!("field-{field}"), &text(&later));
         assert!(!stage.shows(&note), "both are the same now");
         // From here on, an edit is a new one.
@@ -1836,13 +1849,12 @@ fn edits_from_both_sides_are_merged() {
     open_settings(&mut stage, settings(4, value.clone()));
     let mine = json!({"a":{"url":"mine"},"b":{"url":"x"},"c":{"url":"x"}});
     retype(&mut stage, "field-servers", &mine.to_string());
-    stage.click("save-form");
-    save_failed(&mut stage, "revision conflict");
+    conflict(&mut stage, &jobs);
     value["servers"] = json!({"a":{"url":"x"},"b":{"url":"theirs"},"d":{"url":"theirs"}});
     describe(&mut stage, settings(5, value));
     let both = json!({"a":{"url":"mine"},"b":{"url":"theirs"},"d":{"url":"theirs"}});
     assert_eq!(shown(&mut stage, "servers"), both.pretty());
-    saved(&jobs);
+    assert_eq!(saved(&jobs), None);
     stage.click("save-form");
     let sent = saved(&jobs).unwrap();
     assert_eq!(sent["expectedRevision"], 5);
@@ -1859,12 +1871,11 @@ fn an_entry_added_on_both_sides_is_merged() {
     open_settings(&mut stage, settings(4, first()));
     let mine = json!({"a":{"url":"x"},"new":{"url":"mine"}});
     retype(&mut stage, "field-servers", &mine.to_string());
-    stage.click("save-form");
-    save_failed(&mut stage, "revision conflict");
+    conflict(&mut stage, &jobs);
     let mut value = first();
     value["servers"]["new"] = json!({"about":"theirs"});
     describe(&mut stage, settings(5, value));
-    saved(&jobs);
+    assert_eq!(saved(&jobs), None);
     stage.click("save-form");
     assert_eq!(
         saved(&jobs).unwrap()["ops"],
@@ -1879,8 +1890,7 @@ fn a_half_written_map_does_not_undo_changes_elsewhere() {
     let (mut stage, jobs) = Stage::alone();
     open_settings(&mut stage, settings(4, first()));
     retype(&mut stage, "field-size", "2");
-    stage.click("save-form");
-    save_failed(&mut stage, "revision conflict");
+    conflict(&mut stage, &jobs);
     let written = json!({"a":{"url":"x"},"mine":{"url":"y"}}).to_string();
     retype(
         &mut stage,
@@ -1891,13 +1901,11 @@ fn a_half_written_map_does_not_undo_changes_elsewhere() {
     value["servers"]["theirs"] = json!({"url":"z"});
     describe(&mut stage, settings(5, value.clone()));
     stage.write("}");
-    saved(&jobs);
-    stage.click("save-form");
+    assert_eq!(saved(&jobs), None);
     // The Harness refuses the old revision, and the edits are merged.
-    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 4);
-    save_failed(&mut stage, "revision conflict");
+    assert_eq!(conflict(&mut stage, &jobs)["expectedRevision"], 4);
     describe(&mut stage, settings(5, value));
-    saved(&jobs);
+    assert_eq!(saved(&jobs), None);
     stage.click("save-form");
     let sent = saved(&jobs).unwrap();
     assert_eq!(sent["expectedRevision"], 5);
