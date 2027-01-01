@@ -1,7 +1,7 @@
 //! Commands and skills, typed after a slash. A line that names a command runs
 //! it and never reaches the model.
 use super::*;
-use crate::view::*;
+use crate::{place::Place, view::*};
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 
 /// First-party commands: definition, Chinese spelling, title, description and
@@ -572,7 +572,9 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             // Without an answer, there was no dialog.
             let path = path.await.unwrap_or_else(|e| Err(e.into()));
-            let _ = view.update(cx, |this, cx| this.archive_chosen(session, sent, path, cx));
+            let place = cx.background_spawn(async move { path?.map(Place::choose).transpose() });
+            let place = place.await;
+            let _ = view.update(cx, |this, cx| this.archive_chosen(session, sent, place, cx));
         })
         .detach();
     }
@@ -582,14 +584,14 @@ impl Desktop {
         &mut self,
         session: String,
         sent: Draft,
-        path: anyhow::Result<Option<std::path::PathBuf>>,
+        place: anyhow::Result<Option<Place>>,
         cx: &mut Context<Self>,
     ) {
         let id = uuid::Uuid::new_v4().to_string();
-        let problem = match path {
+        let problem = match place {
             Ok(None) => return,
-            Ok(Some(path)) => {
-                let job = Job::Export(id.clone(), session.clone(), path);
+            Ok(Some(place)) => {
+                let job = Job::Export(id.clone(), session.clone(), place);
                 (!self.hand_over(job)).then(|| anyhow::anyhow!("未连接 Harness"))
             }
             Err(e) => Some(e),

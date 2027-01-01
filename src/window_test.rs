@@ -11,7 +11,7 @@ use crate::{
     timeline::Batch,
     trace::Entry,
 };
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
 
@@ -2703,7 +2703,8 @@ fn choose(stage: &mut Stage, session: &str, place: anyhow::Result<Option<&str>>)
         command: Some(true),
         ..Draft::default()
     };
-    let place = place.map(|place| place.map(Into::into));
+    let choose = |name| crate::place::Place::choose(std::env::temp_dir().join(name)).unwrap();
+    let place = place.map(|name| name.map(choose));
     stage.act(|app, _, cx| app.archive_chosen(session.into(), line, place, cx));
 }
 /// Start to save the log of the open session. Returns the request.
@@ -2724,6 +2725,55 @@ fn export(stage: &mut Stage, jobs: &Receiver<Job>) -> String {
     id
 }
 const EXPORTING: &str = "text 正在导出会话日志…";
+
+/// The command asks where to save the log. It is that of the session in which
+/// it was given, also when another one is open by then.
+#[test]
+fn an_export_goes_where_the_user_wants_it() {
+    // Only this context can answer the dialog.
+    let mut cx = gpui::TestAppContext::single();
+    let mut app = None;
+    let window = cx.add_window(|w, cx| {
+        gpui_component::init(cx);
+        crate::shells::bind_keys(cx);
+        let args = ["--demo", "1"].map(String::from);
+        let desktop = cx.new(|cx| Desktop::new(crate::Host::default(), &args, w, cx));
+        app = Some(desktop.clone());
+        gpui_component::Root::new(desktop, w, cx)
+    });
+    let (app, cx) = (
+        app.unwrap(),
+        &mut gpui::VisualTestContext::from_window(*window, &cx),
+    );
+    let (jobs, requests) = std::sync::mpsc::channel();
+    let list = json!([{"name":"export","definitionId":"@deepseek-ai/dsh-session-log-export"}]);
+    app.update_in(cx, |app, w, cx| {
+        app.demo = false;
+        app.workspace_ready = true;
+        app.client = "window".into();
+        app.jobs = Some(jobs);
+        app.apply(Update::Response("commands/list", 0, Ok(list)), w, cx);
+        let composer = app.composer.clone();
+        composer.update(cx, |input, cx| input.set_value("/export", w, cx));
+        app.send(w, cx);
+    });
+    assert!(cx.did_prompt_for_new_path());
+    app.update_in(cx, |app, w, cx| app.select("other".into(), w, cx));
+    let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("log.zip");
+    cx.simulate_new_path_selection(|_| Some(file.clone()));
+    cx.run_until_parked();
+    let mut exports = requests.try_iter().filter_map(|job| match job {
+        Job::Export(_, session, place) => Some((session, place)),
+        _ => None,
+    });
+    let (session, place) = exports.next().expect("nothing was asked for");
+    assert!(session == "test" && exports.next().is_none());
+    place.save(&mut &b"log"[..]).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"log");
+    std::fs::remove_dir_all(folder).unwrap();
+}
 
 /// The user goes on while the log is saved. If that fails, the line and the
 /// reason are in the session that it was for.

@@ -28,6 +28,10 @@ alacritty_terminal = "0.26"
 similar = "2.7"
 jiff = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Files in a folder that stays the same one. GPUI uses the same crate.
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
 # Draw real windows without a display in tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }

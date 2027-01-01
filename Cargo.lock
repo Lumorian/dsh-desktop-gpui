@@ -1483,6 +1483,7 @@ dependencies = [
  "jiff 1.1.1",
  "pulldown-cmark",
  "reqwest 0.13.5",
+ "rustix",
  "serde_json",
  "similar",
  "syntect",

@@ -3,6 +3,7 @@
 use crate::{
     calls::Picture,
     pictures::{Attached, PIXELS, Preview},
+    place::Place,
     timeline::{Batch, PAGE, Page, Timeline, s},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -382,7 +383,7 @@ impl Api {
         Ok(json!({"type":"file","receiptId":receipt}))
     }
     /// Save the archive that dsh web offers as a download.
-    fn export(&self, session: &str, path: &Path) -> Result<Value> {
+    fn export(&self, session: &str, place: &Place) -> Result<Value> {
         let mut url = Url::parse(&format!("{}/api/session.export", self.origin))?;
         url.query_pairs_mut().append_pair("sessionId", session);
         let mut reply = self
@@ -393,20 +394,8 @@ impl Api {
             .timeout(LONG)
             .send()?
             .error_for_status()?;
-        // An interrupted download must not look like a complete archive. The
-        // name is new, because the folder belongs to the user.
-        let part = path.with_file_name(format!(".dsh-export-{}.part", Uuid::new_v4()));
-        let mut file = create_private(&part)?;
-        let saved = (|| -> Result<u64> {
-            let bytes = std::io::copy(&mut reply, &mut file)?;
-            file.sync_all()?;
-            std::fs::rename(&part, path)?;
-            Ok(bytes)
-        })();
-        if saved.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        Ok(json!({"path":path.to_string_lossy(),"bytes":saved?}))
+        let bytes = place.save(&mut reply)?;
+        Ok(json!({"path":place.path.to_string_lossy(),"bytes":bytes}))
     }
     /// Open the authenticated mux. `None` means the caller was cancelled.
     pub(crate) fn socket(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
@@ -747,17 +736,9 @@ pub enum Job {
     /// belongs to: subject, method, arguments and the file it sends. It holds
     /// back nothing else.
     Long(String, &'static str, Value, Option<Attached>),
-    /// Save the log of a session under a path. Like a [`Job::Long`], but the
-    /// reply is a file.
-    Export(String, String, PathBuf),
-}
-/// A new file that nobody else can read, like the session that it is for.
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
+    /// Save the log of a session where the user wants it. Like a
+    /// [`Job::Long`], but the reply is a file.
+    Export(String, String, Place),
 }
 /// Drop secret fields. The Harness already redacts them, but the client must
 /// not depend on that before it draws or logs a value.
@@ -882,8 +863,8 @@ fn execute(api: &Api, job: Job) -> Update {
             }
             Update::Long(subject, method, result)
         }
-        Job::Export(subject, session, path) => {
-            let result = api.export(&session, &path);
+        Job::Export(subject, session, place) => {
+            let result = api.export(&session, &place);
             Update::Long(subject, "session.export", result)
         }
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
@@ -1184,9 +1165,10 @@ mod tests {
         let other = ("log.zip.part".to_owned(), "of the user".to_owned());
         std::fs::write(folder.0.join(&other.0), &other.1).unwrap();
         let target = folder.0.join("log.zip");
-        assert!(api.export("cut", &target).is_err());
+        let place = Place::choose(target.clone()).unwrap();
+        assert!(api.export("cut", &place).is_err());
         assert_eq!(folder.files(), std::slice::from_ref(&other));
-        api.export("whole", &target).unwrap();
+        api.export("whole", &place).unwrap();
         assert_eq!(folder.files(), [("log.zip".into(), "full".into()), other]);
         #[cfg(unix)]
         {
@@ -1195,25 +1177,21 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
     }
-    /// A session can hold anything that its tools have read.
+    /// The log can take a while. What it may replace is settled before.
     #[test]
-    fn an_export_is_a_new_and_private_file() {
+    fn an_export_knows_what_it_was_chosen_to_replace() {
         let folder = Folder::new();
-        let path = folder.0.join("part");
-        std::fs::write(&path, "of the user").unwrap();
-        assert!(create_private(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "of the user");
-        std::fs::remove_file(&path).unwrap();
-        let file = create_private(&path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = file.metadata().unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        drop(file);
+        let target = folder.0.join("log.zip");
+        let place = Place::choose(target.clone()).unwrap();
+        let api = serve(move |_, _, stream| {
+            std::fs::write(&target, "of the user").unwrap();
+            let _ = stream.write_all(format!("{}full", head(4)).as_bytes());
+        });
+        assert!(api.export("a", &place).is_err());
+        assert_eq!(folder.files(), [("log.zip".into(), "of the user".into())]);
     }
-    /// Two exports to one name do not mix.
+    /// Two exports to one name do not mix. The first one stays, because
+    /// nobody has agreed to lose it.
     #[test]
     fn exports_to_the_same_name_stay_whole() {
         let (go, wait) = mpsc::channel::<()>();
@@ -1229,10 +1207,11 @@ mod tests {
             }
         });
         let folder = Folder::new();
-        let target = folder.0.join("log.zip");
+        let place = || Place::choose(folder.0.join("log.zip")).unwrap();
+        let (first, second) = (place(), place());
         let slow = thread::spawn({
-            let (api, target) = (api.clone(), target.clone());
-            move || api.export("slow", &target)
+            let api = api.clone();
+            move || api.export("slow", &first)
         });
         let started = std::time::Instant::now();
         while !folder.files().iter().any(|(_, text)| text == "AAAA") {
@@ -1243,11 +1222,10 @@ mod tests {
             assert!(waited < Duration::from_secs(20), "{:?}", folder.files());
             thread::sleep(Duration::from_millis(2));
         }
-        api.export("quick", &target).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "BBBBBBBB");
+        api.export("quick", &second).unwrap();
         go.send(()).unwrap();
-        slow.join().unwrap().unwrap();
-        assert_eq!(folder.files(), [("log.zip".into(), "AAAAAAAA".into())]);
+        assert!(slow.join().unwrap().is_err());
+        assert_eq!(folder.files(), [("log.zip".into(), "BBBBBBBB".into())]);
     }
     /// A Harness that takes everything, and what it was asked for.
     fn recorder() -> (Api, mpsc::Receiver<(String, Value)>) {

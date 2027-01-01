@@ -14,6 +14,7 @@ mod ledger;
 mod markdown;
 mod perf;
 mod pictures;
+mod place;
 #[cfg(test)]
 mod screens;
 mod scroll;

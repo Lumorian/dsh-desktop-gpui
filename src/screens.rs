@@ -618,7 +618,8 @@ mod tests {
         let archive = folder().join("log.zip");
         stage.act(|app, _, cx| {
             let (session, line) = (app.session.clone(), Default::default());
-            app.archive_chosen(session, line, Ok(Some(archive.clone())), cx);
+            let place = crate::place::Place::choose(archive.clone());
+            app.archive_chosen(session, line, place.map(Some), cx);
         });
         stage.until("the archive", |app| {
             app.slash.saved.contains_key(&app.session)
