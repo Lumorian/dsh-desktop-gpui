@@ -12,8 +12,8 @@ use std::{collections::HashSet, time::Instant};
 /// Pause before a subscription that broke off is started again.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
 
-/// How long an approval waits for its call. It comes from another stream, and
-/// can be on a page of the history that is not loaded.
+/// How long an approval waits for its call before it says so. The call comes
+/// from another stream, and can be on a page of the history that is not loaded.
 const READING: Duration = Duration::from_secs(3);
 
 /// What an approval shows of its call. A call can hold a whole file, so it is
@@ -1022,14 +1022,20 @@ impl Desktop {
             .unwrap_or_else(|| format!("工具 {} 请求越权执行", s(&request["toolName"])));
         let call = self.timeline.calls.get(s(&request["callId"])).cloned();
         // The record of the approval alone does not tell what is called.
-        let call = call.filter(|call| !call.raw.is_empty());
+        let call = call.filter(|call| call.known);
         let ready = self.desk.request.take();
-        let ready = ready.filter(|ready| ready.event == id).or_else(|| {
-            let call = call.clone()?;
-            Some(Request {
-                event: id.clone(),
-                tool: format!("{} · {}", call.verb().1, call.subject()),
-                lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
+        let ready = ready.filter(|ready| ready.event == id);
+        let ready = call.clone().map(|call| {
+            ready.unwrap_or_else(|| {
+                let subject = match call.raw.trim() {
+                    "" | "{}" | "null" => "没有参数".into(),
+                    _ => call.subject(),
+                };
+                Request {
+                    event: id.clone(),
+                    tool: format!("{} · {subject}", call.verb().1),
+                    lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
+                }
             })
         });
         self.desk.request.clone_from(&ready);
@@ -1050,10 +1056,15 @@ impl Desktop {
             self.desk.unread = Some((id.clone(), false, timer));
         }
         let late = matches!(self.desk.unread, Some((_, true, _)));
-        // Nobody can agree to what is not on screen yet.
+        // Nobody can agree to what is not on screen yet, however long it takes.
         let waiting = match &ready {
             Some(ready) => !ready.lines.is_ready(),
-            None => unread && !late,
+            None => unread,
+        };
+        let keys = if waiting {
+            "选中卡片后可按 Esc 拒绝"
+        } else {
+            "选中卡片后可按 Enter 允许、Esc 拒绝"
         };
         let (tool, sheet) = ready
             .map(|ready| (ready.tool, ready.lines.get().cloned()))
@@ -1106,17 +1117,18 @@ impl Desktop {
                             .child(title),
                     )
                     .children(tool.map(|tool| text(tool).text_xs().text_color(rgb(MUTED))))
-                    .when(waiting, |x| {
+                    .when(waiting && !late, |x| {
                         x.child(small("正在整理内容…").mark("laying-out"))
                     })
                     .when(late, |x| {
-                        let text = "没有读到这次调用的内容，可以在网页中查看。";
+                        let text = "没有读到这次调用的内容，暂时不能允许。";
                         x.child(small(text).text_color(rgb(ORANGE)).mark("unread-call"))
                     })
-                    .children(sheet.map(|sheet| {
+                    .children(sheet.filter(|sheet| !sheet.lines.is_empty()).map(|sheet| {
                         let width = chat::digits(&sheet);
                         div()
                             .id("approval-lines")
+                            .mark("approval-lines")
                             .max_h(px(220.))
                             .overflow_scroll()
                             .rounded(px(8.))
@@ -1154,11 +1166,26 @@ impl Desktop {
                             })),
                     )
             }))
+            .when(late, |x| {
+                x.child(
+                    row().px_5().child(
+                        button("request-web", "external-link", "打开网页")
+                            .mark("request-web")
+                            .text_xs()
+                            .h(px(24.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.url.is_empty() {
+                                    cx.open_url(&this.url);
+                                }
+                            })),
+                    ),
+                )
+            })
             .child(
                 row()
                     .px_4()
                     .py_3()
-                    .child(small("选中卡片后可按 Enter 允许、Esc 拒绝").flex_1())
+                    .child(small(keys).flex_1().mark(keys))
                     .child(light("deny", "拒绝").mark("deny").when(!busy, |x| {
                         x.on_click(cx.listener(move |this, _, _, cx| {
                             this.decide_approval(&reject, false, cx)
@@ -1269,51 +1296,105 @@ mod tests {
         stage.click("allow");
         assert_eq!(sent(&jobs), ["allowed-once"]);
     }
+    const DENY: &str = "选中卡片后可按 Esc 拒绝";
+    const BOTH: &str = "选中卡片后可按 Enter 允许、Esc 拒绝";
     /// The call comes from another stream. Without it, nobody knows what is
-    /// allowed. It may also never come.
+    /// allowed, however long it takes.
     #[test]
     fn an_approval_waits_for_its_call() {
         let (mut stage, jobs) = Stage::alone();
-        let args = json!({"file_path":"a.toml","content":"x = 2"});
+        let args = json!({"file_path":"a.toml","content":"x = 2"}).to_string();
+        let call = json!({"callId":"c","name":"write","arguments":args});
+        let arrives = |stage: &mut Stage| {
+            let mut update = record(900_001, "tool/call", call.clone());
+            if let Update::Event(epoch, ..) = &mut update {
+                *epoch = stage.act(|app, _, _| app.epoch);
+            }
+            stage.tell(update);
+        };
         // This one names the call, and not what it does.
         let asked = json!({"callId":"c","toolName":"write","reason":"?"});
         stage.tell(record(900_000, "approval/asked", asked));
         stage.tell(approval("a"));
-        for known in [true, false] {
-            assert!(stage.shows("laying-out") && !stage.shows("full-request"));
+        let blocked = |stage: &mut Stage, hint: &str| {
+            for name in ["laying-out", "unread-call", "request-web"] {
+                let late = name != "laying-out";
+                assert_eq!(stage.shows(name), late == (hint == "unread-call"), "{name}");
+            }
+            assert!(stage.shows(DENY) && !stage.shows(BOTH));
+            assert!(!stage.shows("full-request"));
             stage.click("approval");
             stage.key("enter");
             stage.click("allow");
             assert!(sent(&jobs).is_empty(), "nobody has seen it");
-            if known {
-                stage.call("write", args.clone(), None);
-                assert!(stage.shows("full-request"));
-            } else {
-                stage.cx.advance_clock(super::READING);
-                stage.act(|_, _, _| ());
-                assert!(stage.shows("unread-call"));
+        };
+        let wait = |stage: &mut Stage| {
+            stage.cx.advance_clock(super::READING);
+            stage.act(|_, _, _| ());
+        };
+        let again = |stage: &mut Stage| {
+            for session in ["other", "test"] {
+                stage.act(|app, w, cx| app.select(session.into(), w, cx));
             }
-            assert!(!stage.shows("laying-out"));
-            stage.click("allow");
+        };
+        for (next, late) in [("b", false), ("c", true)] {
+            blocked(&mut stage, "laying-out");
+            if late {
+                wait(&mut stage);
+                blocked(&mut stage, "unread-call");
+            }
+            arrives(&mut stage);
+            assert!(stage.shows("full-request") && stage.shows("approval-lines"));
+            assert!(!stage.shows("laying-out") && !stage.shows("unread-call"));
+            assert!(stage.shows(BOTH) && !stage.shows(DENY));
+            // The same one, while its history is read again.
+            again(&mut stage);
+            blocked(&mut stage, "laying-out");
+            arrives(&mut stage);
+            if late {
+                stage.key("enter");
+            } else {
+                stage.click("allow");
+            }
             assert_eq!(sent(&jobs), ["allowed-once"]);
-            // In another session, this starts over.
-            stage.act(|app, w, cx| {
-                app.approvals.items.clear();
-                app.select("other".into(), w, cx);
-                app.select("test".into(), w, cx);
-            });
-            stage.tell(approval(if known { "b" } else { "c" }));
+            stage.act(|app, _, _| app.approvals.items.clear());
+            again(&mut stage);
+            stage.tell(approval(next));
         }
-        // So does the same one, when its history is read again.
-        stage.cx.advance_clock(super::READING);
-        stage.act(|_, _, _| ());
-        assert!(stage.shows("unread-call"));
-        for session in ["other", "test"] {
-            stage.act(|app, w, cx| app.select(session.into(), w, cx));
-        }
-        assert!(stage.shows("laying-out") && !stage.shows("unread-call"));
+        // It can be refused at any time.
+        wait(&mut stage);
         stage.click("deny");
         assert_eq!(sent(&jobs), ["rejected"]);
+        stage.act(|app, _, _| app.approvals.items.clear());
+        stage.tell(approval("d"));
+        wait(&mut stage);
+        blocked(&mut stage, "unread-call");
+        stage.key("escape");
+        assert_eq!(sent(&jobs), ["rejected"]);
+    }
+    /// Some models write nothing at all for a tool that takes nothing. The
+    /// reply of the model has the call before it starts.
+    #[test]
+    fn a_call_without_arguments_can_be_allowed() {
+        let started = |args: &str| {
+            let call = json!({"callId":"c","name":"refresh","arguments":args});
+            record(900_001, "tool/call", call)
+        };
+        let written = |args: &str| {
+            let call = json!({"type":"tool-call","id":"c","name":"refresh","arguments":args});
+            let message = json!({"id":"m","content":[call]});
+            let data = json!({"turn":90,"step":1,"message":message});
+            record(900_001, "assistant/message", data)
+        };
+        for update in [started(""), started("{}"), written(""), written("{}")] {
+            let (mut stage, jobs) = Stage::alone();
+            stage.tell(update);
+            stage.tell(approval("a"));
+            assert!(stage.shows("text refresh · 没有参数"));
+            assert!(!stage.shows("laying-out") && !stage.shows("approval-lines"));
+            stage.click("allow");
+            assert_eq!(sent(&jobs), ["allowed-once"]);
+        }
     }
     /// The same for a plan, which can hold long code as well.
     #[test]

@@ -44,6 +44,9 @@ pub struct Call {
     pub name: String,
     /// Arguments exactly as the model wrote them.
     pub raw: Arc<str>,
+    /// Whether the call itself was read. Other records name it, but not what
+    /// it does. Its arguments can be empty.
+    pub known: bool,
     /// Short description of what the call works on.
     pub target: String,
     pub parent: Option<Arc<str>>,
@@ -126,10 +129,18 @@ impl Call {
             id: id.into(),
             name: name.into(),
             raw: raw.into(),
+            known: true,
             target: target(name, raw),
             turn,
             step,
             ..Self::default()
+        }
+    }
+    /// What a record knows that only names the call.
+    fn named(id: &str, name: &str, turn: u64, step: u64) -> Self {
+        Self {
+            known: false,
+            ..Self::new(id, name, "", turn, step)
         }
     }
     fn settle(&mut self, data: &Value, content: &Value, failed: bool, time: Option<u64>) {
@@ -173,7 +184,7 @@ impl Call {
                 let id = message["toolCallId"]
                     .as_str()
                     .or_else(|| message["source"]["callId"].as_str())?;
-                let mut call = Self::new(id, "", "", turn, step);
+                let mut call = Self::named(id, "", turn, step);
                 call.settle(d, &message["content"], message["isError"] == true, time);
                 Some(call)
             }
@@ -194,7 +205,7 @@ impl Call {
                 Some(call)
             }
             "approval/asked" => {
-                let mut call = Self::new(d["callId"].as_str()?, s(&d["toolName"]), "", turn, step);
+                let mut call = Self::named(d["callId"].as_str()?, s(&d["toolName"]), turn, step);
                 call.reason = s(&d["reason"]).into();
                 call.decision = "asked".into();
                 Some(call)
@@ -209,6 +220,7 @@ impl Call {
         if self.raw.is_empty() {
             self.raw = other.raw;
         }
+        self.known |= other.known;
         if self.target.is_empty() {
             self.target = target(&self.name, &self.raw);
         }
@@ -351,7 +363,7 @@ impl Calls {
     }
     fn decide(&mut self, question: &str) -> Option<Arc<str>> {
         let id = self.asked.get(question)?.clone();
-        let mut call = Call::new(&id, "", "", 0, 0);
+        let mut call = Call::named(&id, "", 0, 0);
         call.decision = self.decided.remove(question)?;
         self.asked.remove(question);
         self.merge(call);
