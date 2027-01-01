@@ -234,11 +234,11 @@ fn code_rows(code: &Code, cx: &App) -> Div {
         });
         // Split rows end with the newline that starts the next one.
         let text = code.text.strip_suffix('\n').unwrap_or(&code.text);
+        let text = SharedString::from(text.to_owned());
         let end = text.len();
         let highlights = highlights.map(|(range, style)| (range.start..range.end.min(end), style));
-        col()
-            .px_4()
-            .child(styled(text.to_owned().into(), highlights))
+        let body = col().px_4().mark(text.clone());
+        body.child(styled(text, highlights))
     };
     body.w_full()
         .bg(rgb(PAPER))

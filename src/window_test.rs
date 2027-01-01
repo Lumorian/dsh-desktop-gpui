@@ -820,18 +820,19 @@ fn a_button_sends_the_decision_that_it_names() {
 /// A plan is shown in full, whatever its code blocks are called.
 #[test]
 fn a_plan_hides_no_block() {
-    let height = |language: &str| {
-        let (mut stage, _jobs) = Stage::alone();
-        let plan = format!("步骤\n\n```{language}\nrm -r data\n```\n");
-        stage.tell(Update::Interaction(
-            json!({"type":"waterfall","event":"user-questions/request","eventId":"e","agentId":"test",
-            "request":{"questions":[{"id":"q","question":"?","detail":plan,
-                "intent":{"kind":"plan-review","approve":"ok"},"options":[{"label":"ok"}]}],
-                "wait":{"callId":"c"}}}),
-        ));
-        stage.size("plan-body").height
-    };
-    assert_eq!(height("action-card"), height("json"));
+    for language in ["action-card", "json"] {
+        let (mut stage, jobs) = Stage::alone();
+        let command = "cd /srv/data\nrm -r old && echo done";
+        let plan = format!("步骤\n\n```{language}\n{command}\n```\n");
+        stage.tell(decision(json!({"id":"q","question":"?","detail":plan,
+            "intent":{"kind":"plan-review","approve":"ok"},"options":[{"label":"ok"}]})));
+        let (body, shown) = (stage.place("plan-body"), stage.place(command));
+        let inside = body.contains(&shown.origin) && body.contains(&shown.bottom_right());
+        assert!(inside, "{language}: {shown:?} in {body:?}");
+        assert!(shown.size.height >= gpui::px(2. * crate::chat::LINE));
+        stage.click("text 同意执行");
+        assert_eq!(requests(&jobs), [("$events/result", decided("ok"))]);
+    }
 }
 
 fn plugins(stage: &mut Stage, reply: (&str, &'static str, Value)) {
