@@ -1,0 +1,733 @@
+//! Commands and skills, typed after a slash. A line that names a command runs
+//! it and never reaches the model.
+use super::*;
+use crate::view::*;
+use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+
+/// First-party commands: definition, Chinese spelling, title, description and
+/// icon, in the order in which dsh web lists them.
+const KNOWN: [(&str, &str, &str, &str, &str); 6] = [
+    (
+        "command-goal",
+        "目标",
+        "目标",
+        "设置或查看长期任务目标",
+        "goal",
+    ),
+    (
+        "plan-mode",
+        "计划",
+        "计划",
+        "进入或退出计划模式",
+        "list-todo",
+    ),
+    (
+        "command-feedback",
+        "反馈",
+        "反馈",
+        "发送关于当前会话的反馈",
+        "message-square",
+    ),
+    (
+        "command-compact",
+        "压缩",
+        "压缩",
+        "压缩以上对话内容",
+        "fold-vertical",
+    ),
+    (
+        "permission-presets",
+        "权限",
+        "权限",
+        "切换访问模式（沙箱与审批策略）",
+        "shield",
+    ),
+    (
+        "session-log-export",
+        "导出",
+        "下载日志",
+        "将当前会话内容导出为 ZIP",
+        "download",
+    ),
+];
+fn known(command: &Value) -> Option<usize> {
+    let id = s(&command["definitionId"]).strip_prefix("@deepseek-ai/dsh-")?;
+    KNOWN.iter().position(|(known, ..)| *known == id)
+}
+/// A command by its name, or a first-party one by its Chinese spelling.
+fn find<'a>(commands: &'a [Value], name: &str) -> Option<&'a Value> {
+    let alias = |command: &&Value| known(command).is_some_and(|at| KNOWN[at].1 == name);
+    commands
+        .iter()
+        .find(|command| command["name"] == name)
+        .or_else(|| commands.iter().find(alias))
+}
+/// The name after a leading slash, and what follows it.
+fn split(text: &str) -> Option<(&str, &str)> {
+    let line = text.trim().strip_prefix('/')?;
+    Some(line.split_at(line.find(char::is_whitespace).unwrap_or(line.len())))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Route {
+    /// Ordinary text, or a skill. Both go to the model.
+    Message,
+    Run {
+        line: String,
+        /// The command reads its line, which may have to be corrected.
+        input: bool,
+    },
+    /// Commands that a web page completes, and this window as well.
+    Export,
+    Access,
+    Refused(String),
+}
+/// What sending this text means. Follows the rules of dsh web, so that a line
+/// means the same in both.
+pub fn route(commands: &[Value], text: &str, file: bool) -> Route {
+    let Some((name, args)) = split(text) else {
+        return Route::Message;
+    };
+    let Some(command) = find(commands, name) else {
+        return Route::Message;
+    };
+    let input = command["input"].is_object();
+    let bare = args.trim().is_empty();
+    if !input && !bare {
+        return Route::Message;
+    }
+    if file && command["input"]["attachments"] != true {
+        return Route::Refused(format!("/{name} 不接受附件，请先移除附件"));
+    }
+    match known(command).map(|at| KNOWN[at].0) {
+        Some("session-log-export") => Route::Export,
+        Some("permission-presets") if bare => Route::Access,
+        _ => Route::Run {
+            line: format!("/{}{args}", s(&command["name"])),
+            input,
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    title: String,
+    text: String,
+    icon: &'static str,
+    skill: bool,
+    /// Picking it leaves room for what the command reads.
+    input: bool,
+}
+/// Entries for the text after the slash, commands before skills.
+pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> {
+    let query = query.to_lowercase();
+    let mut found = Vec::new();
+    for (at, command) in commands.iter().enumerate() {
+        let name = s(&command["name"]);
+        let face = known(command).map(|at| (at, KNOWN[at]));
+        let alias = face.map_or("", |(_, face)| face.1);
+        let title = face.map_or("", |(_, face)| face.2);
+        let rank = if name.starts_with(&query) || alias.starts_with(&query) {
+            0
+        } else if name.contains(&query) || title.contains(&query) {
+            1
+        } else {
+            continue;
+        };
+        let entry = Entry {
+            name: name.into(),
+            title: title.into(),
+            text: face
+                .map_or(s(&command["description"]), |(_, face)| face.3)
+                .into(),
+            icon: face.map_or("terminal", |(_, face)| face.4),
+            skill: false,
+            input: command["input"].is_object(),
+        };
+        // Plugins follow the first-party commands in catalog order.
+        found.push((rank, face.map_or(KNOWN.len() + at, |(at, _)| at), entry));
+    }
+    let base = KNOWN.len() + commands.len();
+    for (at, skill) in skills.iter().enumerate() {
+        let name = s(&skill["name"]);
+        // A command shadows a skill of the same name.
+        if !name.to_lowercase().contains(&query) || find(commands, name).is_some() {
+            continue;
+        }
+        let private = if skill["modelInvocable"] == false {
+            "仅用户 · "
+        } else {
+            ""
+        };
+        let entry = Entry {
+            name: name.into(),
+            title: String::new(),
+            text: format!("{private}{}", s(&skill["description"])),
+            icon: "sparkles",
+            skill: true,
+            input: true,
+        };
+        found.push((2, base + at, entry));
+    }
+    found.sort_by_key(|(rank, order, _)| (*rank, *order));
+    found.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// A command that was sent. A session can run several at a time.
+struct Sent {
+    session: String,
+    /// Stays in the composer until the outcome is known. `None` for a command
+    /// that reads nothing.
+    line: Option<String>,
+    file: Option<uuid::Uuid>,
+}
+
+#[derive(Default)]
+pub struct Slash {
+    /// Commands of the open session. `None` until they are known.
+    commands: Option<Vec<Value>>,
+    skills: Vec<Value>,
+    loading: bool,
+    /// The commands changed after the request that is still running.
+    outdated: bool,
+    selected: usize,
+    /// The user closed the menu of the name being typed.
+    closed: bool,
+    /// Text that is sent once the commands are known. Until then it is not
+    /// certain that it is a message.
+    waiting: Option<String>,
+    /// Commands that have not finished, by the id of their request.
+    running: HashMap<String, Sent>,
+    pub notice: String,
+    scroll: ScrollHandle,
+}
+impl Slash {
+    /// Another session has other commands. What runs keeps running.
+    pub fn reset(&mut self) {
+        *self = Self {
+            running: std::mem::take(&mut self.running),
+            ..Self::default()
+        };
+    }
+    /// Returns whether the outcome of a line is unknown.
+    pub fn disconnected(&mut self, session: &str) -> bool {
+        let unknown = self.held(session);
+        *self = Self::default();
+        unknown
+    }
+    pub fn busy(&self, session: &str) -> bool {
+        self.routing() || self.held(session)
+    }
+    /// A line was sent, but it is not certain yet where it goes.
+    pub fn routing(&self) -> bool {
+        self.waiting.is_some()
+    }
+    fn held(&self, session: &str) -> bool {
+        let mut running = self.running.values();
+        running.any(|sent| sent.session == session && sent.line.is_some())
+    }
+}
+
+impl Desktop {
+    /// Commands follow plugins and the preset of a session.
+    pub fn commands_changed(&mut self, cx: &App) {
+        self.slash.commands = None;
+        self.slash.outdated = self.slash.loading;
+        if self.composer.read(cx).value().starts_with('/') {
+            self.load_commands();
+        }
+    }
+    fn load_commands(&mut self) {
+        if self.slash.loading || self.session.is_empty() {
+            return;
+        }
+        self.slash.loading = true;
+        self.call("commands/list", json!({"agentId":self.session}));
+        self.call("skills/list", json!({"request":{"sessionId":self.session}}));
+    }
+    pub fn commands_loaded(
+        &mut self,
+        result: anyhow::Result<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash.loading = false;
+        if std::mem::take(&mut self.slash.outdated) {
+            self.load_commands();
+            return;
+        }
+        let waiting = self.slash.waiting.take();
+        match result {
+            Ok(list) => {
+                self.slash.commands = Some(list.as_array().cloned().unwrap_or_default());
+                if let Some(text) = waiting {
+                    self.submit(text, w, cx);
+                }
+            }
+            Err(e) => {
+                // The composer may hold something else by now.
+                if let Some(text) = waiting {
+                    let text: String = text.trim().chars().take(500).collect();
+                    self.error = format!("无法读取指令列表，「{text}」未发送，请重试 · {e}");
+                }
+            }
+        }
+    }
+    pub fn skills_loaded(&mut self, result: anyhow::Result<Value>) {
+        if let Ok(list) = result {
+            self.slash.skills = list["skills"].as_array().cloned().unwrap_or_default();
+        }
+    }
+    pub fn slash_typed(&mut self, cx: &App) {
+        self.slash.notice.clear();
+        self.slash.selected = 0;
+        self.slash.scroll = ScrollHandle::new();
+        let text = self.composer.read(cx).value();
+        if !text.starts_with('/') {
+            self.slash.closed = false;
+        } else if self.slash.commands.is_none() {
+            self.load_commands();
+        }
+    }
+    /// Entries of the open menu, or none when it is closed.
+    fn slash_entries(&self, w: &Window, cx: &App) -> Vec<Entry> {
+        let text = self.composer.read(cx).value();
+        let Some(query) = text.strip_prefix('/') else {
+            return Vec::new();
+        };
+        let Some(commands) = &self.slash.commands else {
+            return Vec::new();
+        };
+        if self.slash.closed
+            || self.session.is_empty()
+            || self.blocked()
+            || query.contains(char::is_whitespace)
+            || !self.composer.focus_handle(cx).is_focused(w)
+        {
+            return Vec::new();
+        }
+        matches(commands, &self.slash.skills, query)
+    }
+    /// Surrounds the composer. An open menu takes the keys that would move the
+    /// caret or send the message.
+    pub fn slash_frame(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .relative()
+            .capture_action(cx.listener(|this, _: &MoveUp, w, cx| this.slash_move(-1, w, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, w, cx| this.slash_move(1, w, cx)))
+            .capture_action(cx.listener(|this, _: &Escape, w, cx| this.slash_close(w, cx)))
+            .capture_action(cx.listener(|this, _: &IndentInline, w, cx| {
+                this.slash_pick(false, w, cx);
+            }))
+            .capture_action(cx.listener(|this, key: &Enter, w, cx| {
+                if !key.shift && !key.secondary {
+                    this.slash_pick(true, w, cx);
+                }
+            }))
+            .children(self.slash_menu(w, cx))
+    }
+    fn slash_move(&mut self, by: isize, w: &Window, cx: &mut Context<Self>) {
+        let count = self.slash_entries(w, cx).len() as isize;
+        if count == 0 {
+            return;
+        }
+        let next = (self.slash.selected as isize + by).rem_euclid(count) as usize;
+        self.slash.selected = next;
+        self.slash.scroll.scroll_to_item(next);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn slash_close(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if !self.slash_entries(w, cx).is_empty() {
+            self.slash.closed = true;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+    /// Enter runs a command that reads nothing, Tab only completes its name.
+    fn slash_pick(&mut self, run: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.slash_entries(w, cx);
+        if let Some(entry) = entries.get(self.slash.selected).cloned() {
+            cx.stop_propagation();
+            self.slash_take(entry, run, w, cx);
+        }
+    }
+    fn slash_take(&mut self, entry: Entry, run: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let run = run && !entry.input;
+        let text = format!("/{}{}", entry.name, if run { "" } else { " " });
+        self.composer.update(cx, |input, cx| {
+            // Inserting leaves the caret behind the text.
+            input.set_value("", w, cx);
+            input.insert(text.clone(), w, cx);
+            input.focus(w, cx);
+        });
+        if run {
+            self.submit(text, w, cx);
+        }
+        cx.notify();
+    }
+    /// Send a message, or run the command it names.
+    pub fn submit(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        if !text.trim_start().starts_with('/') {
+            self.prompt(text);
+            return;
+        }
+        let Some(commands) = &self.slash.commands else {
+            self.slash.waiting = Some(text);
+            self.load_commands();
+            return;
+        };
+        let file = self.attachments.contains_key(&self.session);
+        match route(commands, &text, file) {
+            Route::Message => self.prompt(text),
+            Route::Refused(reason) => self.error = reason,
+            Route::Access => {
+                self.clear_draft(&text, w, cx);
+                self.panel(Panel::Permissions, cx);
+            }
+            Route::Export => {
+                self.clear_draft(&text, w, cx);
+                self.pick_archive(cx);
+            }
+            Route::Run { line, input } => {
+                if !self.execute(&line, input.then(|| text.clone())) {
+                    self.offline("指令未发送，已保留草稿".into());
+                } else if !input {
+                    self.clear_draft(&text, w, cx);
+                }
+                self.wheel.clear();
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+        }
+    }
+    /// `draft` stays in the composer and holds it until the command ended.
+    fn execute(&mut self, line: &str, draft: Option<String>) -> bool {
+        let id = uuid::Uuid::new_v4().to_string();
+        let args = json!({"agentId":self.session,"line":line,"submittedAttachments":[]});
+        let file = self
+            .attachments
+            .get(&self.session)
+            .filter(|_| draft.as_ref().is_some_and(|draft| !draft.is_empty()));
+        let sent = Sent {
+            session: self.session.clone(),
+            line: draft,
+            file: file.map(|file| file.id),
+        };
+        let path = file.map(|file| file.path.clone());
+        let started = self.start(id.clone(), "commands/execute", args, path);
+        if started {
+            self.slash.running.insert(id, sent);
+        }
+        started
+    }
+    /// Send a request whose reply comes back with `subject`.
+    pub fn start(
+        &self,
+        subject: String,
+        method: &'static str,
+        args: Value,
+        file: Option<std::path::PathBuf>,
+    ) -> bool {
+        let job = Job::Long(subject, method, args, file);
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+    /// Empty the composer, unless it holds something else than what was sent.
+    fn clear_draft(&mut self, sent: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let same = self.composer.read(cx).value().as_ref() == sent;
+        if same {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+        }
+        same
+    }
+    /// The conversation shows what a command did. Here only its line is kept
+    /// or cleared.
+    pub fn command_done(
+        &mut self,
+        id: &str,
+        result: anyhow::Result<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sent) = self.slash.running.remove(id) else {
+            return;
+        };
+        let problem = match &result {
+            Err(e) => Some(format!("无法确认指令结果，请查看会话记录 · {e}")),
+            Ok(done) if done.is_null() => Some("当前会话没有这条指令".into()),
+            // The attachment is only used up by a command that worked.
+            Ok(done) if sent.file.is_some() && done["result"]["kind"] == "error" => {
+                Some(s(&done["result"]["text"]).to_owned())
+            }
+            Ok(_) => None,
+        };
+        let session = &sent.session;
+        let open = *session == self.session;
+        if let Some(problem) = problem {
+            if open {
+                self.error = problem;
+            }
+            return;
+        }
+        // Another file may have been attached since.
+        let attached = self.attachments.get(session).map(|file| file.id);
+        if sent.file.is_some() && attached == sent.file {
+            self.detach(session, w, cx);
+        }
+        if let Some(line) = sent.line {
+            let cleared = open && self.clear_draft(&line, w, cx);
+            if !cleared && self.drafts.get(session) == Some(&line) {
+                self.drafts.remove(session);
+            }
+        }
+    }
+    fn pick_archive(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let folder = std::env::home_dir().unwrap_or_default();
+        let downloads = folder.join("Downloads");
+        let folder = if downloads.is_dir() {
+            downloads
+        } else {
+            folder
+        };
+        let name = format!("dsh-session-{session}.zip");
+        let path = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn(async move |view, cx| {
+            if let Ok(Ok(Some(path))) = path.await {
+                let _ = view.update(cx, |this, cx| this.save_archive(session, path, cx));
+            }
+        })
+        .detach();
+    }
+    pub fn save_archive(
+        &mut self,
+        session: String,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.start(session, "session.export", Value::Null, Some(path)) {
+            self.slash.notice = "正在导出会话日志…".into();
+        } else {
+            self.error = "未连接 Harness，日志未导出".into();
+        }
+        cx.notify();
+    }
+    pub fn archive_saved(&mut self, result: anyhow::Result<Value>) {
+        self.slash.notice.clear();
+        match result {
+            Ok(saved) => self.slash.notice = format!("会话日志已导出到 {}", s(&saved["path"])),
+            Err(e) => self.error = format!("会话日志未导出 · {e}"),
+        }
+    }
+    fn slash_menu(&self, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entries = self.slash_entries(w, cx);
+        if entries.is_empty() {
+            return None;
+        }
+        let selected = self.slash.selected.min(entries.len() - 1);
+        let rows = entries.into_iter().enumerate().map(|(i, entry)| {
+            let name = format!("/{}", entry.name);
+            row()
+                .id(("slash", i))
+                .mark(format!("slash-{}", entry.name))
+                .h(px(34.))
+                .flex_shrink_0()
+                .px_2()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(i == selected, |x| x.bg(rgb(TINT)))
+                .hover(|x| x.bg(rgb(PAPER)))
+                .child(icon(entry.icon).size(px(14.)).text_color(rgb(MUTED)))
+                .child(div().flex_shrink_0().text_size(px(13.)).child(name))
+                .when(!entry.title.is_empty(), |x| {
+                    x.child(small(entry.title.clone()).flex_shrink_0())
+                })
+                .child(small(entry.text.clone()).flex_1().min_w_0())
+                .when(entry.skill, |x| x.child(small("技能").flex_shrink_0()))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.slash_take(entry.clone(), true, w, cx);
+                }))
+        });
+        let menu = col()
+            .id("slash-menu")
+            .w_full()
+            .max_h(px(300.))
+            .overflow_y_scroll()
+            .track_scroll(&self.slash.scroll)
+            .occlude()
+            .p_1()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(LINE_COLOR))
+            .bg(white())
+            .shadow_lg()
+            .children(rows);
+        let above = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(relative(1.))
+            .mb_2()
+            .child(menu);
+        Some(deferred(above).into_any_element())
+    }
+    /// What the command in the draft reads, or how an export ended.
+    pub fn slash_hint(&self, cx: &App) -> Option<Div> {
+        if !self.slash.notice.is_empty() {
+            return Some(small(self.slash.notice.clone()));
+        }
+        let text = self.composer.read(cx).value();
+        let (name, _) = split(&text)?;
+        if !text.contains(char::is_whitespace) {
+            return None;
+        }
+        let command = find(self.slash.commands.as_ref()?, name)?;
+        let hint = command["input"]["hint"].as_str()?;
+        let about = known(command).map_or(s(&command["description"]), |at| KNOWN[at].3);
+        Some(small(format!("/{name} {hint} · {about}")))
+    }
+    /// Plan mode is easy to forget, and changes what a message does.
+    pub fn plan_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.session.is_empty() || !self.planning {
+            return None;
+        }
+        let chip = button("plan-mode", "list-todo", "计划")
+            .mark("plan-mode")
+            .text_size(px(13.))
+            .gap_1()
+            .bg(rgb(0xeef3ff))
+            .text_color(rgb(BLUE))
+            .child(icon("x").size(px(11.)).text_color(rgb(BLUE)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                // Nothing is sent in between, so it counts as a draft.
+                if !this.execute("/plan off", Some(String::new())) {
+                    this.error = "未连接 Harness，计划模式未关闭".into();
+                }
+                cx.notify();
+            }));
+        Some(chip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Route, matches, route};
+    use serde_json::{Value, json};
+
+    fn commands() -> Vec<Value> {
+        let first = |id: &str, name: &str, input: Value| json!({"definitionId":format!("@deepseek-ai/dsh-{id}"),"name":name,"description":"en","input":input});
+        vec![
+            first("command-compact", "compact", Value::Null),
+            first("session-log-export", "export", Value::Null),
+            json!({"name":"greet","description":"问候","input":{"hint":"<名字>"}}),
+            first(
+                "permission-presets",
+                "permission",
+                json!({"hint":"<preset>"}),
+            ),
+            first(
+                "plan-mode",
+                "plan",
+                json!({"hint":"[off|message]","attachments":true}),
+            ),
+        ]
+    }
+    fn run(line: &str, input: bool) -> Route {
+        Route::Run {
+            line: line.into(),
+            input,
+        }
+    }
+    #[test]
+    fn a_command_is_never_sent_as_a_message() {
+        let send = |text| route(&commands(), text, false);
+        assert_eq!(send("/greet 世界"), run("/greet 世界", true));
+        assert_eq!(send("  /compact \n"), run("/compact", false));
+        assert_eq!(send("/计划 先看代码"), run("/plan 先看代码", true));
+        assert_eq!(send("/export"), Route::Export);
+        assert_eq!(
+            (send("/权限"), send("/permission")),
+            (Route::Access, Route::Access)
+        );
+        assert_eq!(
+            send("/permission read-only"),
+            run("/permission read-only", true)
+        );
+        // The line keeps its text exactly, also over several lines.
+        assert_eq!(
+            send("/plan\n第一行\n第二行"),
+            run("/plan\n第一行\n第二行", true)
+        );
+    }
+    #[test]
+    fn other_text_stays_a_message() {
+        for text in [
+            "你好",
+            "/usr/bin 是什么",
+            "/",
+            "看 /plan",
+            "/greeting",
+            "/office 做个表",
+            "/compact 今天",
+        ] {
+            assert_eq!(route(&commands(), text, false), Route::Message, "{text}");
+        }
+        // An alias only names the first-party command.
+        let other = [json!({"name":"plan2","description":"x"})];
+        assert_eq!(route(&other, "/计划", false), Route::Message);
+    }
+    #[test]
+    fn attachments_need_a_command_that_reads_them() {
+        assert_eq!(
+            route(&commands(), "/plan 看图", true),
+            run("/plan 看图", true)
+        );
+        for text in ["/greet a", "/compact", "/export", "/permission"] {
+            let Route::Refused(reason) = route(&commands(), text, true) else {
+                panic!("{text}");
+            };
+            assert!(reason.contains("附件"));
+        }
+        assert_eq!(route(&commands(), "/office 看图", true), Route::Message);
+    }
+    #[test]
+    fn the_menu_lists_commands_before_skills() {
+        let skills = [
+            json!({"name":"office","description":"表格","modelInvocable":true}),
+            json!({"name":"plan","description":"同名"}),
+            json!({"name":"deploy","description":"发布","modelInvocable":false}),
+        ];
+        let names = |query: &str| {
+            let list = matches(&commands(), &skills, query);
+            list.into_iter().map(|entry| entry.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(""),
+            [
+                "plan",
+                "compact",
+                "permission",
+                "export",
+                "greet",
+                "office",
+                "deploy"
+            ]
+        );
+        assert_eq!(
+            names("P"),
+            ["plan", "permission", "compact", "export", "deploy"]
+        );
+        assert_eq!(names("计"), ["plan"]);
+        assert_eq!(names("日志"), ["export"]);
+        assert_eq!(names("usr/bin"), Vec::<String>::new());
+        let private = &matches(&commands(), &skills, "deploy")[0];
+        assert!(private.text.starts_with("仅用户"));
+        // Only commands that read nothing run at once.
+        let input = |name: &str| matches(&commands(), &skills, name)[0].input;
+        assert!(!input("compact") && input("greet") && input("office"));
+    }
+}
