@@ -929,7 +929,8 @@ fn execute(api: &Api, job: Job) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::terminal::{Link, Signal};
+    use std::{io::Write, sync::mpsc};
     #[test]
     fn settings_keep_their_schema_but_never_a_secret() {
         let secret = json!({"type":"string","meta":{"role":"secret"}});
@@ -1004,6 +1005,22 @@ mod tests {
         assert_eq!(byte_limit(1), 64 << 20);
         assert!(smaller(1).is_err());
     }
+    /// The path and the body of a request.
+    fn request(stream: &TcpStream) -> (String, Value) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+        }
+        let length = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("content-length").then_some(value)
+        });
+        let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+        reader.read_exact(&mut body).unwrap();
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        (head.split(' ').nth(1).unwrap().to_owned(), body)
+    }
     /// A Harness that answers every request with the reply for its path and
     /// body.
     fn serve(answer: impl Fn(&str, Value, &mut TcpStream) + Send + Sync + 'static) -> Api {
@@ -1014,19 +1031,8 @@ mod tests {
             for stream in listener.incoming() {
                 let (mut stream, answer) = (stream.unwrap(), answer.clone());
                 thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut head = String::new();
-                    while !head.ends_with("\r\n\r\n") {
-                        assert!(reader.read_line(&mut head).unwrap() > 0);
-                    }
-                    let length = head.lines().find_map(|line| {
-                        let (name, value) = line.split_once(": ")?;
-                        name.eq_ignore_ascii_case("content-length").then_some(value)
-                    });
-                    let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
-                    reader.read_exact(&mut body).unwrap();
-                    let body = serde_json::from_slice(&body).unwrap_or_default();
-                    answer(head.split(' ').nth(1).unwrap(), body, &mut stream);
+                    let (path, body) = request(&stream);
+                    answer(&path, body, &mut stream);
                 });
             }
         });
@@ -1107,6 +1113,60 @@ mod tests {
         assert_eq!((&model["asOf"], &model["plan"]), (&json!(19), &Value::Null));
         let at = |name: &str| order.iter().position(|open| open == name).unwrap();
         assert!(at("session/observeProjections") < at("session/follow"));
+    }
+    /// A terminal gets its size as soon as it is attached, and the Harness
+    /// ends one that gets more than its settings allow.
+    #[test]
+    fn a_terminal_waits_for_the_limits_of_the_harness() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/?token=test", listener.local_addr().unwrap());
+        let (tx, connections) = mpsc::channel();
+        thread::spawn(move || listener.incoming().for_each(|new| tx.send(new).unwrap()));
+        let wait = |millis| Some(Duration::from_millis(millis));
+        let next = || {
+            connections
+                .recv_timeout(wait(5000).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        // Without them, there is no terminal that would be ended later.
+        let refused = json!({"ok":false,"error":{"message":"refused"}});
+        for result in [json!({"ok":true,"value":{"maxCols":60}}), refused] {
+            let (_link, signals) = Link::open(url.clone(), "test".into());
+            let mut login = next();
+            assert!(request(&login).0.starts_with("/connect?"));
+            let found = "HTTP/1.1 302 Found\r\nSet-Cookie: a=b\r\n";
+            let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            login.write_all(format!("{found}{end}").as_bytes()).unwrap();
+            let mut ws = tungstenite::accept(next()).unwrap();
+            let mut asked = next();
+            let (path, body) = request(&asked);
+            assert_eq!(path, "/api/terminal/environment");
+            ws.get_mut().set_read_timeout(wait(100)).unwrap();
+            assert!(ws.read().is_err(), "the terminals were asked for too early");
+            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
+            let reply = reply.to_string();
+            let reply = head(reply.len()) + &reply;
+            asked.write_all(reply.as_bytes()).unwrap();
+            ws.get_mut().set_read_timeout(wait(5000)).unwrap();
+            let open = ws.read();
+            match signals.recv_blocking().unwrap() {
+                Signal::Reply("terminal/environment", _, Ok(told)) => {
+                    assert_eq!(result, json!({"ok":true,"value":told}));
+                    let open = open.unwrap();
+                    let open: Value = serde_json::from_str(open.to_text().unwrap()).unwrap();
+                    assert_eq!(open["endpoint"], "terminal/watch");
+                }
+                Signal::Lost(reason) => {
+                    assert!(
+                        result["ok"] == false && reason.contains("refused"),
+                        "{reason}"
+                    );
+                    assert!(open.is_err());
+                }
+                _ => panic!("the limits are missing"),
+            }
+        }
     }
     /// The user picks one name. No other file in its folder may change.
     #[test]

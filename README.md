@@ -65,7 +65,7 @@ python3 packaging/bundle.py
 - [calls.rs](src/calls.rs) 把一次工具调用的参数、结果、子调用和审批合并为一项，记录跨页或乱序到达时结果相同。[sheet.rs](src/sheet.rs) 把输出整理成定高的行，整理和着色都在后台进行，一帧最多等 5 毫秒。[highlight.rs](src/highlight.rs) 按行着色，长代码切开后颜色仍然连续。
 - [chat.rs](src/chat.rs) 绘制对话，[trace.rs](src/trace.rs) 和 [ledger.rs](src/ledger.rs) 是轨迹的数据与界面，[pictures.rs](src/pictures.rs) 在后台生成缩略图，最多保留 128 张，仍在屏幕上的除外，查看时才解码原图。
 - [ask.rs](src/ask.rs) 是提问和审阅的作答规则，[decisions.rs](src/decisions.rs) 绘制这些卡片和审批。[slash.rs](src/slash.rs) 处理指令和技能，[cards.rs](src/cards.rs) 绘制插件在回复中给出的卡片。
-- [terminal.rs](src/terminal.rs) 维护终端画面，输入按序编号，断线后不重放，[shells.rs](src/shells.rs) 负责标签、按键和输入法。
+- [terminal.rs](src/terminal.rs) 维护终端画面，输入按序编号，按 Harness 给出的上限分段发送，断线后不重放，[shells.rs](src/shells.rs) 负责标签、按键和输入法。
 - [form.rs](src/form.rs) 按 Schema 生成配置表单，只提交改动的部分，[bundles.rs](src/bundles.rs) 管理插件包。
 - [main.rs](src/main.rs) 用有界通道接收更新，一批最多 128 个事件，约每 16 毫秒合并一次尾部更新。空增量和重复状态跳过重绘，列表只从首个变动块开始重新测量。[view.rs](src/view.rs) 用 GPUI 的可变高度虚拟列表渲染视口和附近区域。可见文本使用 32 个缓存槽，已翻阅的历史保留在内存中，切换会话时释放。单个巨型事件的传输、解析和 Harness 自身的历史恢复仍会有成本。
 - [scroll.rs](src/scroll.rs) 把普通鼠标滚轮的位移分配到相邻帧，停下后自动结束刷新。触控板的像素级输入、触摸手势及系统减少动态效果模式沿用 GPUI 默认滚动。

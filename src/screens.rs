@@ -735,13 +735,17 @@ mod tests {
         stage.key("enter");
         shows(&mut stage, "中文 42");
         shows(&mut stage, "\ngreen");
-        // The program sees the size that is drawn.
+        // The program sees the size that is drawn. The window has room for
+        // more rows than the Harness of this test allows.
         let (text, columns) = stage.act(|app, _, cx| {
             let shells = app.shells.read(cx);
             (shells.screen_text(), shells.columns())
         });
         assert!(columns > 40 && columns != 80, "{columns}");
-        assert!(text.contains(&format!(" {columns}\n")), "{columns}: {text}");
+        assert!(
+            text.contains(&format!("\n20 {columns}\n")),
+            "{columns}: {text}"
+        );
         // Ctrl+C interrupts, and Tab completes instead of moving the focus.
         stage.write("sleep 60");
         stage.key("enter");
@@ -761,6 +765,24 @@ mod tests {
         stage.write("seq 1 5000; echo end-$?");
         stage.key("enter");
         shows(&mut stage, "\n5000\nend-0");
+        // It also takes little at once, see tests/screens.py. A long text
+        // still arrives as it was copied.
+        let text = "中文 \"q\" \\ $(x) \u{1b}[31m\t🦀\n".repeat(500);
+        let pasted = folder().join("demo/pasted");
+        let command = format!("stty raw -echo; echo ready; head -c {}", text.len());
+        stage.write(&(command + " > pasted; stty sane; echo got-$?"));
+        stage.key("enter");
+        shows(&mut stage, "\nready");
+        let item = gpui::ClipboardItem::new_string(text.clone());
+        stage.act(|_, _, cx| cx.write_to_clipboard(item));
+        stage.key(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-shift-v"
+        });
+        shows(&mut stage, "got-0");
+        let received = std::fs::read_to_string(pasted).unwrap();
+        assert!(received == text.replace('\n', "\r"), "{received}");
         // The process outlives the panel.
         stage.click("terminal");
         assert_eq!(stage.act(|app, _, cx| app.shells.read(cx).count()), 0);

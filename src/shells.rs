@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     terminal::{
-        BACKGROUND, Cursor, FOREGROUND, Info, Link, Modifiers as Held, Run, Screen, Signal, encode,
-        mouse,
+        BACKGROUND, Cursor, FOREGROUND, Info, Limits, Link, Modifiers as Held, Run, Screen, Signal,
+        encode, mouse,
     },
     view::*,
 };
@@ -61,6 +61,8 @@ pub struct Shells {
     /// Counts attachments, so late frames of an old one are ignored.
     attachment: u64,
     shells: Option<Vec<Shell>>,
+    /// The Harness tells them before the first terminal, see `Link::open`.
+    limits: Option<Limits>,
     choosing: bool,
     creating: bool,
     /// Start a shell if the session turns out to have none.
@@ -98,6 +100,7 @@ impl Shells {
             last: HashMap::new(),
             attachment: 0,
             shells: None,
+            limits: None,
             choosing: false,
             creating: false,
             wanted: false,
@@ -126,6 +129,7 @@ impl Shells {
         self.held.clear();
         self.active = None;
         self.shells = None;
+        self.limits = None;
         self.choosing = false;
         self.creating = false;
         self.confirming = None;
@@ -253,7 +257,9 @@ impl Shells {
         }
     }
     fn attach(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(link) = &self.link else { return };
+        let Some((link, limits)) = self.link.as_ref().zip(self.limits) else {
+            return;
+        };
         link.unsubscribe(&format!("attach-{}", self.attachment));
         self.attachment += 1;
         let info = self
@@ -269,7 +275,7 @@ impl Shells {
         // Keep the old picture until the new one arrives.
         match &mut self.active {
             Some(screen) if screen.info.id == id => screen.detach(),
-            _ => self.active = Some(Screen::new(info)),
+            _ => self.active.insert(Screen::new(info)).limits = limits,
         }
         self.last.insert(self.session.clone(), id.clone());
         self.renaming = false;
@@ -321,6 +327,12 @@ impl Shells {
             }
         };
         match method {
+            "terminal/environment" => {
+                self.limits = Some(Limits::read(&value));
+                if self.creating {
+                    self.request(None);
+                }
+            }
             "terminal/shells" => {
                 let shells = value.as_array().into_iter().flatten().map(|shell| Shell {
                     path: s(&shell["path"]).into(),
@@ -347,19 +359,28 @@ impl Shells {
     }
     fn start(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.choosing = false;
-        let Some(link) = self.link.as_ref().filter(|_| !self.creating && !self.lost) else {
+        if self.link.is_none() || self.creating || self.lost {
+            return;
+        }
+        self.creating = true;
+        self.error.clear();
+        self.request(path);
+        cx.notify();
+    }
+    /// The first one can be asked for before the limits are known. It is
+    /// requested when they arrive.
+    fn request(&self, path: Option<String>) {
+        let Some((link, limits)) = self.link.as_ref().zip(self.limits) else {
             return;
         };
         let (cols, rows) = self.grid().unwrap_or((80, 24));
+        let (cols, rows) = limits.size(cols, rows);
         let mut request = json!({"id":uuid::Uuid::new_v4().to_string(),"cols":cols,"rows":rows});
         if let Some(path) = path {
             request["shellPath"] = json!(path);
         }
-        self.creating = true;
-        self.error.clear();
         let args = json!({"agentId":self.session,"request":request});
         link.call("terminal/create", args);
-        cx.notify();
     }
     fn close(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(link) = &self.link {
@@ -400,18 +421,15 @@ impl Shells {
         }
         let width = f32::from(metrics.bounds.size.width) - 2. * PADDING;
         let height = f32::from(metrics.bounds.size.height) - 2. * PADDING;
-        Some((
-            ((width / metrics.cell) as usize).clamp(2, 500),
-            ((height / HEIGHT) as usize).clamp(1, 200),
-        ))
+        Some(((width / metrics.cell) as usize, (height / HEIGHT) as usize))
     }
     fn fit(&mut self) {
         if let Some((columns, rows)) = self.grid()
             && let Some(screen) = &mut self.active
-            && let Some(item) = screen.resize(columns, rows)
             && let Some(link) = &self.link
         {
-            link.items(&format!("attach-{}", self.attachment), vec![item]);
+            let items = screen.resize(columns, rows);
+            link.items(&format!("attach-{}", self.attachment), items);
         }
     }
     fn send(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
@@ -666,6 +684,10 @@ impl Shells {
         }
         if !screen.connected {
             return Some(line("正在连接…".into()));
+        }
+        if !screen.takes_input() {
+            let text = "Harness 设置的输入上限太小，这里只能查看。";
+            return Some(line(text.into()).mark("no-room"));
         }
         if !screen.writable {
             return Some(
@@ -1083,9 +1105,88 @@ impl Shells {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    use super::{Link, Signal};
+    use super::{Limits, Link, Signal};
     use crate::screens::Stage;
     use serde_json::{Value, json};
+
+    /// The Harness ends a terminal that gets more than it takes.
+    #[test]
+    fn a_terminal_keeps_to_the_limits_of_the_harness() {
+        let (mut stage, _jobs) = Stage::alone();
+        let (link, calls) = Link::idle();
+        let shells = stage.act(|app, _, _| {
+            (app.inspector, app.terminal) = (true, true);
+            app.url = "http://127.0.0.1:1".into();
+            app.shells.clone()
+        });
+        let signal = |stage: &mut Stage, signal: Signal| {
+            stage.act(|_, _, cx| shells.update(cx, |shells, cx| shells.signal(signal, cx)));
+        };
+        let open = |stage: &mut Stage, id: &str, room: u64| {
+            let info = json!({"id":id,"title":id,"state":"running","cols":80,"rows":24});
+            let window = json!({"maxBytes":room,"frameOverheadBytes":46});
+            let first = json!({"type":"snapshot","writable":true,"screen":"","info":info,
+                "inputWindow":window});
+            let stream = stage.act(|_, _, cx| {
+                shells.update(cx, |shells, cx| {
+                    shells.attach(id.into(), cx);
+                    shells.stream()
+                })
+            });
+            signal(stage, Signal::Item(stream, first));
+        };
+        let longest = |stage: &mut Stage| {
+            stage.act(|_, _, cx| {
+                shells.update(cx, |shells, _| {
+                    let sent = shells.active.as_mut().unwrap().paste(&"x".repeat(9000));
+                    sent[0]["data"].as_str().unwrap().len()
+                })
+            })
+        };
+        let size = |stage: &mut Stage| {
+            assert!(!stage.shows("no-room"));
+            stage.act(|_, _, cx| shells.read(cx).active.as_ref().unwrap().size())
+        };
+        let reply = |method, value| Signal::Reply(method, String::new(), Ok(value));
+        stage.act(|_, _, cx| {
+            shells.update(cx, |shells, _| {
+                (shells.session, shells.url) = ("test".into(), "http://127.0.0.1:1".into());
+                shells.link = Some(link);
+            });
+        });
+        // The button is there before the limits are known.
+        stage.click("new-terminal");
+        stage.click("new-terminal");
+        assert!(calls().is_empty());
+        let told = json!({"maxInputBytes":100,"maxCols":30,"maxRows":12});
+        signal(&mut stage, reply("terminal/environment", told));
+        let request = calls();
+        assert_eq!(request.len(), 1);
+        let (method, args) = &request[0];
+        assert_eq!(*method, "terminal/create");
+        assert_eq!(args["request"]["cols"], 30);
+        assert_eq!(args["request"]["rows"], 12);
+        signal(&mut stage, reply("terminal/create", json!({"id":"a"})));
+        open(&mut stage, "a", 1 << 18);
+        assert_eq!(size(&mut stage), (30, 12));
+        assert_eq!(longest(&mut stage), 100);
+        let usual = json!({"maxInputBytes":65536,"maxCols":500,"maxRows":200});
+        signal(&mut stage, reply("terminal/environment", usual));
+        assert!(calls().is_empty(), "nobody asked for another one");
+        open(&mut stage, "b", 1 << 18);
+        let (columns, rows) = size(&mut stage);
+        assert!(columns > 30 && rows > 12, "{columns} {rows}");
+        assert_eq!(longest(&mut stage), 8192);
+        open(&mut stage, "c", 60);
+        assert!(stage.shows("no-room"));
+        // Another connection has to tell its own.
+        stage.act(|_, _, cx| {
+            shells.update(cx, |shells, cx| {
+                shells.follow("http://127.0.0.1:1", "other", cx);
+                assert!(shells.limits.is_none());
+            });
+        });
+    }
 
     /// A program may run in the terminal that is handed back, so the user
     /// has to confirm it for that one.
@@ -1108,6 +1209,7 @@ mod tests {
             shells.update(cx, |shells, cx| {
                 (shells.session, shells.url) = ("test".into(), "http://127.0.0.1:1".into());
                 shells.link = Some(link);
+                shells.limits = Some(Limits::read(&Value::Null));
                 let opened = |shells: &super::Shells| {
                     let screen = shells.active.as_ref().unwrap();
                     screen.info.id.clone()

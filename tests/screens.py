@@ -283,6 +283,15 @@ def main():
           - id: echo
             input: [text, image]
             reasoning: true
+# A terminal takes this much input at once, and has at most this many rows.
+# The defaults are far higher.
+- id: typert-gateway
+  config:
+    streamInboxBytes: 4096
+- id: terminal-controller
+  config:
+    maxInputBytes: 1000
+    maxRows: 20
 """)
         log = open(temp / "harness.log", "w+")
         host = subprocess.Popen([*node, "--profile", "web", "--host", "127.0.0.1", "--port", "0", "--no-open"],

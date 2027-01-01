@@ -30,9 +30,13 @@ pub const FOREGROUND: u32 = 0x24292e;
 pub const BACKGROUND: u32 = 0xffffff;
 const SELECTION: u32 = 0xcfe0ff;
 const SCROLLBACK: usize = 5000;
-/// The Harness accepts 64 KiB that it has not acknowledged yet.
+/// Bytes under way at most, even if the Harness takes more.
 const UNACKNOWLEDGED: usize = 32 * 1024;
+/// Text of one frame at most.
 const CHUNK: usize = 8 * 1024;
+/// A frame with any character, or with a size, is not longer than this,
+/// without what the connection adds.
+const LEAST: usize = 80;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
@@ -121,6 +125,40 @@ pub struct Cursor {
     pub wide: bool,
 }
 
+/// What the settings of the Harness allow. It ends a terminal that gets more.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Bytes of text in one frame.
+    text: usize,
+    columns: usize,
+    rows: usize,
+}
+impl Limits {
+    /// Without an answer, the usual ones apply.
+    pub fn read(v: &Value) -> Self {
+        let most = |key: &str, usual: usize| {
+            v[key]
+                .as_u64()
+                .map_or(usual, |most| most.min(usual as u64) as usize)
+        };
+        Self {
+            text: most("maxInputBytes", CHUNK),
+            columns: most("maxCols", 500),
+            rows: most("maxRows", 200),
+        }
+    }
+    pub fn size(&self, columns: usize, rows: usize) -> (usize, usize) {
+        (columns.min(self.columns).max(2), rows.min(self.rows).max(1))
+    }
+}
+
+/// Text that waits for its turn. What comes before `at` was sent.
+struct Input {
+    text: String,
+    at: usize,
+    typed: bool,
+}
+
 pub struct Screen {
     term: Term<Replies>,
     parser: Processor,
@@ -130,10 +168,17 @@ pub struct Screen {
     /// Set when frames were lost. Only a new attachment repairs the screen.
     pub broken: bool,
     pub connected: bool,
+    pub limits: Limits,
     output: u64,
     input: u64,
+    /// Numbers and bytes of the frames that were not acknowledged yet.
     waiting: VecDeque<(u64, usize)>,
-    queue: VecDeque<(String, bool)>,
+    queue: VecDeque<Input>,
+    /// The process has not been told its size yet.
+    resized: bool,
+    /// Bytes that can be under way, and those that the connection adds to
+    /// each frame.
+    window: (usize, usize),
     size: (usize, usize),
 }
 
@@ -147,6 +192,25 @@ fn emulator(size: (usize, usize)) -> (Term<Replies>, Replies) {
     };
     let term = Term::new(config, &Extent(size.0, size.1), replies.clone());
     (term, replies)
+}
+
+/// The part of `text` that takes at most `room` bytes as JSON and `longest`
+/// bytes by itself.
+fn piece(text: &str, room: usize, longest: usize) -> &str {
+    let (mut end, mut bytes) = (0, 0);
+    for c in text.chars() {
+        bytes += match c {
+            '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        let next = end + c.len_utf8();
+        if bytes > room || next > longest {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
 }
 
 /// Columns and rows of the process.
@@ -167,10 +231,13 @@ impl Screen {
             writable: false,
             broken: false,
             connected: false,
+            limits: Limits::read(&Value::Null),
             output: 0,
             input: 0,
             waiting: VecDeque::new(),
             queue: VecDeque::new(),
+            resized: false,
+            window: (UNACKNOWLEDGED, 0),
             size,
         }
     }
@@ -181,7 +248,18 @@ impl Screen {
         self.broken = false;
         self.input = 0;
         self.waiting.clear();
+        self.forget();
+    }
+    /// Whether every character fits. Otherwise the terminal can only be read,
+    /// because the rest of a text could be another command.
+    pub fn takes_input(&self) -> bool {
+        let (most, envelope) = self.window;
+        self.limits.text >= 4 && most.saturating_sub(envelope) >= LEAST
+    }
+    /// Nobody takes the rest.
+    fn forget(&mut self) {
         self.queue.clear();
+        self.resized = false;
     }
     /// Apply one frame. Returns the items to send back.
     pub fn frame(&mut self, v: &Value) -> Vec<Value> {
@@ -192,8 +270,13 @@ impl Screen {
                 (self.term, self.replies) = emulator(self.size);
                 self.parser = Processor::new();
                 self.info = Info::read(info);
-                self.writable = v["writable"] == true;
                 self.output = v["sequence"].as_u64().unwrap_or(0);
+                let bytes = |key: &str| v["inputWindow"][key].as_u64().map(|n| n as usize);
+                self.window = (
+                    bytes("maxBytes").map_or(UNACKNOWLEDGED, |most| most.min(UNACKNOWLEDGED)),
+                    bytes("frameOverheadBytes").unwrap_or(0),
+                );
+                self.writable = v["writable"] == true && self.takes_input();
                 self.connected = true;
                 self.parser
                     .advance(&mut self.term, s(&v["screen"]).as_bytes());
@@ -211,16 +294,19 @@ impl Screen {
                 self.parser
                     .advance(&mut self.term, s(&v["data"]).as_bytes());
                 let replies = std::mem::take(&mut *self.replies.0.lock().unwrap());
-                if self.writable {
-                    replies.iter().for_each(|text| self.enqueue(text, false));
+                // Output alone makes no room for the text that waits.
+                if !self.writable || replies.is_empty() {
+                    return Vec::new();
                 }
+                let replies = replies.into_iter();
+                replies.for_each(|text| self.enqueue(text, false));
                 self.pump()
             }
             "state" => {
                 self.info = Info::read(&v["info"]);
-                self.writable = v["writable"] == true;
+                self.writable = v["writable"] == true && self.takes_input();
                 if !self.writable {
-                    self.queue.clear();
+                    self.forget();
                     // The window in control decides how wide the lines are.
                     if let Some(size) = extent(&v["info"]).filter(|size| *size != self.size) {
                         self.size = size;
@@ -236,35 +322,59 @@ impl Screen {
                 }
                 if v["refusal"].is_string() {
                     self.writable = false;
-                    self.queue.clear();
+                    self.forget();
                 }
                 self.pump()
             }
             _ => Vec::new(),
         }
     }
-    fn enqueue(&mut self, mut text: &str, typed: bool) {
-        while !text.is_empty() {
-            let (piece, rest) = text.split_at(text.floor_char_boundary(CHUNK));
-            self.queue.push_back((piece.to_owned(), typed));
-            text = rest;
+    fn enqueue(&mut self, text: String, typed: bool) {
+        if !text.is_empty() {
+            self.queue.push_back(Input { text, at: 0, typed });
         }
     }
+    /// The next frame, and how many bytes of the waiting text are in it.
+    fn next(&self) -> Option<(Value, usize)> {
+        let (sequence, (cols, rows)) = (self.input + 1, self.size);
+        if self.resized {
+            let item = json!({"type":"resize","sequence":sequence,"cols":cols,"rows":rows});
+            return Some((item, 0));
+        }
+        let next = self.queue.front()?;
+        let mut item = json!({"type":"write","sequence":sequence,"data":""});
+        if next.typed {
+            item["typed"] = json!(true);
+        }
+        let (most, envelope) = self.window;
+        let room = most.saturating_sub(envelope + item.to_string().len());
+        let text = piece(&next.text[next.at..], room, self.limits.text);
+        item["data"] = json!(text);
+        Some((item, text.len()))
+    }
+    /// The frames that fit into the window. The rest follows when the Harness
+    /// has acknowledged some of them.
     fn pump(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
+        let (most, envelope) = self.window;
         let mut sent: usize = self.waiting.iter().map(|(_, bytes)| bytes).sum();
-        while sent < UNACKNOWLEDGED {
-            let Some((text, typed)) = self.queue.pop_front() else {
+        while let Some((item, taken)) = self.next() {
+            let bytes = envelope + item.to_string().len();
+            if sent + bytes > most {
                 break;
-            };
-            self.input += 1;
-            self.waiting.push_back((self.input, text.len()));
-            sent += text.len();
-            let mut item = json!({"type":"write","sequence":self.input,"data":text});
-            if typed {
-                item["typed"] = json!(true);
             }
+            sent += bytes;
+            self.input += 1;
+            self.waiting.push_back((self.input, bytes));
             out.push(item);
+            if self.resized {
+                self.resized = false;
+            } else if let Some(next) = self.queue.front_mut() {
+                next.at += taken;
+                if next.at == next.text.len() {
+                    self.queue.pop_front();
+                }
+            }
         }
         out
     }
@@ -275,7 +385,7 @@ impl Screen {
         }
         self.term.scroll_display(Scroll::Bottom);
         self.term.selection = None;
-        self.enqueue(&text, true);
+        self.enqueue(text, true);
         self.pump()
     }
     /// Scrolling is not typing, so an Agent keeps its control.
@@ -283,7 +393,7 @@ impl Screen {
         if !self.writable || text.is_empty() {
             return Vec::new();
         }
-        self.enqueue(&text, false);
+        self.enqueue(text, false);
         self.pump()
     }
     pub fn paste(&mut self, text: &str) -> Vec<Value> {
@@ -295,16 +405,16 @@ impl Screen {
         }
         self.write(text)
     }
-    pub fn resize(&mut self, columns: usize, rows: usize) -> Option<Value> {
-        let size = (columns.clamp(2, 500), rows.clamp(1, 200));
+    /// The new size goes ahead of text that waits.
+    pub fn resize(&mut self, columns: usize, rows: usize) -> Vec<Value> {
+        let size = self.limits.size(columns, rows);
         if !self.connected || !self.writable || size == self.size {
-            return None;
+            return Vec::new();
         }
         self.size = size;
         self.term.resize(Extent(size.0, size.1));
-        self.input += 1;
-        self.waiting.push_back((self.input, 0));
-        Some(json!({"type":"resize","sequence":self.input,"cols":size.0,"rows":size.1}))
+        self.resized = true;
+        self.pump()
     }
     pub fn mode(&self) -> TermMode {
         *self.term.mode()
@@ -672,6 +782,14 @@ impl Link {
                     return Ok(());
                 };
                 let (mut reader, mut writer) = split(socket)?;
+                // A terminal gets its size as soon as it is attached, so the
+                // limits have to be known before it is.
+                let method = "terminal/environment";
+                let limits = api.rpc(method, json!({"agentId":session}))?;
+                let limits = Signal::Reply(method, String::new(), Ok(limits));
+                if tx.send_blocking(limits).is_err() {
+                    return Ok(());
+                }
                 writer.send(open(
                     "roster",
                     "terminal/watch",
@@ -824,8 +942,8 @@ mod tests {
         );
         let big = "中".repeat(40_000);
         let first = t.write(big.clone());
-        let bytes = |items: &[Value]| items.iter().map(|v| s(&v["data"]).len()).sum::<usize>();
-        assert!(bytes(&first) <= UNACKNOWLEDGED + CHUNK);
+        let bytes = |items: &[Value]| items.iter().map(|v| v.to_string().len()).sum::<usize>();
+        assert!(bytes(&first) + sent[0].to_string().len() <= UNACKNOWLEDGED);
         let mut text: String = first.iter().map(|v| s(&v["data"])).collect();
         let mut last = first.last().unwrap()["sequence"].as_u64().unwrap();
         while text.len() < big.len() {
@@ -872,17 +990,18 @@ mod tests {
     #[test]
     fn resizing_is_sent_once_and_keeps_the_text() {
         let mut t = attached("hello world");
-        let sent = t.resize(40, 10).unwrap();
+        let sent = t.resize(40, 10);
         assert_eq!(
             sent,
-            json!({"type":"resize","sequence":1,"cols":40,"rows":10})
+            [json!({"type":"resize","sequence":1,"cols":40,"rows":10})]
         );
-        assert!(t.resize(40, 10).is_none());
-        assert_eq!(t.resize(9999, 0).unwrap()["cols"], 500);
+        assert!(t.resize(40, 10).is_empty());
+        assert!(!t.resize(9999, 0).is_empty() && t.size() == (500, 1));
         assert_eq!(t.text(), "hello world");
+        assert!(!t.resize(0, 9999).is_empty() && t.size() == (2, 200));
         t.writable = false;
         assert!(
-            t.resize(30, 10).is_none(),
+            t.resize(30, 10).is_empty(),
             "only the controlling window resizes"
         );
     }
@@ -906,11 +1025,178 @@ mod tests {
     fn a_long_paste_is_cut_once() {
         let mut t = attached("");
         t.paste(&"x".repeat(4 << 20));
-        let pieces: Vec<_> = t.queue.iter().map(|(text, _)| text.as_ptr()).collect();
-        assert!(t.queue.iter().all(|(text, _)| text.len() <= CHUNK));
+        let place = |t: &Screen| (t.queue[0].text.as_ptr(), t.queue[0].at);
+        let (text, at) = place(&t);
         t.frame(&json!({"type":"ack","sequence":1}));
-        let left: Vec<_> = t.queue.iter().map(|(text, _)| text.as_ptr()).collect();
-        assert!(pieces.ends_with(&left), "the rest was copied again");
+        let (same, next) = place(&t);
+        assert!(next > at);
+        assert_eq!(same, text, "the rest was copied again");
+    }
+    /// The gateway, which ends the stream when more than `most` bytes wait.
+    struct Inbox {
+        most: usize,
+        bytes: VecDeque<usize>,
+        texts: Vec<String>,
+        last: u64,
+        sizes: Vec<(u64, u64)>,
+    }
+    const ENVELOPE: usize = 46;
+    impl Inbox {
+        fn new(most: usize) -> (Self, Screen) {
+            let mut first = snapshot("");
+            first["inputWindow"] = json!({"maxBytes":most,"frameOverheadBytes":ENVELOPE});
+            let mut screen = Screen::new(Info::default());
+            screen.frame(&first);
+            let inbox = Self {
+                most: most.min(UNACKNOWLEDGED),
+                bytes: VecDeque::new(),
+                texts: Vec::new(),
+                last: 0,
+                sizes: Vec::new(),
+            };
+            (inbox, screen)
+        }
+        fn take(&mut self, items: Vec<Value>) {
+            for item in items {
+                self.bytes.push_back(item.to_string().len() + ENVELOPE);
+                let waiting: usize = self.bytes.iter().sum();
+                assert!(waiting <= self.most, "{waiting} bytes: {item}");
+                self.last += 1;
+                assert_eq!(item["sequence"], self.last);
+                if item["type"] == "resize" {
+                    let size = ["cols", "rows"].map(|key| item[key].as_u64().unwrap());
+                    self.sizes.push(size.into());
+                } else {
+                    self.texts.push(s(&item["data"]).to_owned());
+                }
+            }
+        }
+        /// Acknowledge one frame after the other.
+        fn empty(&mut self, screen: &mut Screen) {
+            while self.bytes.pop_front().is_some() {
+                let done = self.last - self.bytes.len() as u64;
+                let more = screen.frame(&json!({"type":"ack","sequence":done}));
+                self.take(more);
+            }
+        }
+    }
+    #[test]
+    fn input_fits_into_the_window_of_the_harness() {
+        let texts = [
+            "a".repeat(12_000),
+            "中文🦀é".repeat(2_000),
+            "\"\\\r\t".repeat(3_000),
+            "\u{1b}[31m\0\u{7f}\u{1f}a".repeat(1_500),
+        ];
+        for most in [150, 4096, 1 << 18] {
+            for text in &texts {
+                let (mut inbox, mut t) = Inbox::new(most);
+                let first = t.paste(text);
+                // As much as possible, and the rest has to wait.
+                let bytes = first[0].to_string().len() + ENVELOPE;
+                assert!(bytes + 6 > most || s(&first[0]["data"]).len() + 4 > CHUNK);
+                inbox.take(first);
+                assert!(inbox.texts.concat() != *text || most > 4096);
+                inbox.take(t.write("\u{1b}[A".into()));
+                inbox.empty(&mut t);
+                assert_eq!(inbox.texts.pop().unwrap(), "\u{1b}[A", "a key is not cut");
+                assert!(inbox.texts.concat() == *text, "{most}");
+                assert!(t.queue.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn a_resize_waits_for_room_and_goes_first() {
+        let (mut inbox, mut t) = Inbox::new(4096);
+        let text = "a".repeat(12_000);
+        inbox.take(t.paste(&text));
+        for columns in 40..60 {
+            inbox.take(t.resize(columns, 10));
+        }
+        assert!(inbox.sizes.is_empty() && t.size() == (59, 10));
+        inbox.bytes.pop_front();
+        let more = t.frame(&json!({"type":"ack","sequence":1}));
+        assert_eq!(more[0]["type"], "resize");
+        inbox.take(more);
+        inbox.empty(&mut t);
+        assert_eq!(inbox.sizes, [(59, 10)], "only the last size counts");
+        assert!(inbox.texts.concat() == text);
+        // While it is under way, it takes room as well.
+        inbox.take(t.resize(60, 10));
+        inbox.take(t.paste(&text));
+        inbox.empty(&mut t);
+        assert_eq!(inbox.sizes.len(), 2);
+        // Another window takes over before there is room.
+        for news in [
+            json!({"type":"state","writable":false,"info":{"state":"running"}}),
+            json!({"type":"ack","sequence":1,"refusal":"read-only"}),
+        ] {
+            let (mut inbox, mut t) = Inbox::new(4096);
+            inbox.take(t.paste(&text));
+            inbox.take(t.resize(70, 10));
+            assert!(t.frame(&news).is_empty() && !t.writable);
+            assert!(!t.resized && t.queue.is_empty());
+        }
+    }
+    /// What cannot take every character gets none, or a program would be
+    /// left with half of a text.
+    #[test]
+    fn a_terminal_without_room_is_only_read() {
+        let least = ENVELOPE + LEAST;
+        let (mut inbox, mut t) = Inbox::new(least);
+        t.limits = Limits::read(&json!({"maxInputBytes":4}));
+        (inbox.last, t.input) = (u64::MAX - 9, u64::MAX - 9);
+        for text in ["\u{1b}", "\"", "🦀"] {
+            inbox.take(t.write(text.into()));
+            inbox.empty(&mut t);
+        }
+        inbox.take(t.resize(500, 200));
+        assert_eq!(inbox.texts, ["\u{1b}", "\"", "🦀"]);
+        assert_eq!(inbox.sizes, [(500, 200)]);
+        let state = json!({"type":"state","writable":true,"info":{"state":"running"}});
+        for (window, text) in [(least - 1, 4), (least, 3)] {
+            for news in [None, Some(&state)] {
+                let (_, mut t) = Inbox::new(window);
+                t.limits = Limits::read(&json!({"maxInputBytes":text}));
+                let mut first = snapshot("");
+                first["inputWindow"] = json!({"maxBytes":window,"frameOverheadBytes":ENVELOPE});
+                t.frame(&first);
+                news.map(|news| t.frame(news));
+                assert!(!t.takes_input() && !t.writable);
+                assert!(t.paste("a").is_empty() && t.resize(40, 10).is_empty());
+                assert_eq!(t.size(), (20, 4), "this is the size of the process");
+            }
+        }
+    }
+    /// A program can print all the time while a long text waits.
+    #[test]
+    fn output_does_not_look_at_waiting_text() {
+        let (mut inbox, mut t) = Inbox::new(4096);
+        inbox.take(t.paste(&"中".repeat(4000)));
+        // To cut it here would panic.
+        t.queue[0].at += 1;
+        assert!(t.frame(&output(8, "x")).is_empty());
+    }
+    #[test]
+    fn the_settings_of_the_harness_limit_each_frame() {
+        let mut t = attached("");
+        t.limits = Limits::read(&json!({"maxInputBytes":10,"maxCols":60,"maxRows":12}));
+        let sent = t.write("中".repeat(20));
+        let sizes: Vec<_> = sent.iter().map(|v| s(&v["data"]).len()).collect();
+        assert_eq!(sizes, [9, 9, 9, 9, 9, 9, 6]);
+        assert!(!t.resize(100, 25).is_empty() && t.size() == (60, 12));
+        assert!(t.resize(200, 50).is_empty(), "this is the same size");
+        let most = u64::MAX;
+        for told in [
+            Value::Null,
+            json!({"maxInputBytes":most,"maxCols":most,"maxRows":most}),
+        ] {
+            let mut t = attached("");
+            t.limits = Limits::read(&told);
+            assert_eq!(s(&t.write("a".repeat(20_000))[0]["data"]).len(), CHUNK);
+            t.resize(9999, 9999);
+            assert_eq!(t.size(), (500, 200));
+        }
     }
     #[test]
     fn selection_copies_text_and_scrolls_with_history() {
