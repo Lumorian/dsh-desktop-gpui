@@ -2084,28 +2084,39 @@ fn a_message_is_sent_again_with_its_number() {
     reply(&mut stage, true);
     assert_eq!(composed(&mut stage), Default::default());
     assert!(!stage.shows("switch-draft"));
-    // With a file that changed it is another message. The Harness would leave
-    // it out if it came with the number of the first one.
+}
+
+/// With a file that changed it is another message. The Harness would leave it
+/// out if it came with the number of the first one.
+#[test]
+fn a_changed_file_makes_another_message() {
     let path = std::env::temp_dir().join(format!("dsh-{}.txt", uuid::Uuid::new_v4()));
-    let (mut stage, jobs) = Stage::alone();
-    let sent = |stage: &mut Stage, content: &str| {
-        std::fs::write(&path, content).unwrap();
-        let file = Attached::read(path.clone());
-        stage.act(|app, w, cx| app.add_file(file, w, cx));
-        send(stage);
-        messages(&jobs).remove(0).1
-    };
-    compose(&mut stage, "hello");
-    let first = sent(&mut stage, "one");
-    compose(&mut stage, "next");
-    reply(&mut stage, false);
-    send(&mut stage);
-    reply(&mut stage, true);
-    stage.click("switch-draft");
-    messages(&jobs);
-    for (content, same) in [("one", true), ("two", false)] {
-        assert_eq!(sent(&mut stage, content) == first, same, "{content}");
-        reply(&mut stage, false);
+    for between in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        let sent = |stage: &mut Stage, content: &str| {
+            std::fs::write(&path, content).unwrap();
+            let file = Attached::read(path.clone());
+            stage.act(|app, w, cx| app.add_file(file, w, cx));
+            send(stage);
+            messages(&jobs).remove(0).1
+        };
+        compose(&mut stage, "hello");
+        let first = sent(&mut stage, "one");
+        if between {
+            compose(&mut stage, "next");
+            reply(&mut stage, false);
+            send(&mut stage);
+            reply(&mut stage, true);
+            stage.click("switch-draft");
+            messages(&jobs);
+        } else {
+            reply(&mut stage, false);
+        }
+        for (content, same) in [("one", true), ("two", false)] {
+            let case = format!("{content}, another message in between: {between}");
+            assert_eq!(sent(&mut stage, content) == first, same, "{case}");
+            reply(&mut stage, false);
+        }
     }
     std::fs::remove_file(&path).unwrap();
 }

@@ -61,7 +61,7 @@ python3 packaging/bundle.py
 - [harness.rs](src/harness.rs) 在后台进行 HTTP、WebSocket 和 JSON 解码。首次订阅和历史翻页从 32 条消息开始，超限时依次降到 8、2、1 条，按原始事件序号翻页。普通窗口限制为 16 MiB，单条兜底上限为 64 MiB。独立的交互连接在切换会话时保持有效，旧订阅的迟到事件按代次丢弃。
 - [worker.rs](src/worker.rs) 分开调度取消和授权、目录刷新、历史读取、写入与订阅。权限、模型或预设没有得到确认时，发送会被阻止。重新选择失败的选项后可继续发送。
 - [drafts.rs](src/drafts.rs) 按会话在内存中保存草稿。消息或指令没有发出、结果未知时，原文和附件仍可取回，后续编辑独立保留。关闭窗口后不保存草稿。
-- [delivery.rs](src/delivery.rs) 管理待确认授权和消息提交编号。连接中断后保留草稿，不自动重发。同一进程中原样重试沿用请求编号，修改内容或附件路径后视为新请求。退出客户端后不保留这些内存状态。
+- [delivery.rs](src/delivery.rs) 管理待确认授权和消息提交编号。连接中断后保留草稿，不自动重发。同一进程中原样重试沿用请求编号，正文、附件路径或附件内容有变化时视为新请求。退出客户端后不保留这些内存状态。
 - [timeline.rs](src/timeline.rs) 提取显示内容，丢弃重复的流记录。文本和 [Markdown](src/markdown.rs) 按 UTF-8 边界切成最多 2,048 字节或 32 行的块，解析在后台与 JSON 解码一起完成。流式输出只重排变化的后缀，回复超过 16 KiB 后，已写完的段落不再解析，还在写的长代码块、列表和段落只解析末尾，代码只着色新写的行。
 - [calls.rs](src/calls.rs) 把一次工具调用的参数、结果、子调用和审批合并为一项，记录跨页或乱序到达时结果相同。[sheet.rs](src/sheet.rs) 把输出整理成定高的行，整理和着色都在后台进行，一帧最多等 5 毫秒。[highlight.rs](src/highlight.rs) 按行着色，长代码切开后颜色仍然连续。
 - [chat.rs](src/chat.rs) 绘制对话，[trace.rs](src/trace.rs) 和 [ledger.rs](src/ledger.rs) 是轨迹的数据与界面，[pictures.rs](src/pictures.rs) 在后台生成缩略图，最多保留 128 张，仍在屏幕上的除外，查看时才解码原图。

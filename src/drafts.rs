@@ -115,15 +115,11 @@ impl Drafts {
     }
 
     /// A message arrived, so it is not offered again. It may have been kept
-    /// when nobody knew. Returns the files that nothing needs any more.
-    pub fn arrived(&mut self, session: &str, request: Uuid) -> Vec<Attached> {
-        let Some(drafts) = self.0.get_mut(session) else {
-            return Vec::new();
-        };
-        let all = std::mem::take(drafts).into_iter();
-        let (gone, left): (VecDeque<_>, _) = all.partition(|draft| draft.request == Some(request));
-        *drafts = left;
-        gone.into_iter().filter_map(|draft| draft.file).collect()
+    /// when nobody knew.
+    pub fn arrived(&mut self, session: &str, request: Uuid) {
+        if let Some(drafts) = self.0.get_mut(session) {
+            drafts.retain(|draft| draft.request != Some(request));
+        }
     }
 }
 

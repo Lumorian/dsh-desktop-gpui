@@ -1,24 +1,24 @@
 //! Client-side identities survive lost HTTP responses and session switches.
+use crate::pictures::Version;
 use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 struct Submission {
     text: String,
-    file: Option<PathBuf>,
+    file: Option<Version>,
     id: Uuid,
 }
 
 #[derive(Default)]
 pub struct Outbox(HashMap<String, Submission>);
 impl Outbox {
-    pub fn request(&mut self, session: &str, text: &str, file: Option<&Path>) -> Uuid {
+    /// A file that changed makes another message. The Harness would take it
+    /// for the earlier one, and leave it out.
+    pub fn request(&mut self, session: &str, text: &str, file: Option<Version>) -> Uuid {
         if let Some(previous) = self.0.get(session)
             && previous.text == text
-            && previous.file.as_deref() == file
+            && previous.file == file
         {
             return previous.id;
         }
@@ -27,7 +27,7 @@ impl Outbox {
             session.into(),
             Submission {
                 text: text.into(),
-                file: file.map(Path::to_owned),
+                file,
                 id,
             },
         );
@@ -105,7 +105,11 @@ mod tests {
         o.complete("a");
         let b = o.request("a", "hello", None);
         assert_ne!(a, b);
-        assert_ne!(b, o.request("a", "hello", Some(Path::new("log"))));
+        let mut log = |content| o.request("a", "hello", Some(("log".into(), Some(content))));
+        let c = log(1);
+        assert_ne!(b, c);
+        assert_eq!(c, log(1));
+        assert_ne!(c, log(2));
     }
     #[test]
     fn cancelled_or_acknowledged_approvals_do_not_reappear() {

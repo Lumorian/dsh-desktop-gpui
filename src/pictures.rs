@@ -113,6 +113,9 @@ enum Slot {
     Failed(SharedString),
 }
 
+/// A path, and a hash of what the file held.
+pub type Version = (std::path::PathBuf, Option<u64>);
+
 /// A file that the next message takes along.
 #[derive(Clone)]
 pub struct Attached {
@@ -148,8 +151,8 @@ impl Attached {
         }
     }
     /// The same for two choices, as long as the file did not change.
-    pub fn version(&self) -> (&std::path::Path, Option<u64>) {
-        (&self.path, self.content)
+    pub fn version(&self) -> Version {
+        (self.path.clone(), self.content)
     }
     pub fn name(&self) -> String {
         let name = self.path.file_name().unwrap_or_default();
@@ -865,21 +868,18 @@ mod tests {
         fn a_draft_that_arrived_frees_its_thumbnail() {
             let (mut stage, _jobs) = Stage::alone();
             let path = path();
-            let small = [(600, Err(anyhow::anyhow!("timeout"))), (500, Ok(json!({})))].map(
-                |(width, reply)| {
-                    write(&mut stage, "hello");
-                    let small = attach(&mut stage, &path, width);
-                    stage.shows("");
-                    assert!(stage.act(|_, _, cx| small.is_asset_cached(cx)));
-                    stage.act(|app, w, cx| app.send(w, cx));
-                    write(&mut stage, "next");
-                    stage.tell(Update::Response("session/prompt", 0, reply));
-                    small
-                },
-            );
-            assert!(!stage.shows("switch-draft"));
-            for small in small {
-                assert!(!stage.act(|_, _, cx| small.is_asset_cached(cx)));
+            for reply in [Err(anyhow::anyhow!("timeout")), Ok(json!({}))] {
+                let arrived = reply.is_ok();
+                write(&mut stage, "hello");
+                let small = attach(&mut stage, &path, 600);
+                let cached = |stage: &mut Stage| stage.act(|_, _, cx| small.is_asset_cached(cx));
+                stage.shows("");
+                assert!(cached(&mut stage));
+                stage.act(|app, w, cx| app.send(w, cx));
+                write(&mut stage, "next");
+                stage.tell(Update::Response("session/prompt", 0, reply));
+                assert_eq!(stage.shows("switch-draft"), !arrived);
+                assert_eq!(cached(&mut stage), !arrived);
             }
         }
         /// The reply can also come while another session is open.

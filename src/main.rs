@@ -828,10 +828,10 @@ impl Desktop {
     }
     fn prompt(&mut self, mut sent: Draft, cx: &App) {
         let file = sent.file.as_ref().map(|file| file.path.clone());
-        let request_id = *sent.request.get_or_insert_with(|| {
-            self.outbox
-                .request(&self.session, &sent.text, file.as_deref())
-        });
+        let version = sent.file.as_ref().map(pictures::Attached::version);
+        let request_id = *sent
+            .request
+            .get_or_insert_with(|| self.outbox.request(&self.session, &sent.text, version));
         if !self.jobs.as_ref().is_some_and(|tx| {
             tx.send(Job::Prompt(
                 self.epoch,
@@ -1155,9 +1155,7 @@ impl Desktop {
                         if let Some(sent) = self.pending.take() {
                             let session = self.session.clone();
                             if let Some(request) = sent.request {
-                                for file in self.drafts.arrived(&session, request) {
-                                    file.release(w, cx);
-                                }
+                                self.drafts.arrived(&session, request);
                             }
                             self.used_up(&session, &sent, w, cx);
                         }
