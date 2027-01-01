@@ -185,6 +185,8 @@ struct Sent {
     /// The command reads its line, which stays in the composer until the
     /// outcome is known.
     input: bool,
+    /// The log of the session, which this client saves to a file.
+    export: bool,
 }
 
 #[derive(Default)]
@@ -208,7 +210,8 @@ pub struct Slash {
     /// Every command that a session has had. A line that names one stays a
     /// command when a plugin takes it away.
     seen: HashMap<String, Vec<Value>>,
-    pub notice: String,
+    /// Where the log of a session was saved, until the user writes there.
+    pub saved: HashMap<String, String>,
     scroll: ScrollHandle,
 }
 impl Slash {
@@ -217,6 +220,7 @@ impl Slash {
         *self = Self {
             running: std::mem::take(&mut self.running),
             seen: std::mem::take(&mut self.seen),
+            saved: std::mem::take(&mut self.saved),
             ..Self::default()
         };
     }
@@ -267,13 +271,16 @@ impl Desktop {
     pub fn commands_disconnected(&mut self, reason: &str, cx: &App) {
         let waiting = self.slash.waiting.take();
         let running = std::mem::take(&mut self.slash.running);
-        self.slash.reset();
         if let Some(sent) = waiting {
             self.not_sent(sent, format!("{reason} · 指令未发送，已保留草稿"), cx);
         }
         for sent in running.into_values() {
             if let Some(draft) = sent.draft {
-                let note = format!("{reason} · {UNKNOWN}");
+                let unknown = match sent.export {
+                    true => "不确定日志是否已导出，请查看所选的位置",
+                    false => UNKNOWN,
+                };
+                let note = format!("{reason} · {unknown}");
                 self.keep(&sent.session, Draft { note, ..draft }, cx);
             }
         }
@@ -329,7 +336,7 @@ impl Desktop {
         }
     }
     pub fn slash_typed(&mut self, cx: &App) {
-        self.slash.notice.clear();
+        self.slash.saved.remove(&self.session);
         self.slash.selected = None;
         self.slash.scroll = ScrollHandle::new();
         let text = self.composer.read(cx).value();
@@ -467,7 +474,7 @@ impl Desktop {
             }
             Route::Export => {
                 self.used_up(&self.session.clone(), &sent, w, cx);
-                self.pick_archive(cx);
+                self.pick_archive(sent, cx);
             }
             Route::Run { line, input } => {
                 if !self.execute(&line, Some(sent.clone()), input) {
@@ -493,6 +500,7 @@ impl Desktop {
                 session,
                 draft,
                 input,
+                export: false,
             };
             self.slash.running.insert(id, sent);
         }
@@ -550,7 +558,7 @@ impl Desktop {
             self.used_up(&session, &sent, w, cx);
         }
     }
-    fn pick_archive(&mut self, cx: &mut Context<Self>) {
+    fn pick_archive(&mut self, sent: Draft, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let folder = std::env::home_dir().unwrap_or_default();
         let downloads = folder.join("Downloads");
@@ -562,30 +570,56 @@ impl Desktop {
         let name = format!("dsh-session-{session}.zip");
         let path = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn(async move |view, cx| {
-            if let Ok(Ok(Some(path))) = path.await {
-                let _ = view.update(cx, |this, cx| this.save_archive(session, path, cx));
-            }
+            // Without an answer, there was no dialog.
+            let path = path.await.unwrap_or_else(|e| Err(e.into()));
+            let _ = view.update(cx, |this, cx| this.archive_chosen(session, sent, path, cx));
         })
         .detach();
     }
-    pub fn save_archive(
+    /// The dialog is gone. To close it is to give up, which needs no reason.
+    /// By now, another session can be open.
+    pub fn archive_chosen(
         &mut self,
         session: String,
-        path: std::path::PathBuf,
+        sent: Draft,
+        path: anyhow::Result<Option<std::path::PathBuf>>,
         cx: &mut Context<Self>,
     ) {
-        if self.hand_over(Job::Export(session, path)) {
-            self.slash.notice = "正在导出会话日志…".into();
-        } else {
-            self.error = "未连接 Harness，日志未导出".into();
+        let id = uuid::Uuid::new_v4().to_string();
+        let problem = match path {
+            Ok(None) => return,
+            Ok(Some(path)) => {
+                let job = Job::Export(id.clone(), session.clone(), path);
+                (!self.hand_over(job)).then(|| anyhow::anyhow!("未连接 Harness"))
+            }
+            Err(e) => Some(e),
+        };
+        let sent = Sent {
+            session,
+            draft: Some(sent),
+            input: false,
+            export: true,
+        };
+        self.slash.running.insert(id.clone(), sent);
+        if let Some(e) = problem {
+            self.archive_saved(&id, Err(e), cx);
         }
         cx.notify();
     }
-    pub fn archive_saved(&mut self, result: anyhow::Result<Value>) {
-        self.slash.notice.clear();
+    pub fn archive_saved(&mut self, id: &str, result: anyhow::Result<Value>, cx: &App) {
+        let Some(sent) = self.slash.running.remove(id) else {
+            return;
+        };
         match result {
-            Ok(saved) => self.slash.notice = format!("会话日志已导出到 {}", s(&saved["path"])),
-            Err(e) => self.error = format!("会话日志未导出 · {e}"),
+            Ok(saved) => {
+                let path = s(&saved["path"]).to_owned();
+                self.slash.saved.insert(sent.session, path);
+            }
+            Err(e) => {
+                let note = format!("会话日志未导出 · {e}");
+                let draft = sent.draft.unwrap_or_default();
+                self.keep(&sent.session, Draft { note, ..draft }, cx);
+            }
         }
     }
     fn slash_menu(&self, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -644,11 +678,19 @@ impl Desktop {
             .child(menu);
         Some(deferred(above).into_any_element())
     }
-    /// What the command in the draft reads, or how an export ended.
+    /// How an export ended, what the command in the draft reads, or that an
+    /// export is not done yet.
     pub fn slash_hint(&self, cx: &App) -> Option<Div> {
-        if !self.slash.notice.is_empty() {
-            return Some(small(self.slash.notice.clone()));
-        }
+        let mut running = self.slash.running.values();
+        let exporting = running.any(|sent| sent.export && sent.session == self.session);
+        let saved = self.slash.saved.get(&self.session);
+        let line = saved
+            .map(|path| format!("会话日志已导出到 {path}"))
+            .or_else(|| self.command_hint(cx))
+            .or_else(|| exporting.then(|| "正在导出会话日志…".into()))?;
+        Some(small(line.clone()).mark(format!("text {line}")))
+    }
+    fn command_hint(&self, cx: &App) -> Option<String> {
         let text = self.composer.read(cx).value();
         let (name, _) = split(&text)?;
         if !text.contains(char::is_whitespace) {
@@ -657,7 +699,7 @@ impl Desktop {
         let command = find(self.slash.commands.as_ref()?, name)?;
         let hint = command["input"]["hint"].as_str()?;
         let about = known(command).map_or(s(&command["description"]), |at| KNOWN[at].3);
-        Some(small(format!("/{name} {hint} · {about}")))
+        Some(format!("/{name} {hint} · {about}"))
     }
     /// Plan mode is easy to forget, and changes what a message does.
     pub fn plan_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {

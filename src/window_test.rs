@@ -578,9 +578,9 @@ fn text_for_an_unlisted_question_returns_with_it() {
     ] {
         let (mut stage, _jobs) = Stage::alone();
         stage.act(|app, _, _| {
-            let earlier = crate::drafts::Draft {
+            let earlier = Draft {
                 text: "earlier".into(),
-                ..Default::default()
+                ..Draft::default()
             };
             app.drafts.save("test", earlier);
         });
@@ -2174,6 +2174,7 @@ fn a_bare_command_that_failed_is_found_again() {
         commands(&mut stage);
         let id = run(&mut stage, &jobs, "/compact", "");
         compose(&mut stage, "next");
+        assert!(!stage.shows(EXPORTING), "this saves no log");
         enter(&mut stage, "other");
         end(&mut stage, &id, failures()[at].1.take());
         enter(&mut stage, "test");
@@ -2692,6 +2693,139 @@ fn a_command_of_the_client_leaves_the_composer() {
         assert_eq!(composed(&mut stage), Default::default());
         assert!(stage.act(|app, _, _| app.panel == panel));
         assert!(executed(&jobs).is_empty());
+    }
+}
+
+/// The end of the dialog that /export opens.
+fn choose(stage: &mut Stage, session: &str, place: anyhow::Result<Option<&str>>) {
+    let line = Draft {
+        text: "/export".into(),
+        command: Some(true),
+        ..Draft::default()
+    };
+    let place = place.map(|place| place.map(Into::into));
+    stage.act(|app, _, cx| app.archive_chosen(session.into(), line, place, cx));
+}
+/// Start to save the log of the open session. Returns the request.
+fn export(stage: &mut Stage, jobs: &Receiver<Job>) -> String {
+    let (session, epoch) = stage.act(|app, _, _| (app.session.clone(), app.epoch));
+    let list = json!([{"name":"export","definitionId":"@deepseek-ai/dsh-session-log-export"}]);
+    stage.tell(Update::Response("commands/list", epoch, Ok(list)));
+    compose(stage, "/export");
+    send(stage);
+    assert_eq!(composed(stage), Default::default());
+    choose(stage, &session, Ok(Some("log.zip")));
+    let id = jobs.try_iter().find_map(|job| match job {
+        Job::Export(id, of, _) => Some((id, of)),
+        _ => None,
+    });
+    let (id, of) = id.expect("nothing was asked for");
+    assert_eq!(of, session);
+    id
+}
+const EXPORTING: &str = "text 正在导出会话日志…";
+
+/// The user goes on while the log is saved. If that fails, the line and the
+/// reason are in the session that it was for.
+#[test]
+fn an_export_that_failed_is_found_in_its_session() {
+    for away in [false, true] {
+        for lost in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            let id = export(&mut stage, &jobs);
+            assert!(stage.shows(EXPORTING));
+            compose(&mut stage, "next");
+            if away {
+                enter(&mut stage, "other");
+                assert!(!stage.shows(EXPORTING), "this is another session");
+            }
+            if lost {
+                reconnect(&mut stage);
+            } else {
+                let full = Err(anyhow::anyhow!("disk is full"));
+                stage.tell(Update::Long(id, "session.export", full));
+            }
+            if away {
+                assert_eq!(composed(&mut stage), Default::default());
+                assert!(!stage.shows("switch-draft"));
+                enter(&mut stage, "test");
+            }
+            assert!(!stage.shows(EXPORTING));
+            assert_eq!(composed(&mut stage).0, "next");
+            stage.click("switch-draft");
+            let (text, _, error) = composed(&mut stage);
+            assert_eq!(text, "/export");
+            let reason = if lost {
+                "不确定日志是否已导出"
+            } else {
+                "disk is full"
+            };
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+}
+
+/// Each session tells about its own file, until the user goes on there.
+#[test]
+fn an_export_is_told_about_in_its_session() {
+    let (mut stage, jobs) = Stage::alone();
+    let done = |stage: &mut Stage, id: String, path: &str| {
+        let saved = Ok(json!({"path":path}));
+        stage.tell(Update::Long(id, "session.export", saved));
+    };
+    let told = |stage: &mut Stage| {
+        ["a", "b"].map(|name| stage.shows(&format!("text 会话日志已导出到 {name}")))
+    };
+    let first = export(&mut stage, &jobs);
+    enter(&mut stage, "other");
+    let second = export(&mut stage, &jobs);
+    done(&mut stage, first, "a");
+    assert_eq!(told(&mut stage), [false, false]);
+    assert!(stage.shows(EXPORTING), "this one is not done");
+    done(&mut stage, second, "b");
+    assert_eq!(told(&mut stage), [false, true]);
+    enter(&mut stage, "test");
+    assert_eq!(told(&mut stage), [true, false]);
+    assert!(!stage.shows("switch-draft") && !stage.shows(EXPORTING));
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("n");
+    assert_eq!(told(&mut stage), [false, false]);
+    enter(&mut stage, "other");
+    assert_eq!(told(&mut stage), [false, true]);
+}
+
+/// Closing the dialog is a decision. That there is none, or nobody to ask for
+/// the log, is not.
+#[test]
+fn an_export_can_be_given_up() {
+    for away in [false, true] {
+        for (place, connected, reason) in [
+            (Ok(None), true, ""),
+            (Err(anyhow::anyhow!("no portal")), true, "no portal"),
+            (Ok(Some("log.zip")), false, "未连接"),
+        ] {
+            let (mut stage, jobs) = Stage::alone();
+            if away {
+                enter(&mut stage, "other");
+            }
+            if !connected {
+                stage.act(|app, _, _| app.jobs = None);
+            }
+            choose(&mut stage, "test", place);
+            assert!(!jobs.try_iter().any(|job| matches!(job, Job::Export(..))));
+            if away {
+                assert_eq!(composed(&mut stage), Default::default());
+                assert!(!stage.shows("switch-draft"));
+                enter(&mut stage, "test");
+            }
+            assert_eq!(stage.shows("switch-draft"), !reason.is_empty());
+            if !reason.is_empty() {
+                stage.click("switch-draft");
+                let (text, _, error) = composed(&mut stage);
+                assert_eq!(text, "/export");
+                assert!(error.contains(reason), "{error}");
+            }
+        }
     }
 }
 

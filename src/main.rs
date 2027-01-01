@@ -1325,7 +1325,7 @@ impl Desktop {
             Update::Watched(key, None) => self.ask_unwatched(&key, cx),
             Update::Long(subject, method, result) => match method {
                 "commands/execute" => self.command_done(&subject, result, w, cx),
-                "session.export" => self.archive_saved(result),
+                "session.export" => self.archive_saved(&subject, result, cx),
                 "session/projections" if subject == self.session => {
                     if let Ok(values) = result {
                         let seq = values["asOf"].as_u64().unwrap_or_default();

@@ -616,8 +616,13 @@ mod tests {
         stage.until("the end of plan mode", |app| !app.planning);
 
         let archive = folder().join("log.zip");
-        stage.act(|app, _, cx| app.save_archive(app.session.clone(), archive.clone(), cx));
-        stage.until("the archive", |app| app.slash.notice.contains("已导出"));
+        stage.act(|app, _, cx| {
+            let (session, line) = (app.session.clone(), Default::default());
+            app.archive_chosen(session, line, Ok(Some(archive.clone())), cx);
+        });
+        stage.until("the archive", |app| {
+            app.slash.saved.contains_key(&app.session)
+        });
         assert!(std::fs::read(&archive).unwrap().starts_with(b"PK"));
 
         let picture = folder().join("demo/chart.png");

@@ -749,7 +749,7 @@ pub enum Job {
     Long(String, &'static str, Value, Option<Attached>),
     /// Save the log of a session under a path. Like a [`Job::Long`], but the
     /// reply is a file.
-    Export(String, PathBuf),
+    Export(String, String, PathBuf),
 }
 /// A new file that nobody else can read, like the session that it is for.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
@@ -882,9 +882,9 @@ fn execute(api: &Api, job: Job) -> Update {
             }
             Update::Long(subject, method, result)
         }
-        Job::Export(session, path) => {
+        Job::Export(subject, session, path) => {
             let result = api.export(&session, &path);
-            Update::Long(session, "session.export", result)
+            Update::Long(subject, "session.export", result)
         }
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
             "session/prompt",
