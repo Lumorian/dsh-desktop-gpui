@@ -317,18 +317,23 @@ impl Desktop {
             .child(self.nav("options", "ellipsis", "更多", Panel::Settings, cx))
     }
     fn entry(&self, i: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let base = row()
-            .id(("entry", i))
-            .w_full()
-            .h(px(34.))
-            .gap(px(6.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .px_2()
-            .hover(|x| x.bg(rgb(TINT)));
+        // Rows move, so each is known by what it is for.
+        let base = |id: String| {
+            row()
+                .id(SharedString::from(id.clone()))
+                .mark(id)
+                .w_full()
+                .h(px(34.))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .px_2()
+                .hover(|x| x.bg(rgb(TINT)))
+        };
         Some(match self.filtered.get(i)?.clone() {
             workspace::Entry::Folder(id, label) => {
                 let closed = self.registry.collapsed.contains(&id);
+                let base = base(format!("folder-{id}"));
                 base.child(
                     icon(if id == "pins" {
                         "pin"
@@ -361,6 +366,7 @@ impl Desktop {
                 } else {
                     "workspace/pinSession"
                 };
+                let base = base(format!("session-{sid}"));
                 base.pl(px(if self.registry.flat { 8. } else { 30. }))
                     .when(active, |x| x.bg(rgb(TINT)))
                     .child(fill().truncate().child(title(v)))
@@ -714,6 +720,21 @@ impl Desktop {
         };
         let disabled = self.blocked()
             || (self.composer.read(cx).text().len() == 0 && self.attachment.is_none());
+        // A press for one draft is no click for the next, which can also be
+        // there before it is drawn.
+        let shown = self.draft_shown();
+        let send = div().id(SharedString::from(format!("{shown:?}"))).child(
+            primary("send", "send", "")
+                .mark("send")
+                .rounded_full()
+                .size(px(32.))
+                .when(disabled, |x| x.bg(rgb(0xb1c9fb)))
+                .on_click(once(cx.listener(move |this, _, w, cx| {
+                    if this.draft_shown() == shown {
+                        this.send(w, cx);
+                    }
+                }))),
+        );
         col()
             .w_full()
             .flex_shrink_0()
@@ -924,16 +945,7 @@ impl Desktop {
                                                     ))),
                                             )
                                         })
-                                        .child(
-                                            primary("send", "send", "")
-                                                .mark("send")
-                                                .rounded_full()
-                                                .size(px(32.))
-                                                .when(disabled, |x| x.bg(rgb(0xb1c9fb)))
-                                                .on_click(once(
-                                                    cx.listener(|this, _, w, cx| this.send(w, cx)),
-                                                )),
-                                        ),
+                                        .child(send),
                                 ),
                         ),
                     ),
@@ -1180,6 +1192,14 @@ impl Desktop {
             );
         }
         if let Some(change) = &self.confirm {
+            let apply = primary("apply", "check", "确认").mark("apply");
+            let apply = apply.on_click(once(cx.listener(|this, _, _, cx| {
+                if let Some(change) = this.confirm.take() {
+                    let (method, args) = change.rpc();
+                    this.call(method, args);
+                    cx.notify();
+                }
+            })));
             body = body.child(
                 col()
                     .rounded_md()
@@ -1201,15 +1221,7 @@ impl Desktop {
                                     cx.notify()
                                 },
                             )))
-                            .child(primary("apply", "check", "确认").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    if let Some(change) = this.confirm.take() {
-                                        let (method, args) = change.rpc();
-                                        this.call(method, args);
-                                        cx.notify();
-                                    }
-                                },
-                            ))),
+                            .child(apply),
                     ),
             );
         }
@@ -1228,17 +1240,20 @@ impl Desktop {
         )
     }
     fn inventory_item(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let item = row()
-            .id(("inv", i))
-            .w_full()
-            .h(px(54.))
-            .px_3()
-            .border_b_1()
-            .border_color(rgb(LINE_COLOR))
-            .text_sm();
+        let item = |id: String| {
+            row()
+                .id(SharedString::from(id.clone()))
+                .mark(id)
+                .w_full()
+                .h(px(54.))
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(LINE_COLOR))
+                .text_sm()
+        };
         if self.panel == Panel::Tasks {
             let task = &self.tasks[i];
-            return item
+            return item(format!("task-{i}"))
                 .child(icon("clock"))
                 .child(fill().truncate().child(s(&task["title"]).to_owned()))
                 .child(small(s(&task["status"]).to_owned()));
@@ -1246,7 +1261,7 @@ impl Desktop {
         if self.panel == Panel::Workspaces {
             let f = &self.registry.folders[i];
             let id = s(&f["workspaceId"]).to_owned();
-            return item
+            return item(format!("workspace-{id}"))
                 .cursor_pointer()
                 .hover(|x| x.bg(rgb(PAPER)))
                 .child(icon("folder-open"))
@@ -1280,7 +1295,7 @@ impl Desktop {
                 permission_name(&id)
             }
             .to_string();
-            return item
+            return item(format!("option-{id}"))
                 .cursor_pointer()
                 .hover(|x| x.bg(rgb(PAPER)))
                 .child(icon(if mode { "agent-preset" } else { "shield" }))
@@ -1338,7 +1353,7 @@ impl Desktop {
                 this.panel(Panel::Chat, cx);
             });
             let (provider, model) = &self.models[i];
-            return item
+            return item(format!("model-{provider}/{model}"))
                 .cursor_pointer()
                 .hover(|x| x.bg(rgb(TINT)))
                 .child(fill().truncate().child(format!("{provider} / {model}")))
@@ -1369,7 +1384,8 @@ impl Desktop {
             )
         };
         let page = key.to_owned();
-        let mut item = item
+        let kind = if settings { "setting" } else { "plugin" };
+        let mut item = item(format!("{kind}-{key}"))
             .when(self.panel == Panel::Plugins, |x| {
                 x.h(px(68.)).border_b_0().px_0().gap_3().child(
                     row()
@@ -1390,8 +1406,7 @@ impl Desktop {
                     .child(small(sub)),
             )
             .when(settings, |x| {
-                x.mark(format!("setting-{page}"))
-                    .cursor_pointer()
+                x.cursor_pointer()
                     .hover(|x| x.bg(rgb(PAPER)))
                     .on_click(cx.listener(move |this, _, w, cx| this.open_form(&page, w, cx)))
                     .children(self.unsaved(key))

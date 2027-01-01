@@ -97,8 +97,8 @@ fn key(ask: &Ask) -> String {
         None => format!("call:{}:{}", ask.agent, ask.call),
     }
 }
-/// A click on the card of one question. When it arrives, another question may
-/// have taken the place of the card.
+/// A click on the card of one question. When it arrives, another question or
+/// the next step may have taken the place of the card.
 fn on_ask<F>(
     ask: &Ask,
     cx: &Context<Desktop>,
@@ -107,10 +107,11 @@ fn on_ask<F>(
 where
     F: Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
 {
-    let (id, view) = (key(ask), cx.weak_entity());
+    let (shown, view) = ((key(ask), ask.index), cx.weak_entity());
     move |_, w, cx| {
         let _ = view.update(cx, |this, cx| {
-            let at = this.desk.asks.iter().position(|ask| key(ask) == id);
+            let mut asks = this.desk.asks.iter();
+            let at = asks.position(|ask| (key(ask), ask.index) == shown);
             if let Some(at) = at {
                 act(this, at, w, cx);
                 this.sync_ask(w, cx);
@@ -905,10 +906,10 @@ impl Desktop {
                     .when(!busy && !waiting, |x| {
                         x.cursor_pointer()
                             .hover(|x| x.bg(rgb(PAPER)))
-                            .on_click(on_ask(ask, cx, move |this, at, _, _| {
+                            .on_click(once(on_ask(ask, cx, move |this, at, _, _| {
                                 this.engage_ask(at);
                                 this.desk.asks[at].choose(i);
-                            }))
+                            })))
                     })
             })
             .collect();

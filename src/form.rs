@@ -942,6 +942,7 @@ impl Desktop {
         // The reply replaces the form, so nothing may be typed until then.
         let writable = form.view["writable"] == true && !form.saving;
         let blocked = form.blocked();
+        let revision = form.view["revision"].clone();
         let dirty = !form.staged.is_empty();
         col()
             .flex_1()
@@ -1034,14 +1035,19 @@ impl Desktop {
                                 "保存"
                             },
                         )
-                        // Another revision can come while it is pressed.
-                        .id(SharedString::from(format!(
-                            "save-{}",
-                            form.view["revision"]
-                        )))
+                        // Another revision can come while it is pressed, and
+                        // right before the click.
+                        .id(SharedString::from(format!("save-{revision}")))
                         .mark("save-form")
                         .when(blocked, |x| x.opacity(0.45))
-                        .on_click(once(cx.listener(|this, _, _, cx| this.save_form(cx)))),
+                        .on_click(once(cx.listener(
+                            move |this, _, _, cx| {
+                                let now = this.form.as_ref().map(|form| &form.view["revision"]);
+                                if now == Some(&revision) {
+                                    this.save_form(cx);
+                                }
+                            },
+                        ))),
                     ),
             )
     }

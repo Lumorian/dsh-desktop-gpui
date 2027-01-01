@@ -1879,7 +1879,8 @@ fn plugins_change_one_at_a_time() {
     assert_eq!(&requests(&jobs)[0].1["requestId"], id);
 }
 
-/// The list can name another package while the button is held.
+/// The list can name another package while the button is held, or right in
+/// front of the click.
 #[test]
 fn a_plugin_is_confirmed_as_it_was_shown() {
     let list = |title: &str, source: &str| {
@@ -1888,16 +1889,26 @@ fn a_plugin_is_confirmed_as_it_was_shown() {
         Update::Response("pluginManager/listBundles", 0, Ok(list))
     };
     let seen = ("日历", "calendar@1");
-    for (title, source) in [seen, ("日记", "calendar@1"), ("日历", "calendar@2")] {
+    let others = [seen, ("日记", "calendar@1"), ("日历", "calendar@2")];
+    for (title, source, held) in others.iter().flat_map(|(title, source)| {
+        let case = |held| (*title, *source, held);
+        [case(true), case(false)]
+    }) {
         let (mut stage, jobs) = Stage::alone();
         stage.act(|app, _, cx| app.panel(crate::Panel::Plugins, cx));
         stage.tell(list(seen.0, seen.1));
         stage.click("switch-calendar");
         requests(&jobs);
         let at = stage.place("confirm-bundle").center();
-        stage.press_at(at);
-        stage.tell(list(title, source));
-        stage.release_at(at);
+        if held {
+            stage.press_at(at);
+            stage.tell(list(title, source));
+            stage.release_at(at);
+        } else {
+            stage.early_click_at(at, |app, w, cx| {
+                app.apply(list(title, source), w, cx);
+            });
+        }
         let same = (title, source) == seen;
         assert_eq!(requests(&jobs).len(), usize::from(same), "{title} {source}");
         if !same {
@@ -2275,6 +2286,22 @@ fn a_save_from_before_a_conflict_replaces_nothing() {
         stage.click_at(at);
         assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 5);
     }
+    // The click can also come before the latest values are drawn.
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    conflict(&mut stage, &jobs);
+    let at = stage.place("save-form").center();
+    let mut theirs = first();
+    theirs["size"] = json!(3);
+    let list = json!({"namespaces":[settings(5, theirs)]});
+    stage.early_click_at(at, |app, w, cx| {
+        app.apply(Update::Response("settings/describe", 0, Ok(list)), w, cx);
+    });
+    assert_eq!(saved(&jobs), None);
+    assert!(stage.shows("elsewhere-size"));
+    stage.click_at(at);
+    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 5);
 }
 
 /// What cannot be merged is shown, before a save replaces it.
@@ -5409,6 +5436,145 @@ fn enter_is_for_what_is_on_screen() {
     assert!(requests(&jobs).is_empty());
     stage.key("enter");
     assert_eq!(requests(&jobs)[0].1["outcome"]["value"], "allowed-once");
+}
+
+/// The button is for the same as Enter. News can come while it is held, or
+/// right in front of the click.
+#[test]
+fn a_click_sends_what_is_on_screen() {
+    let sends = |jobs: &Receiver<Job>| {
+        let send = |job: &Job| matches!(job, Job::Begin(..) | Job::Prompt(..));
+        jobs.try_iter().filter(send).count()
+    };
+    for (folder, held) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut stage, jobs) = Stage::alone();
+        let news = if folder {
+            home(&mut stage);
+            let other = json!({"type":"upsert","workspace":{"workspaceId":"other"}});
+            stage.tell(Update::Workspace(other));
+            compose(&mut stage, "hello");
+            Update::Workspace(json!({"type":"remove","workspaceId":"w"}))
+        } else {
+            // What was written for a question that ends comes back.
+            stage.tell(question("a", "1", "first"));
+            stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+            stage.click("fold-ask");
+            Update::Interaction(json!({"type":"cancel","eventId":"a"}))
+        };
+        let at = stage.place("send").center();
+        if held {
+            stage.press_at(at);
+            stage.tell(news);
+            stage.release_at(at);
+        } else {
+            stage.early_click_at(at, |app, w, cx| {
+                app.apply(news, w, cx);
+            });
+        }
+        assert_eq!(sends(&jobs), 0, "{folder} {held}");
+        stage.click("send");
+        assert_eq!(sends(&jobs), 1, "{folder} {held}");
+    }
+}
+
+/// The next question comes up under the pointer. Nobody has read it when a
+/// double click ends, or when a click comes before it is drawn.
+#[test]
+fn a_click_answers_the_question_on_screen() {
+    let (mut stage, _jobs) = Stage::alone();
+    let steps = ["one", "two", "three"].map(|text| choices(text)[0].clone());
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":"a",
+        "agentId":"test","request":{"questions":steps}}),
+    ));
+    let answers = |stage: &mut Stage| {
+        stage.act(|app, _, _| {
+            let drafts = app.desk.asks[0].drafts.iter();
+            drafts
+                .map(|draft| draft.selected.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let at = stage.place("choice-1").center();
+    stage.click_at(at);
+    stage.click_again_at(at);
+    assert_eq!(asked(&mut stage).unwrap().0, "two");
+    assert_eq!(answers(&mut stage), [[1], [0], [0]]);
+    stage.early_click_at(at, |app, w, cx| {
+        app.desk.asks[0].go(1);
+        app.sync_ask(w, cx);
+    });
+    assert_eq!(asked(&mut stage).unwrap().0, "three");
+    assert_eq!(answers(&mut stage), [[1], [0], [0]]);
+}
+
+/// Rows move when a list changes, also while the button is held.
+#[test]
+fn a_press_on_one_row_is_no_click_on_the_next() {
+    let (mut stage, jobs) = Stage::alone();
+    let models = |names: &[&str]| -> Vec<(String, String)> {
+        let models = names
+            .iter()
+            .map(|name| ("p".to_owned(), (*name).to_owned()));
+        models.collect()
+    };
+    let chosen = || {
+        let sent = requests(&jobs).into_iter();
+        let sent = sent.filter(|(method, _)| *method == "session/selectModel");
+        sent.map(|(_, args)| args["request"]["model"].clone())
+            .collect::<Vec<_>>()
+    };
+    stage.act(|app, _, cx| {
+        app.panel(crate::Panel::Models, cx);
+        app.models = models(&["big", "small"]);
+    });
+    let at = stage.place("model-p/small").center();
+    stage.press_at(at);
+    stage.act(|app, _, _| app.models = models(&["new", "big", "small"]));
+    stage.draw();
+    stage.release_at(at);
+    assert!(chosen().is_empty());
+    stage.click("model-p/small");
+    assert_eq!(chosen(), ["small"]);
+    // The same in the sidebar, where a session moves up when it goes on.
+    let (mut stage, _jobs) = Stage::alone();
+    let sessions = |stage: &mut Stage, ids: &[&str]| {
+        let items = ids.iter().map(|id| json!({"sessionId":id,"title":id}));
+        let list = json!({"items":items.collect::<Vec<_>>()});
+        stage.act(|app, _, _| app.registry.flat = true);
+        stage.tell(Update::Response("session/list", 0, Ok(list)));
+    };
+    sessions(&mut stage, &["test", "a", "b"]);
+    let at = stage.place("session-a").center();
+    stage.press_at(at);
+    sessions(&mut stage, &["test", "b", "a"]);
+    stage.release_at(at);
+    assert_eq!(stage.act(|app, _, _| app.session.clone()), "test");
+    stage.click("session-a");
+    assert_eq!(stage.act(|app, _, _| app.session.clone()), "a");
+}
+
+/// The warning can come up under the pointer.
+#[test]
+fn a_double_click_confirms_no_change_of_a_plugin() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.act(|app, _, cx| {
+        app.panel(crate::Panel::Settings, cx);
+        app.confirm = Some(crate::Change {
+            key: "demo".into(),
+            enable: false,
+            revision: None,
+        });
+    });
+    let changed = || {
+        let sent = requests(&jobs).into_iter();
+        sent.filter(|(method, _)| *method == "pluginManager/setPluginEnabled")
+            .count()
+    };
+    stage.click_again("apply");
+    assert_eq!(changed(), 0);
+    stage.click("apply");
+    assert_eq!(changed(), 1);
 }
 
 /// Many tools draw a progress symbol over itself, in color.

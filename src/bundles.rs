@@ -285,6 +285,21 @@ impl Desktop {
             self.bundles.outcome = Some(Outcome::failure(text));
         }
     }
+    /// What the user has to confirm, and about which plugin.
+    fn asked(&self) -> Option<(String, String)> {
+        let (name, change) = self.bundles.confirm.as_ref()?;
+        let found = self.bundles.items.iter().find(|item| item["name"] == *name);
+        let title = found.map(name_of).unwrap_or_else(|| name.clone());
+        let text = match change {
+            Change::Enable(true) => {
+                format!("启用 {title}？插件在本机以你的权限运行，并写入共享配置。")
+            }
+            Change::Enable(false) => format!("停用 {title}？使用它的会话会失去相应功能。"),
+            Change::Remove => format!("卸载 {title}？插件文件会从当前配置中移除。"),
+        };
+        let about = found.map_or_else(|| format!("包名 {name}"), identity);
+        Some((text, about))
+    }
     pub fn change_bundle(&mut self, cx: &mut Context<Self>) {
         if self.bundles.busy.is_some() {
             return;
@@ -502,19 +517,9 @@ impl Desktop {
                 )),
             );
         }
-        if let Some((name, change)) = &self.bundles.confirm {
-            let found = self.bundles.items.iter().find(|item| item["name"] == *name);
-            let title = found.map(name_of).unwrap_or_else(|| name.clone());
-            let text = match change {
-                Change::Enable(true) => {
-                    format!("启用 {title}？插件在本机以你的权限运行，并写入共享配置。")
-                }
-                Change::Enable(false) => format!("停用 {title}？使用它的会话会失去相应功能。"),
-                Change::Remove => format!("卸载 {title}？插件文件会从当前配置中移除。"),
-            };
-            let about = found.map_or_else(|| format!("包名 {name}"), identity);
-            // It only confirms what was there when it was pressed.
-            let asked = SharedString::from(format!("{text} {about}"));
+        if let Some(asked) = self.asked() {
+            let (text, about) = asked.clone();
+            let id = SharedString::from(format!("{text} {about}"));
             let question = col().flex_1().min_w_0().gap_1().child(text);
             return Some(
                 base(0xfff6e0).child(
@@ -528,11 +533,14 @@ impl Desktop {
                         )))
                         .child(
                             primary("apply", "check", "确认")
-                                .id(asked)
+                                .id(id)
                                 .mark("confirm-bundle")
-                                .on_click(once(
-                                    cx.listener(|this, _, _, cx| this.change_bundle(cx)),
-                                )),
+                                .on_click(once(cx.listener(move |this, _, _, cx| {
+                                    // It only confirms what was there.
+                                    if this.asked().as_ref() == Some(&asked) {
+                                        this.change_bundle(cx);
+                                    }
+                                }))),
                         ),
                 ),
             );

@@ -715,10 +715,15 @@ impl Shells {
                                     .mark(format!("close-{}", info.id))
                                     .size(px(22.))
                                     .px_0()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close(&close, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            // By the second click, the next tab is there.
+                                            if event.click_count() < 2 {
+                                                this.close(&close, cx);
+                                            }
+                                        },
+                                    )),
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                                 let open = this.shows(&show);
@@ -1776,6 +1781,13 @@ mod tests {
         assert_eq!(closed(), [] as [Value; 0]);
         stage.click_at(at);
         assert_eq!(closed(), ["c"]);
+        // A double click closes one. The next has moved there by then.
+        list(&mut stage, &["a", "b", "c"]);
+        let at = stage.place("close-b").center();
+        stage.click_at(at);
+        list(&mut stage, &["a", "c"]);
+        stage.click_again_at(at);
+        assert_eq!(closed(), ["b"]);
     }
 
     /// The user writes in one terminal, and another one takes its place. What

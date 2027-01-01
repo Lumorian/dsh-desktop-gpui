@@ -1,9 +1,10 @@
-//! What Enter is for. News can change that at any time, and a key that comes
-//! before the next frame is still meant for what the user sees.
+//! What Enter and the buttons for it are for. News can change that at any
+//! time, and what comes before the next frame is still meant for what the user
+//! sees.
 use super::*;
 use crate::slash::Meaning;
 
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     /// The draft, by how often it was exchanged, the folder of a session that
     /// it would start, and its file with whether that is still being read.
