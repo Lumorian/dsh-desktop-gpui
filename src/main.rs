@@ -1080,7 +1080,7 @@ impl Desktop {
                     return true;
                 }
                 if method == "skills/list" {
-                    self.skills_loaded(result, cx);
+                    self.skills_loaded(result, w, cx);
                     return true;
                 }
                 if method.starts_with("pluginManager/") {

@@ -2382,6 +2382,8 @@ fn a_line_waits_for_the_current_commands() {
     send(&mut stage);
     assert_eq!(phase(), reads);
     stage.tell(Update::Response("commands/list", 1, Ok(json!([]))));
+    assert_eq!(phase(), nothing, "it can be a skill");
+    skills(&mut stage, json!([]));
     assert_eq!(phase(), sent("session/prompt", "other", "/new y"));
 }
 
@@ -2468,6 +2470,12 @@ fn commands(stage: &mut Stage) {
     let list = json!([{"name":"compact"},{"name":"goal","input":{"attachments":true}},
         {"name":"note","input":{}}]);
     stage.tell(Update::Response("commands/list", epoch, Ok(list)));
+}
+/// Without them, nobody knows whether a name is that of a skill.
+fn skills(stage: &mut Stage, list: Value) {
+    let epoch = stage.act(|app, _, _| app.epoch);
+    let list = Ok(json!({"skills":list}));
+    stage.tell(Update::Response("skills/list", epoch, list));
 }
 /// Commands that were sent, as request, session, line and file.
 fn executed(jobs: &Receiver<Job>) -> Vec<(String, String, String, String)> {
@@ -2945,6 +2953,7 @@ fn a_message_that_failed_can_be_found_again() {
     });
     compose(&mut stage, "next");
     commands(&mut stage);
+    skills(&mut stage, json!([]));
     assert!(hint(&mut stage).contains("无法发送"));
     stage.click("switch-draft");
     assert_eq!(composed(&mut stage).0, "/src holds the code");
@@ -3501,6 +3510,7 @@ fn a_line_that_waited_leaves_the_next_one_alone() {
     let kept = composed(&mut stage);
     assert!(kept.2.contains("timeout"));
     stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+    skills(&mut stage, json!([]));
     assert_eq!(messages(&jobs)[0].0, "/src holds the code");
     reply(&mut stage, true);
     enter(&mut stage, "other");
@@ -3627,8 +3637,7 @@ fn the_highlighted_command_is_the_one_that_runs() {
     // A command can also take the place of a skill that has its name.
     let (mut stage, jobs) = Stage::alone();
     list(&mut stage, &[]);
-    let skills = json!({"skills":[{"name":"note","description":""}]});
-    stage.tell(Update::Response("skills/list", 0, Ok(skills)));
+    skills(&mut stage, json!([{"name":"note","description":""}]));
     stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
     stage.write("/no");
     let at = stage.place("slash-note").center();
@@ -3683,6 +3692,7 @@ fn a_command_that_is_gone_is_not_sent_as_a_message() {
             }
             send(&mut stage);
             stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+            skills(&mut stage, json!([]));
             assert!(executed(&jobs).is_empty());
             let (text, file, error) = composed(&mut stage);
             assert_eq!((&*text, &*file), (LINE, attached));
@@ -3702,6 +3712,7 @@ fn a_line_stays_a_command_while_it_is_written() {
     let listed = |stage: &mut Stage, list: &Value| {
         let epoch = stage.act(|app, _, _| app.epoch);
         stage.tell(Update::Response("commands/list", epoch, Ok(list.clone())));
+        skills(stage, json!([]));
     };
     let changed = |stage: &mut Stage, list: &Value| {
         commands_changed(stage);
@@ -3712,10 +3723,14 @@ fn a_line_stays_a_command_while_it_is_written() {
     };
     // It is picked from the menu or written by hand, and the command is gone
     // or takes no text any more. Meanwhile, the user can go on writing, look
-    // at another session or lose the connection.
+    // at another session or lose the connection. They can also write it only
+    // after that, out of habit.
     for picked in [false, true] {
         for left in [json!([]), json!([{"name":"note"}])] {
-            for way in ["", "written on", "away", "offline"] {
+            for way in ["", "written on", "away", "offline", "late"] {
+                if picked && way == "late" {
+                    continue;
+                }
                 let (mut stage, jobs) = Stage::alone();
                 // At first, the command read nothing.
                 listed(&mut stage, &json!([{"name":"note"}]));
@@ -3725,12 +3740,13 @@ fn a_line_stays_a_command_while_it_is_written() {
                     stage.write("/no");
                     stage.key("enter");
                     stage.write("example");
-                } else {
+                } else if way != "late" {
                     stage.write("/note example");
                 }
                 changed(&mut stage, &left);
                 let mut text = String::from("/note example");
                 match way {
+                    "late" => stage.write(&text),
                     "written on" => {
                         stage.write("!");
                         text += "!";
@@ -3782,8 +3798,7 @@ fn a_skill_with_the_name_of_a_command_has_to_be_picked() {
     commands_changed(&mut stage);
     compose(&mut stage, "/note example");
     stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
-    let skills = json!({"skills":[{"name":"note","description":""}]});
-    stage.tell(Update::Response("skills/list", 0, Ok(skills)));
+    skills(&mut stage, json!([{"name":"note","description":""}]));
     send(&mut stage);
     assert!(messages(&jobs).is_empty());
     assert!(composed(&mut stage).2.contains("从列表里选择"));
@@ -3846,11 +3861,10 @@ fn a_name_means_what_was_picked_in_its_own_draft() {
     let command = json!([{"name":"note","input":{}}]);
     for lists in [[json!([]), command.clone()], [command, json!([])]] {
         let (mut stage, jobs) = Stage::alone();
-        let skills = json!({"skills":[{"name":"note","description":""}]});
-        stage.tell(Update::Response("skills/list", 0, Ok(skills)));
         let pick = |stage: &mut Stage, list: &Value, rest: &str| {
             commands_changed(stage);
             stage.tell(Update::Response("commands/list", 0, Ok(list.clone())));
+            skills(stage, json!([{"name":"note","description":""}]));
             pick_note(stage);
             stage.write(rest);
         };
@@ -3895,6 +3909,7 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
         (json!([]), json!([skill]))
     };
     let nothing = (json!([]), json!([]));
+    let bare = |id: &str| (json!([{"name":"note","definitionId":id}]), Value::Null);
     let cases = [
         (
             command("a", "x"),
@@ -3910,6 +3925,9 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
         (skill("a", "x"), skill("b", "x"), "不再是写下时的那个技能"),
         (skill("a", "x"), nothing.clone(), "不再是写下时的那个技能"),
         (nothing.clone(), command("a", "x"), "现在有同名的指令"),
+        (nothing.clone(), skill("a", "x"), "现在有同名的技能"),
+        // It is the same one, but reads a text only now.
+        (bare("a"), command("a", "x"), "现在有同名的指令"),
         // It only says something else about itself.
         (command("a", "x"), command("a", "y"), ""),
         (skill("a", "x"), skill("a", "y"), ""),
@@ -3930,8 +3948,9 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
         jobs.try_iter().find(line)
     };
     for (before, after, reason) in &cases {
-        for way in ["", "picked", "early", "away", "failed"] {
-            if way == "picked" && *before == nothing {
+        for way in ["", "picked", "early", "away", "failed", "old menu"] {
+            let listed = *before != nothing;
+            if way == "picked" && (!listed || *before == bare("a")) {
                 continue;
             }
             let case = format!("{before:?} {after:?} {way}");
@@ -3944,6 +3963,12 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
                 stage.write("/no");
                 stage.key("enter");
                 stage.write("example");
+            } else if way == "old menu" {
+                // It is still there while the lists are read again.
+                stage.write("/no");
+                commands_changed(&mut stage);
+                assert_eq!(stage.shows("highlight-note"), listed);
+                stage.write("te example");
             } else {
                 stage.write("/note example");
             }
@@ -3962,7 +3987,9 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
                     _ => reply(&mut stage, false),
                 }
             }
-            commands_changed(&mut stage);
+            if way != "old menu" {
+                commands_changed(&mut stage);
+            }
             list(&mut stage, after);
             send(&mut stage);
             assert_eq!(sent(&jobs).is_some(), reason.is_empty(), "{case}");
@@ -3988,13 +4015,32 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
     // A command that reads nothing does not run with text behind it. This is
     // a message, whatever has the name.
     let (mut stage, jobs) = Stage::alone();
-    let bare = |id: &str| (json!([{"name":"note","definitionId":id}]), Value::Null);
     list(&mut stage, &bare("a"));
     stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
     stage.write("/note example");
     list(&mut stage, &bare("b"));
     send(&mut stage);
     assert_eq!(messages(&jobs)[0].0, "/note example");
+    // Alone, it is the same one whether it reads a text or not, also when it is
+    // written after the change.
+    let (reads, alone) = (command("a", "x"), bare("a"));
+    for (before, after) in [(&alone, &reads), (&reads, &alone)] {
+        for late in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            list(&mut stage, before);
+            focus(&mut stage);
+            if !late {
+                stage.write("/note");
+            }
+            commands_changed(&mut stage);
+            list(&mut stage, after);
+            if late {
+                stage.write("/note");
+            }
+            send(&mut stage);
+            assert_eq!(executed(&jobs)[0].2, "/note");
+        }
+    }
     // What was picked says nothing about another name.
     let (mut stage, jobs) = Stage::alone();
     list(&mut stage, &skill("a", "x"));
@@ -4005,12 +4051,87 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
     assert_eq!(executed(&jobs)[0].2, LINE);
 }
 
+/// Commands and skills are two lists. As long as one of them is missing, a name
+/// can still stand for something that nobody knows of.
+#[test]
+fn a_line_waits_until_its_name_is_known() {
+    // Both are asked for with the slash, once.
+    let (mut stage, jobs) = Stage::alone();
+    focus(&mut stage);
+    for letter in ["/", "n", "o"] {
+        stage.write(letter);
+    }
+    let asked = jobs.try_iter().filter_map(|job| match job {
+        Job::Call(method @ ("commands/list" | "skills/list"), ..) => Some(method),
+        _ => None,
+    });
+    assert_eq!(asked.collect::<Vec<_>>(), ["commands/list", "skills/list"]);
+    let skill = |path: &str| json!({"skills":[{"name":"note","path":path}]});
+    let give = |stage: &mut Stage, method, list| {
+        stage.tell(Update::Response(method, 0, list));
+    };
+    let commands = || ("commands/list", Ok(json!([])));
+    for (path, goes) in [("a", true), ("b", false)] {
+        for skills_first in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            give(&mut stage, "commands/list", Ok(json!([])));
+            give(&mut stage, "skills/list", Ok(skill("a")));
+            pick_note(&mut stage);
+            stage.write("example");
+            commands_changed(&mut stage);
+            send(&mut stage);
+            // After another change, what was asked for before is out of date.
+            commands_changed(&mut stage);
+            give(&mut stage, "commands/list", Ok(json!([])));
+            give(&mut stage, "skills/list", Ok(skill("a")));
+            let mut news = [commands(), ("skills/list", Ok(skill(path)))];
+            if skills_first {
+                news.reverse();
+            }
+            for (at, (method, list)) in news.into_iter().enumerate() {
+                assert!(messages(&jobs).is_empty(), "{path} {at}");
+                give(&mut stage, method, list);
+            }
+            assert_eq!(messages(&jobs).len(), usize::from(goes), "{path}");
+            let (text, _, error) = composed(&mut stage);
+            assert_eq!(text, "/note example");
+            assert_eq!(error.contains("不再是写下时的那个技能"), !goes, "{error}");
+        }
+    }
+    // Not every session has skills. Only the line for one is not sent then.
+    let absent = || Err(anyhow::anyhow!("absent"));
+    for (picked, early) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut stage, jobs) = Stage::alone();
+        give(&mut stage, "commands/list", Ok(json!([])));
+        give(&mut stage, "skills/list", Ok(skill("a")));
+        if picked {
+            pick_note(&mut stage);
+            stage.write("example");
+        } else {
+            compose(&mut stage, "/src holds the code");
+        }
+        commands_changed(&mut stage);
+        send(&mut stage);
+        if early {
+            give(&mut stage, "skills/list", absent());
+        }
+        assert!(messages(&jobs).is_empty(), "it can be a command");
+        give(&mut stage, "commands/list", Ok(json!([])));
+        assert!(messages(&jobs).is_empty(), "{picked} {early}");
+        give(&mut stage, "skills/list", absent());
+        assert_eq!(messages(&jobs).len(), usize::from(!picked));
+        let error = composed(&mut stage).2;
+        assert_eq!(error.contains("absent"), picked, "{error}");
+    }
+}
+
 /// A plugin can also add a command with that name. A message is not run by
 /// being sent again.
 #[test]
 fn a_message_is_not_run_when_it_is_sent_again() {
     let (mut stage, jobs) = Stage::alone();
     stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+    skills(&mut stage, json!([]));
     compose(&mut stage, LINE);
     send(&mut stage);
     reply(&mut stage, false);
@@ -4499,6 +4620,7 @@ fn the_menu_stays_while_the_commands_are_read_again() {
         let list = names.iter().map(|name| json!({"name":name}));
         let list = Ok(list.collect());
         stage.tell(Update::Response("commands/list", 0, list));
+        skills(stage, json!([]));
     };
     for names in [&["compact"][..], &["compact", "copy"]] {
         let (mut stage, jobs) = Stage::alone();
@@ -4586,6 +4708,8 @@ fn a_key_is_for_the_menu_that_is_on_screen() {
                 json!({"type":"emit","event":"commands/change","args":[]}),
             ));
             stage.hear(list(now));
+            let skills = Ok(json!({"skills":[]}));
+            stage.hear(Update::Response("skills/list", 0, skills));
             stage.early_key(key);
             if !early.is_empty() && key != "enter" {
                 continue;

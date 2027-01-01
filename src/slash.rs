@@ -82,14 +82,59 @@ pub struct Meaning {
 pub enum What {
     /// Nothing has this name, so the line is a message like any other.
     Text,
-    Command(String),
+    /// Which one, and whether it reads a text. One that reads nothing leaves a
+    /// line with a text to the model.
+    Command(String, bool),
     Skill(String),
+}
+impl Meaning {
+    /// Where a line goes with this meaning.
+    fn of(&self, text: &str) -> What {
+        let bare = split(text).is_none_or(|(_, args)| args.trim().is_empty());
+        match &self.what {
+            What::Command(_, false) if !bare => What::Text,
+            What::Command(id, _) => What::Command(id.clone(), true),
+            what => what.clone(),
+        }
+    }
+}
+fn reads(command: &Value) -> bool {
+    command["input"].is_object()
 }
 /// Tells a command or a skill from another one of its name. Not every plugin
 /// gives its command an id. Then all that is told about it counts.
 fn definition(listed: &Value) -> String {
     let id = listed["definitionId"].as_str().or(listed["path"].as_str());
     id.map_or_else(|| listed.to_string(), str::to_owned)
+}
+
+/// What has a name. A command comes before a skill.
+fn look_up(commands: &[Value], skills: &[Value], name: &str) -> What {
+    if let Some(command) = find(commands, name) {
+        return What::Command(definition(command), reads(command));
+    }
+    let skill = skills.iter().find(|skill| skill["name"] == name);
+    skill.map_or(What::Text, |skill| What::Skill(definition(skill)))
+}
+/// Why a line is not sent whose name stands for something else by now.
+fn changed(name: &str, own: &What, now: &What) -> String {
+    let own = match (own, now) {
+        (What::Command(..), What::Command(..)) => "那条指令",
+        (_, What::Command(..)) => {
+            return "现在有同名的指令，消息未发送。要执行指令，请从列表里选择".into();
+        }
+        (What::Command(..), What::Skill(_)) => {
+            return "当前会话没有这条指令，未发送。现在有同名的技能，要使用请从列表里选择".into();
+        }
+        (What::Command(..), What::Text) => {
+            return "当前会话没有这条指令，未发送。要作为消息发送，请去掉开头的 /".into();
+        }
+        (What::Text, _) => {
+            return "现在有同名的技能，消息未发送。要使用技能，请从列表里选择".into();
+        }
+        (What::Skill(_), _) => "那个技能",
+    };
+    format!("「/{name}」不再是写下时的{own}，未发送。要继续，请重新输入名字，或从列表里选择")
 }
 
 #[derive(Debug, PartialEq)]
@@ -115,7 +160,7 @@ pub fn route(commands: &[Value], text: &str, file: bool) -> Route {
     let Some(command) = find(commands, name) else {
         return Route::Message;
     };
-    let input = command["input"].is_object();
+    let input = reads(command);
     let bare = args.trim().is_empty();
     if !input && !bare {
         return Route::Message;
@@ -146,14 +191,15 @@ pub struct Entry {
 }
 impl Entry {
     fn meaning(&self) -> Meaning {
-        let kind = if self.skill {
-            What::Skill
+        let id = self.definition.clone();
+        let what = if self.skill {
+            What::Skill(id)
         } else {
-            What::Command
+            What::Command(id, self.input)
         };
         Meaning {
             name: self.name.clone(),
-            what: kind(self.definition.clone()),
+            what,
         }
     }
 }
@@ -182,7 +228,7 @@ pub fn matches(commands: &[Value], skills: &[Value], query: &str) -> Vec<Entry> 
             icon: face.map_or("terminal", |(_, face)| face.4),
             skill: false,
             definition: definition(command),
-            input: command["input"].is_object(),
+            input: reads(command),
         };
         // Plugins follow the first-party commands in catalog order.
         found.push((rank, face.map_or(KNOWN.len() + at, |(at, _)| at), entry));
@@ -226,19 +272,46 @@ struct Sent {
     export: bool,
 }
 
+/// Something that a session has, as far as it is known.
+#[derive(Default)]
+struct Listed {
+    /// `None` until it is known, and again when it changed.
+    now: Option<Vec<Value>>,
+    /// What an open menu shows while it is read again.
+    before: Option<Vec<Value>>,
+    loading: bool,
+    /// It changed after the request that is still running.
+    outdated: bool,
+}
+impl Listed {
+    fn changed(&mut self, open: bool) {
+        let before = self.now.take().or(self.before.take());
+        self.before = before.filter(|_| open);
+        self.outdated = self.loading;
+    }
+    fn shown(&self) -> Option<&[Value]> {
+        self.now.as_deref().or(self.before.as_deref())
+    }
+    /// Whether it has to be requested.
+    fn load(&mut self) -> bool {
+        let load = self.now.is_none() && !self.loading;
+        self.loading |= load;
+        load
+    }
+    /// A reply is here. Tells whether it counts.
+    fn replied(&mut self) -> bool {
+        self.loading = false;
+        !std::mem::take(&mut self.outdated)
+    }
+}
+
 #[derive(Default)]
 pub struct Slash {
-    /// Commands of the open session. `None` until they are known.
-    commands: Option<Vec<Value>>,
-    /// What the menu shows while the commands are read again.
-    before: Option<Vec<Value>>,
-    skills: Option<Vec<Value>>,
+    commands: Listed,
+    skills: Listed,
     /// What the name in the composer stands for. It stays that until the user
     /// writes the name again, or picks another one.
     pub meant: Option<Meaning>,
-    loading: bool,
-    /// The commands changed after the request that is still running.
-    outdated: bool,
     /// The highlighted entry. The first one when the user typed, or the one
     /// that they moved to. It can be gone, and then nothing is highlighted
     /// until the user decides again.
@@ -246,8 +319,7 @@ pub struct Slash {
     /// The text whose menu stays closed. The user closed it, or this line is
     /// complete. With the next change, the menu opens again.
     pub closed: String,
-    /// A line that is sent once the commands are known. Until then it is not
-    /// certain that it is a message.
+    /// A line that is sent once it is known what has its name.
     waiting: Option<Draft>,
     /// Commands that have not finished, by the id of their request.
     running: HashMap<String, Sent>,
@@ -268,76 +340,60 @@ impl Slash {
             ..Self::default()
         };
     }
-    fn loaded(&mut self, session: &str, list: Vec<Value>) {
+    fn listed(&mut self, session: &str, list: Vec<Value>) {
         let seen = self.seen.entry(session.to_owned()).or_default();
         for command in &list {
             // One that read a line takes more than one that does not.
             let same = |old: &Value| old["name"] == command["name"];
-            if !seen.iter().any(|old| same(old) && old["input"].is_object()) {
+            if !seen.iter().any(|old| same(old) && reads(old)) {
                 seen.retain(|old| !same(old));
                 seen.push(command.clone());
             }
         }
-        self.commands = Some(list);
+        self.commands.now = Some(list);
     }
     /// Entries for a text that is only a name so far.
     fn entries(&self, text: &str) -> Vec<Entry> {
         let name = text.strip_prefix('/');
         let name = name.filter(|name| !name.contains(char::is_whitespace));
-        let commands = self.commands.as_ref().or(self.before.as_ref());
-        let (Some(name), Some(commands)) = (name, commands) else {
+        let (Some(name), Some(commands)) = (name, self.commands.shown()) else {
             return Vec::new();
         };
-        matches(commands, self.skills.as_deref().unwrap_or_default(), name)
+        matches(commands, self.skills.shown().unwrap_or_default(), name)
     }
     fn seen(&self, session: &str) -> &[Value] {
         self.seen.get(session).map_or(&[], Vec::as_slice)
     }
-    /// What the name in a text stands for at the moment, as far as that is
-    /// known. A skill with the name of a command that was taken away is only
-    /// meant when it is picked.
+    /// What the name in a text stands for, by what the menu shows. `None` while
+    /// something can have it that is not known yet.
     fn find(&self, session: &str, text: &str) -> Option<Meaning> {
         let name = name(text)?;
-        let what = if let Some(command) = find(self.commands.as_ref()?, name) {
-            What::Command(definition(command))
-        } else if find(self.seen(session), name).is_some() {
-            return None;
-        } else {
-            let mut skills = self.skills.iter().flatten();
-            let skill = skills.find(|skill| skill["name"] == name);
-            skill.map_or(What::Text, |skill| What::Skill(definition(skill)))
+        let seen = find(self.seen(session), name);
+        let skills = self.skills.shown().unwrap_or_default();
+        let what = match (look_up(self.commands.shown()?, skills, name), seen) {
+            (What::Command(id, reads), _) => {
+                What::Command(id, reads || seen.is_some_and(self::reads))
+            }
+            // It was taken away. What has the name now is only meant when it is
+            // picked.
+            (_, Some(seen)) => What::Command(definition(seen), reads(seen)),
+            (What::Text, None) if self.skills.shown().is_none() => return None,
+            (what, None) => what,
         };
         let name = name.into();
         Some(Meaning { name, what })
+    }
+    /// Whether something can have the name in a text that is not known yet.
+    fn open(&self, text: &str) -> bool {
+        name(text).is_some_and(|name| match &self.commands.now {
+            Some(commands) => find(commands, name).is_none() && self.skills.now.is_none(),
+            None => true,
+        })
     }
     /// What is known about the name in a text that is in the composer.
     pub fn meant(&self, text: &str) -> Option<&Meaning> {
         let named = |meant: &&Meaning| name(text) == Some(&*meant.name);
         self.meant.as_ref().filter(named)
-    }
-    /// Whether a line is for a command, as far as the user knew.
-    fn was_command(&self, session: &str, sent: &Draft) -> bool {
-        let meant = sent.meant.as_ref().map(|meant| &meant.what);
-        !matches!(meant, Some(What::Text | What::Skill(_)))
-            && route(self.seen(session), &sent.text, sent.file.is_some()) != Route::Message
-    }
-    /// What a line was written for, if its name stands for something else by
-    /// now. `command` tells whether it would run one.
-    fn replaced(&self, sent: &Draft, command: bool) -> Option<&'static str> {
-        let Meaning { name, what } = sent.meant.as_ref()?;
-        let other = |now: &Value, own: &String| definition(now) != *own;
-        match what {
-            What::Command(own) if command => {
-                let now = find(self.commands.as_ref()?, name)?;
-                other(now, own).then_some("那条指令")
-            }
-            What::Skill(own) => {
-                let skills = self.skills.as_ref()?.iter();
-                let mut named = skills.filter(|skill| skill["name"] == **name);
-                named.all(|now| other(now, own)).then_some("那个技能")
-            }
-            _ => None,
-        }
     }
     pub fn busy(&self, session: &str) -> bool {
         self.routing() || self.held(session)
@@ -383,22 +439,25 @@ impl Desktop {
             }
         }
     }
-    /// Commands follow plugins and the preset of a session.
+    /// Commands and skills follow plugins and the preset of a session.
     pub fn commands_changed(&mut self, cx: &App) {
-        let before = self.slash.commands.take().or(self.slash.before.take());
-        self.slash.outdated = self.slash.loading;
-        if self.composer.read(cx).value().starts_with('/') {
-            self.slash.before = before;
-            self.load_commands();
+        let open = self.composer.read(cx).value().starts_with('/');
+        self.slash.commands.changed(open);
+        self.slash.skills.changed(open);
+        if open {
+            self.load_lists();
         }
     }
-    fn load_commands(&mut self) {
-        if self.slash.loading || self.session.is_empty() {
+    fn load_lists(&mut self) {
+        if self.session.is_empty() {
             return;
         }
-        self.slash.loading = true;
-        self.call("commands/list", json!({"agentId":self.session}));
-        self.call("skills/list", json!({"request":{"sessionId":self.session}}));
+        if self.slash.commands.load() {
+            self.call("commands/list", json!({"agentId":self.session}));
+        }
+        if self.slash.skills.load() {
+            self.call("skills/list", json!({"request":{"sessionId":self.session}}));
+        }
     }
     pub fn commands_loaded(
         &mut self,
@@ -406,47 +465,72 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.slash.loading = false;
-        if std::mem::take(&mut self.slash.outdated) {
-            self.load_commands();
+        if !self.slash.commands.replied() {
+            self.load_lists();
             return;
         }
-        let waiting = self.slash.waiting.take();
         match result {
             Ok(list) => {
                 let list = list.as_array().cloned().unwrap_or_default();
-                self.slash.loaded(&self.session, list);
-                self.name_written(cx);
-                if let Some(sent) = waiting {
-                    self.submit(sent, w, cx);
-                }
+                self.slash.listed(&self.session, list);
+                self.names_known(w, cx);
             }
             Err(e) => {
-                if let Some(sent) = waiting {
-                    let line: String = sent.text.trim().chars().take(500).collect();
-                    let note = format!("无法读取指令列表，「{line}」未发送，请重试 · {e}");
-                    self.not_sent(sent, note, cx);
+                if let Some(sent) = self.slash.waiting.take() {
+                    self.not_known(sent, "指令", &e, cx);
                 }
             }
         }
     }
-    pub fn skills_loaded(&mut self, result: anyhow::Result<Value>, cx: &App) {
-        if let Ok(list) = result {
-            let list = list["skills"].as_array().cloned().unwrap_or_default();
-            self.slash.skills = Some(list);
-            self.name_written(cx);
+    pub fn skills_loaded(
+        &mut self,
+        result: anyhow::Result<Value>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.slash.skills.replied() {
+            self.load_lists();
+            return;
+        }
+        match result {
+            Ok(list) => {
+                let list = list["skills"].as_array().cloned().unwrap_or_default();
+                self.slash.skills.now = Some(list);
+                self.names_known(w, cx);
+            }
+            // Not every session has skills. Only a line for one needs them.
+            Err(e) if self.slash.commands.now.is_some() => {
+                if let Some(sent) = self.slash.waiting.take() {
+                    let meant = sent.meant.as_ref().map(|meant| &meant.what);
+                    if matches!(meant, Some(What::Skill(_))) {
+                        self.not_known(sent, "技能", &e, cx);
+                    } else {
+                        self.deliver(sent, w, cx);
+                    }
+                }
+            }
+            Err(_) => (),
+        }
+    }
+    fn not_known(&mut self, sent: Draft, list: &str, e: &anyhow::Error, cx: &App) {
+        let line: String = sent.text.trim().chars().take(500).collect();
+        let note = format!("无法读取{list}列表，「{line}」未发送，请重试 · {e}");
+        self.not_sent(sent, note, cx);
+    }
+    /// One of the lists is here, for the line in the composer and for the one
+    /// that waits.
+    fn names_known(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.name_written(cx);
+        if let Some(sent) = self.slash.waiting.take() {
+            self.submit(sent, w, cx);
         }
     }
     /// A name stands for what has it while it is written, or for the first
     /// one that is known.
     fn name_written(&mut self, cx: &App) {
         let text = self.composer.read(cx).value();
-        let found = self.slash.find(&self.session, &text);
-        let skill = matches!(&found, Some(found) if matches!(found.what, What::Skill(_)));
-        // The skills are there after the commands.
-        let open = |meant: &Meaning| meant.what == What::Text && skill;
-        if self.slash.meant(&text).is_none_or(open) {
-            self.slash.meant = found;
+        if self.slash.meant(&text).is_none() {
+            self.slash.meant = self.slash.find(&self.session, &text);
         }
         if self.slash.selected.is_none() {
             let first = self.slash.entries(&text).into_iter().next();
@@ -462,8 +546,8 @@ impl Desktop {
         if self.slash.closed != text.as_ref() {
             self.slash.closed.clear();
         }
-        if text.starts_with('/') && self.slash.commands.is_none() {
-            self.load_commands();
+        if text.starts_with('/') && self.slash.commands.now.is_none() {
+            self.load_lists();
         }
     }
     /// Entries of the open menu, or none when it is closed.
@@ -576,43 +660,38 @@ impl Desktop {
         cx.notify();
     }
     /// Send a message, or run the command it names.
-    pub fn submit(&mut self, mut sent: Draft, w: &mut Window, cx: &mut Context<Self>) {
-        if sent.text.trim_start().starts_with('/') && self.slash.commands.is_none() {
+    pub fn submit(&mut self, sent: Draft, w: &mut Window, cx: &mut Context<Self>) {
+        if self.slash.open(&sent.text) {
             self.slash.waiting = Some(sent);
-            self.load_commands();
-            return;
+            self.load_lists();
+        } else {
+            self.deliver(sent, w, cx);
         }
-        let commands = self.slash.commands.as_deref().unwrap_or_default();
+    }
+    /// A line only goes to what its name stood for when it was written. By now,
+    /// or when it is sent again, something else can have the name.
+    fn deliver(&mut self, mut sent: Draft, w: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.slash.commands.now.as_deref().unwrap_or_default();
         let mut route = route(commands, &sent.text, sent.file.is_some());
-        // The commands can change while it is written, and until it is sent
-        // again.
-        let command = route != Route::Message;
-        let before = self.slash.was_command(&self.session, &sent);
-        if *sent.command.get_or_insert(before) != command {
-            let named = |skill: &Value| name(&sent.text).is_some_and(|name| skill["name"] == name);
-            let mut skills = self.slash.skills.iter().flatten();
-            let reason = if command {
-                "现在有同名的指令，消息未发送。要执行指令，请从列表里选择"
-            } else if skills.any(named) {
-                "当前会话没有这条指令，未发送。现在有同名的技能，要使用请从列表里选择"
-            } else {
-                "当前会话没有这条指令，未发送。要作为消息发送，请去掉开头的 /"
-            };
-            route = Route::Refused(reason.into());
-        } else if let Some(own) = self.slash.replaced(&sent, command) {
-            let name = name(&sent.text).unwrap_or_default();
-            route = Route::Refused(format!(
-                "「/{name}」不再是写下时的{own}，未发送。要继续，请重新输入名字，或从列表里选择"
-            ));
-        } else if sent.meant.is_none() {
-            // From here on, it is what it is sent as.
-            let text = |name: &str| Meaning {
+        let mut command = false;
+        if let Some(name) = name(&sent.text) {
+            let skills = self.slash.skills.now.as_deref().unwrap_or_default();
+            let meaning = |what| Meaning {
                 name: name.into(),
-                what: What::Text,
+                what,
             };
+            let now = look_up(commands, skills, name);
             let found = self.slash.find(&self.session, &sent.text);
-            sent.meant = found.or(name(&sent.text).map(text));
+            // From here on, it is what it is sent as.
+            let found = || found.unwrap_or(meaning(What::Text));
+            let own = sent.meant.get_or_insert_with(found).of(&sent.text);
+            let now = meaning(now).of(&sent.text);
+            if own != now {
+                route = Route::Refused(changed(name, &own, &now));
+            }
+            command = matches!(own, What::Command(..));
         }
+        sent.command.get_or_insert(command);
         match route {
             Route::Message => self.prompt(sent, cx),
             Route::Refused(reason) => self.not_sent(sent, reason, cx),
@@ -780,12 +859,8 @@ impl Desktop {
         let selected = self.highlighted(&entries);
         let rows = entries.into_iter().enumerate().map(|(i, entry)| {
             let name = format!("/{}", entry.name);
-            let kind = if entry.skill { "skill" } else { "command" };
             row()
-                .id(SharedString::from(format!(
-                    "{kind}-{}-{}",
-                    entry.name, entry.definition
-                )))
+                .id(SharedString::from(format!("{:?}", entry.meaning())))
                 .mark(format!("slash-{}", entry.name))
                 .h(px(34.))
                 .flex_shrink_0()
@@ -849,7 +924,7 @@ impl Desktop {
         if !text.contains(char::is_whitespace) {
             return None;
         }
-        let command = find(self.slash.commands.as_ref()?, name)?;
+        let command = find(self.slash.commands.now.as_ref()?, name)?;
         let hint = command["input"]["hint"].as_str()?;
         let about = known(command).map_or(s(&command["description"]), |at| KNOWN[at].3);
         Some(format!("/{name} {hint} · {about}"))
