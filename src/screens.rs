@@ -188,8 +188,12 @@ impl Stage {
         view::MARKS.with_borrow(|marks| marks.contains_key(name))
     }
     pub fn size(&mut self, name: &str) -> Size<Pixels> {
+        self.place(name).size
+    }
+    /// Where an element drawn with `mark()` is.
+    pub fn place(&mut self, name: &str) -> Bounds<Pixels> {
         assert!(self.shows(name), "{name} is not on screen");
-        view::MARKS.with_borrow(|marks| marks[name].size)
+        view::MARKS.with_borrow(|marks| marks[name])
     }
     /// Click the middle of an element drawn with `mark()`.
     pub fn click(&mut self, name: &str) {
@@ -210,6 +214,10 @@ impl Stage {
         self.click_at(center);
     }
     pub fn click_at(&mut self, position: Point<Pixels>) {
+        self.press_at(position);
+        self.release_at(position);
+    }
+    pub fn press_at(&mut self, position: Point<Pixels>) {
         self.send(PlatformInput::MouseMove(MouseMoveEvent {
             position,
             ..Default::default()
@@ -220,6 +228,8 @@ impl Stage {
             click_count: 1,
             ..Default::default()
         }));
+    }
+    pub fn release_at(&mut self, position: Point<Pixels>) {
         self.send(PlatformInput::MouseUp(MouseUpEvent {
             position,
             click_count: 1,

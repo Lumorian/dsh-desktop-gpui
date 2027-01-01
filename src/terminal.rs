@@ -152,6 +152,9 @@ impl Limits {
     }
 }
 
+/// Ends text that is pasted in brackets.
+const PASTED: &str = "\u{1b}[201~";
+
 /// Text that waits for its turn. What comes before `at` was sent.
 struct Input {
     text: String,
@@ -167,12 +170,16 @@ pub struct Screen {
     pub writable: bool,
     /// Set when frames were lost. Only a new attachment repairs the screen.
     pub broken: bool,
+    /// Set when typed text was given up, because an Agent got the terminal.
+    pub cut: bool,
     pub connected: bool,
     pub limits: Limits,
     output: u64,
     input: u64,
     /// Numbers and bytes of the frames that were not acknowledged yet.
     waiting: VecDeque<(u64, usize)>,
+    /// The last one with typed text.
+    typed: u64,
     queue: VecDeque<Input>,
     /// The process has not been told its size yet.
     resized: bool,
@@ -230,11 +237,13 @@ impl Screen {
             info,
             writable: false,
             broken: false,
+            cut: false,
             connected: false,
             limits: Limits::read(&Value::Null),
             output: 0,
             input: 0,
             waiting: VecDeque::new(),
+            typed: 0,
             queue: VecDeque::new(),
             resized: false,
             window: (UNACKNOWLEDGED, 0),
@@ -246,7 +255,7 @@ impl Screen {
         self.connected = false;
         self.writable = false;
         self.broken = false;
-        self.input = 0;
+        (self.input, self.typed) = (0, 0);
         self.waiting.clear();
         self.forget();
     }
@@ -260,6 +269,27 @@ impl Screen {
     fn forget(&mut self) {
         self.queue.clear();
         self.resized = false;
+    }
+    /// An Agent has the terminal now, and typed text would take it back.
+    fn give_up(&mut self) {
+        // Without its end, the bracket would take in what the Agent writes.
+        let begun = self.queue.front().filter(|next| next.typed && next.at > 0);
+        let end = begun.and_then(|next| {
+            let end = next.text.strip_suffix(PASTED)?.len();
+            Some(next.text[end.max(next.at)..].to_owned())
+        });
+        let before = self.queue.len();
+        self.queue.retain(|next| !next.typed);
+        self.cut = self.queue.len() < before;
+        if let Some(text) = end {
+            let typed = false;
+            self.queue.push_front(Input { text, at: 0, typed });
+        }
+    }
+    /// Whether everything that was typed has arrived.
+    pub fn settled(&self) -> bool {
+        let under_way = self.waiting.iter().any(|(n, _)| *n <= self.typed);
+        !under_way && !self.queue.iter().any(|next| next.typed)
     }
     /// Apply one frame. Returns the items to send back.
     pub fn frame(&mut self, v: &Value) -> Vec<Value> {
@@ -303,7 +333,11 @@ impl Screen {
                 self.pump()
             }
             "state" => {
+                let had = self.info.agent_controls;
                 self.info = Info::read(&v["info"]);
+                if self.info.agent_controls && !had {
+                    self.give_up();
+                }
                 self.writable = v["writable"] == true && self.takes_input();
                 if !self.writable {
                     self.forget();
@@ -313,7 +347,7 @@ impl Screen {
                         self.term.resize(Extent(size.0, size.1));
                     }
                 }
-                Vec::new()
+                self.pump()
             }
             "ack" => {
                 let sequence = v["sequence"].as_u64().unwrap_or(0);
@@ -366,6 +400,9 @@ impl Screen {
             sent += bytes;
             self.input += 1;
             self.waiting.push_back((self.input, bytes));
+            if item["typed"] == true {
+                self.typed = self.input;
+            }
             out.push(item);
             if self.resized {
                 self.resized = false;
@@ -401,7 +438,7 @@ impl Screen {
         if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
             // Pasted text must not be able to end the bracket itself.
             let text = text.replace('\u{1b}', "");
-            return self.write(format!("\u{1b}[200~{text}\u{1b}[201~"));
+            return self.write(format!("\u{1b}[200~{text}{PASTED}"));
         }
         self.write(text)
     }
@@ -1084,6 +1121,71 @@ mod tests {
                 self.take(more);
             }
         }
+    }
+    /// Typed input would take the terminal back from the Agent.
+    #[test]
+    fn what_was_typed_does_not_follow_a_hand_back() {
+        let state = |control: &str| {
+            let info = json!({"state":"running","origin":"agent","control":control});
+            json!({"type":"state","writable":true,"info":info})
+        };
+        for bracket in [false, true] {
+            let (mut inbox, mut t) = Inbox::new(4096);
+            if bracket {
+                t.frame(&output(8, "\u{1b}[?2004h"));
+            }
+            inbox.take(t.paste(&"x".repeat(9000)));
+            inbox.take(t.write("y".into()));
+            t.frame(&output(9 - u64::from(!bracket), "\u{1b}[6n"));
+            assert!(!t.cut);
+            let more = t.frame(&state("agent"));
+            assert!(t.cut && more.is_empty(), "there is no room yet");
+            let more = t.frame(&json!({"type":"ack","sequence":1}));
+            assert!(more.iter().all(|item| item["typed"].is_null()));
+            let texts: Vec<_> = more.iter().map(|item| s(&item["data"])).collect();
+            // The program gets its answer, and no open bracket.
+            let answer = "\u{1b}[1;1R";
+            let end: &[_] = if bracket {
+                &["\u{1b}[201~", answer]
+            } else {
+                &[answer]
+            };
+            assert_eq!(texts, end);
+            assert!(t.queue.is_empty());
+        }
+        // The end of the bracket is not sent twice, and not without its start.
+        for (at, end) in [(0, None), (9, Some("1~"))] {
+            let mut t = attached("");
+            t.enqueue("\u{1b}[200~x\u{1b}[201~".into(), true);
+            t.queue[0].at = if at == 0 {
+                0
+            } else {
+                t.queue[0].text.len() - 2
+            };
+            let more = t.frame(&state("agent"));
+            assert_eq!(more.first().map(|item| s(&item["data"])), end);
+        }
+        // Who types takes over, also while the Agent is still told to be there.
+        let (mut inbox, mut t) = Inbox::new(4096);
+        t.frame(&state("agent"));
+        inbox.take(t.paste(&"x".repeat(9000)));
+        for control in ["agent", "user", "user"] {
+            inbox.take(t.frame(&state(control)));
+        }
+        inbox.empty(&mut t);
+        assert!(!t.cut && inbox.texts.concat().len() == 9000);
+        // Typed text can also wait behind what was not typed.
+        let (mut inbox, mut t) = Inbox::new(150);
+        inbox.take(t.report("\u{1b}[A".repeat(50)));
+        inbox.take(t.write("y".into()));
+        assert!(!t.settled() && !inbox.texts.contains(&"y".to_owned()));
+        inbox.empty(&mut t);
+        assert!(t.settled() && inbox.texts.last().unwrap() == "y");
+        // A new connection counts from the start.
+        t.detach();
+        t.frame(&snapshot(""));
+        assert_eq!(t.resize(40, 10)[0]["sequence"], 1);
+        assert!(t.settled());
     }
     #[test]
     fn input_fits_into_the_window_of_the_harness() {

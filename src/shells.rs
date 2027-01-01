@@ -78,6 +78,9 @@ pub struct Shells {
     pub wanted: bool,
     /// The terminal whose hand-back has to be confirmed.
     confirming: Option<String>,
+    /// The open terminal is handed back when all input has arrived, and
+    /// whether the user confirmed it.
+    handing: Option<bool>,
     lost: bool,
     error: String,
     title: Entity<InputState>,
@@ -120,6 +123,7 @@ impl Shells {
             creating: false,
             wanted: false,
             confirming: None,
+            handing: None,
             lost: false,
             error: String::new(),
             title,
@@ -199,6 +203,7 @@ impl Shells {
                 };
                 let items = screen.frame(&value);
                 let broken = screen.broken;
+                let cut = std::mem::take(&mut screen.cut);
                 if value["type"] == "snapshot" {
                     self.error.clear();
                     self.fit();
@@ -206,9 +211,13 @@ impl Shells {
                 if let Some(link) = &self.link {
                     link.items(&stream, items);
                 }
+                if cut {
+                    self.error = "终端已交还给 Agent，还没有发出的输入不再发送。".into();
+                }
                 if broken {
                     self.attach_again();
                 }
+                self.hand_over();
             }
             Signal::Closed(stream, reason) if stream == self.stream() => {
                 if let Some(screen) = &mut self.active {
@@ -299,6 +308,7 @@ impl Shells {
         self.last.insert(self.session.clone(), id.clone());
         self.renaming = false;
         self.confirming = None;
+        self.handing = None;
         self.error.clear();
         let args = json!({"agentId":self.session,"id":id});
         link.subscribe(&self.stream(), "terminal/attach", args);
@@ -311,6 +321,8 @@ impl Shells {
         link.unsubscribe(&format!("attach-{}", self.attachment));
         self.attachment += 1;
         screen.detach();
+        // What waited is lost, so the user has to look at it first.
+        self.handing = None;
         let args = json!({"agentId":self.session,"id":screen.info.id});
         let stream = format!("attach-{}", self.attachment);
         link.subscribe(&stream, "terminal/attach", args);
@@ -424,13 +436,40 @@ impl Shells {
             .as_ref()
             .is_some_and(|screen| screen.info.id == id)
     }
+    /// A click on the button of one terminal. Another one can be open by now.
     fn hand_back(&mut self, id: &str, confirmed: bool, cx: &mut Context<Self>) {
+        if !self.shows(id) {
+            return;
+        }
         self.confirming = None;
-        if let Some(link) = &self.link {
+        self.handing = Some(confirmed);
+        // What the input method still writes here would take it back.
+        self.marked.clear();
+        if let Some(composition) = &mut self.composition
+            && composition.terminal == id
+        {
+            composition.terminal.clear();
+        }
+        self.hand_over();
+        cx.notify();
+    }
+    /// The Harness takes requests and input on two ways. Typed input that
+    /// comes after the hand-back would take the terminal back.
+    fn hand_over(&mut self) {
+        let Some((link, screen)) = self.link.as_ref().zip(self.active.as_ref()) else {
+            return;
+        };
+        // Another window has the input by now.
+        if !screen.writable {
+            self.handing = None;
+        }
+        if screen.settled()
+            && let Some(confirmed) = self.handing.take()
+        {
+            let id = &screen.info.id;
             let args = json!({"agentId":self.session,"id":id,"confirmed":confirmed});
             link.call("terminal/handBack", args);
         }
-        cx.notify();
     }
     /// Columns and rows that fit the panel.
     fn grid(&self) -> Option<(usize, usize)> {
@@ -451,7 +490,12 @@ impl Shells {
             link.items(&format!("attach-{}", self.attachment), items);
         }
     }
+    /// Input of the user, who keeps the terminal by going on.
     fn send(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
+        self.handing = None;
+        self.pass(cx, act);
+    }
+    fn pass(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
         let stream = self.stream();
         if let (Some(link), Some(screen)) = (&self.link, &mut self.active) {
             link.items(&stream, act(screen));
@@ -492,14 +536,12 @@ impl Shells {
         cx.notify();
     }
     fn release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.dragging) {
+        let reports = |screen: &Screen| screen.mode().intersects(TermMode::MOUSE_MODE);
+        if std::mem::take(&mut self.dragging) || !self.active.as_ref().is_some_and(reports) {
             return;
         }
         let (column, row, _) = self.cell(event.position);
         self.send(cx, |screen| {
-            if !screen.mode().intersects(TermMode::MOUSE_MODE) {
-                return Vec::new();
-            }
             let report = mouse(screen.mode(), 0, column, row, false);
             screen.write(report)
         });
@@ -520,7 +562,7 @@ impl Shells {
         self.wheel -= lines;
         if lines != 0. {
             let (column, row, _) = self.cell(event.position);
-            self.send(cx, |screen| screen.wheel(lines as i32, column, row));
+            self.pass(cx, |screen| screen.wheel(lines as i32, column, row));
         }
         cx.stop_propagation();
     }
@@ -691,17 +733,19 @@ impl Shells {
         let screen = self.active.as_ref()?;
         let info = &screen.info;
         let id = info.id.clone();
+        let keep = |cx: &mut Context<Self>| {
+            button("keep-control", "x", "取消")
+                .mark("keep-control")
+                .text_xs()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    (this.confirming, this.handing) = (None, None);
+                    cx.notify();
+                }))
+        };
         if self.confirming.as_ref() == Some(&id) {
             return Some(
                 line("终端里可能有程序正在运行。交还后，Agent 的输入会直接发给它。".into())
-                    .child(
-                        button("keep-control", "x", "取消")
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming = None;
-                                cx.notify();
-                            })),
-                    )
+                    .child(keep(cx))
                     .child(
                         button("confirm-hand-back", "check", "交还")
                             .mark("confirm-hand-back")
@@ -748,6 +792,10 @@ impl Shells {
             if info.agent_controls {
                 let text = format!("由 Agent 控制{sandbox}。你一输入就由你接管。");
                 return Some(line(text));
+            }
+            if self.handing.is_some() {
+                let text = "还有输入没有送达，送达后交还给 Agent。继续输入则不交还。";
+                return Some(line(text.into()).child(keep(cx)));
             }
             return Some(
                 line(format!("由你控制{sandbox}")).when(!info.released, |x| {
@@ -996,6 +1044,8 @@ impl EntityInputHandler for Shells {
             return;
         };
         if !self.composes() {
+            // The user goes on.
+            self.handing = None;
             self.composition = Some(Composition {
                 terminal: open.clone(),
                 over: None,
@@ -1040,6 +1090,8 @@ impl Render for Shells {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(w) && w.is_window_active();
         let empty = self.active.is_none();
+        let open = self.active.as_ref().map(|screen| screen.info.id.clone());
+        let open = SharedString::from(open.unwrap_or_default());
         col()
             .size_full()
             .bg(rgb(BACKGROUND))
@@ -1081,7 +1133,8 @@ impl Render for Shells {
                         ),
                 )
             })
-            .children(self.notice(cx))
+            // A press on a button for one terminal is no click for the next.
+            .children(self.notice(cx).map(|line| line.id(open)))
             .child(if empty {
                 col()
                     .flex_1()
@@ -1170,7 +1223,9 @@ impl Shells {
 mod tests {
     use super::{LATE, Limits, Link, Shells, Signal};
     use crate::screens::Stage;
-    use gpui::{Context, Entity, EntityInputHandler, Window};
+    use gpui::{
+        ClipboardItem, Context, Entity, EntityInputHandler, ScrollDelta, ScrollEvent, Window, point,
+    };
     use serde_json::{Value, json};
 
     /// Terminals of a session, and what is sent to them.
@@ -1214,12 +1269,45 @@ mod tests {
         }
         /// Open a tab, as a click on it does.
         fn open(&mut self, id: &str) {
+            self.act(|shells, _, cx| shells.attach(id.into(), cx));
+            self.attached(id);
+        }
+        /// Each was begun by an Agent, and takes little at a time.
+        fn attached(&mut self, id: &str) {
+            let info = json!({"id":id,"title":id,"state":"running","cols":80,"rows":24,
+                "origin":"agent","control":"user"});
+            let window = json!({"maxBytes":4096,"frameOverheadBytes":46});
+            self.frame(
+                json!({"type":"snapshot","writable":true,"screen":"","info":info,
+                "inputWindow":window}),
+            );
+        }
+        fn frame(&mut self, frame: Value) {
             self.act(|shells, _, cx| {
-                shells.attach(id.into(), cx);
-                let info = json!({"id":id,"title":id,"state":"running","cols":80,"rows":24});
-                let first = json!({"type":"snapshot","writable":true,"screen":"","info":info});
-                shells.signal(Signal::Item(shells.stream(), first), cx);
+                shells.signal(Signal::Item(shells.stream(), frame), cx);
             });
+        }
+        /// The Harness takes one frame after the other. Returns how much was
+        /// typed, and the hand-backs, in order.
+        fn drain(&mut self) -> Vec<String> {
+            let (mut all, mut typed) = (Vec::new(), 0);
+            let mut waiting = std::collections::VecDeque::new();
+            loop {
+                for (name, value) in (self.given)() {
+                    if value["typed"] == true {
+                        typed += value["data"].as_str().unwrap().len();
+                    }
+                    waiting.extend(value["sequence"].as_u64());
+                    if name == "terminal/handBack" {
+                        assert!(waiting.is_empty(), "this would take it back");
+                        all.extend([typed.to_string(), value["confirmed"].to_string()]);
+                    }
+                }
+                let Some(sequence) = waiting.pop_front() else {
+                    return all;
+                };
+                self.frame(json!({"type":"ack","sequence":sequence}));
+            }
         }
         /// What was typed into the open terminal. Nothing may go elsewhere.
         fn typed(&mut self) -> String {
@@ -1297,6 +1385,132 @@ mod tests {
             assert_eq!(desk.compose("hao"), "hao", "{end}");
             assert_eq!(desk.commit("好"), "好", "{end}");
         }
+        // Another terminal can be handed back in between.
+        desk.open("a");
+        desk.compose("ni");
+        desk.open("b");
+        desk.drain();
+        desk.stage.click("hand-back");
+        assert_eq!(desk.drain(), ["0", "false"]);
+        desk.open("a");
+        assert_eq!(desk.commit("你"), "你");
+    }
+
+    /// Input that arrives after the hand-back takes the terminal back.
+    #[test]
+    fn a_terminal_is_handed_back_once_it_has_all_input() {
+        let text = "x".repeat(9000);
+        let state = |control: &str, writable: bool| {
+            let info = json!({"id":"a","state":"running","origin":"agent","control":control});
+            json!({"type":"state","writable":writable,"info":info})
+        };
+        let mut desk = desk();
+        for next in [
+            "nothing",
+            "scrolling",
+            "confirmed",
+            "typing",
+            "pasting",
+            "a word",
+            "half a word",
+            "half a word, broken off",
+            "cancel",
+            "another tab",
+            "another window",
+            "a new connection",
+            "another session",
+        ] {
+            desk.open("a");
+            desk.drain();
+            desk.act(|shells, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                shells.paste(cx);
+            });
+            let half = next.starts_with("half");
+            if half {
+                assert_eq!(desk.compose("ni"), "ni");
+            }
+            if next == "confirmed" {
+                desk.act(|shells, _, _| shells.confirming = Some("a".into()));
+                desk.stage.click("confirm-hand-back");
+            } else {
+                desk.stage.click("hand-back");
+            }
+            assert!(desk.stage.shows("keep-control") && !desk.stage.shows("hand-back"));
+            let mut expected = vec!["9000", "false"];
+            match next {
+                "nothing" => (),
+                _ if half => (),
+                "confirmed" => expected[1] = "true",
+                "scrolling" => desk.act(|shells, _, cx| {
+                    let delta = ScrollDelta::Lines(point(0., 2.));
+                    shells.scrolled(
+                        &ScrollEvent {
+                            delta,
+                            ..ScrollEvent::default()
+                        },
+                        cx,
+                    );
+                }),
+                _ => expected.clear(),
+            }
+            match next {
+                "typing" => {
+                    desk.act(|shells, w, cx| w.focus(&shells.focus, cx));
+                    desk.stage.key("up");
+                }
+                "pasting" => desk.act(|shells, _, cx| shells.paste(cx)),
+                "a word" => assert_eq!(desk.compose("ni"), "ni"),
+                "cancel" => desk.stage.click("keep-control"),
+                "another tab" => {
+                    desk.open("b");
+                    desk.open("a");
+                }
+                "another window" => {
+                    desk.frame(state("user", false));
+                    desk.frame(state("user", true));
+                }
+                "a new connection" => {
+                    desk.act(|shells, _, _| shells.attach_again());
+                    desk.attached("a");
+                }
+                "another session" => desk.act(|shells, _, cx| {
+                    let link = shells.link.take();
+                    shells.follow("", "other", cx);
+                    (shells.link, shells.session) = (link, "test".into());
+                    shells.limits = Some(Limits::read(&Value::Null));
+                }),
+                _ => (),
+            }
+            if next == "another session" {
+                desk.open("a");
+            }
+            assert_eq!(desk.drain(), expected, "{next}");
+            if next == "a word" {
+                assert_eq!(desk.commit("你"), "你");
+            }
+            if half {
+                // It was begun before, so it does not take the terminal back.
+                assert!(desk.act(|shells, _, _| shells.marked.is_empty()));
+                if next != "half a word" {
+                    desk.act(|shells, w, cx| shells.unmark_text(w, cx));
+                }
+                assert_eq!(desk.commit("你"), "", "{next}");
+            }
+            if expected.is_empty() {
+                assert!(
+                    desk.stage.shows("hand-back"),
+                    "{next}: it can be handed back"
+                );
+            }
+        }
+        // Someone else hands it back. The rest of the text is given up.
+        desk.open("a");
+        desk.drain();
+        desk.act(|shells, _, cx| shells.paste(cx));
+        desk.frame(state("agent", true));
+        let told = desk.act(|shells, _, _| shells.error.clone());
+        assert!(told.contains("没有发出"), "{told}");
     }
 
     /// X11 breaks it off with the click on another tab, and may commit it then.
@@ -1505,5 +1719,16 @@ mod tests {
             sent(),
             [(json!("a"), json!(false)), (json!("a"), json!(true))]
         );
+        // It can be closed while the button is held, and another one opens.
+        show(&mut stage, "a");
+        let at = stage.place("hand-back").center();
+        stage.press_at(at);
+        show(&mut stage, "b");
+        stage.release_at(at);
+        // The next frame is not always drawn by then.
+        stage.act(|_, _, cx| shells.update(cx, |shells, cx| shells.hand_back("a", true, cx)));
+        assert_eq!(sent(), []);
+        stage.click_at(at);
+        assert_eq!(sent(), [(json!("b"), json!(false))]);
     }
 }
