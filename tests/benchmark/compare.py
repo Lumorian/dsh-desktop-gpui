@@ -1,6 +1,6 @@
-"""Linux black-box benchmark. Use only the two clients on our private Xwayland."""
+"""Linux black-box benchmark. Drive only clients on a private X server."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import http.server
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import socket
 import struct
@@ -25,6 +26,8 @@ from Xlib.ext import xtest
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / 'dist/DSH-Desktop-linux-x64/dsh-desktop-gpui'
 WIDTH, HEIGHT = 920, 800
+DISPLAY_START_TIMEOUT = 10
+DISPLAY_STOP_GRACE = 1
 DSH = shutil.which('dsh')
 
 
@@ -137,33 +140,86 @@ def list_drain(stream):
         pass
 
 
+def display_server(env):
+    backend = env.get('DSH_TEST_DISPLAY', 'xvfb')
+    if backend == 'xvfb':
+        if not shutil.which('Xvfb'):
+            raise RuntimeError('Install Xvfb for background tests or explicitly set '
+                               'DSH_TEST_DISPLAY=xwayland for a visible test desktop')
+        return 'Xvfb'
+    if backend == 'xwayland':
+        return 'Xwayland'
+    raise ValueError('DSH_TEST_DISPLAY must be xvfb or xwayland')
+
+
 @contextmanager
-def screen(home, env):
+def display_environment(env, **changes):
+    previous = {key: env.get(key) for key in changes}
+
+    def apply(values):
+        for key, value in values.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+
+    try:
+        apply(changes)
+        yield
+    finally:
+        apply(previous)
+
+
+@contextmanager
+def screen(home, env, *, browser=False):
+    # A rootful Xwayland window can be tiled to fill the user's monitor while
+    # the test client stays at (0, 0). Keep automation off the desktop by default.
+    server = display_server(env)
+    if server == 'Xvfb':
+        # Chrome opens at 1200px before switching to the test viewport.
+        size = '1400x980' if browser else f'{WIDTH}x{HEIGHT}'
+        options = ['-screen', '0', size + 'x24']
+    else:
+        options = ['-geometry', '1400x980']
+
     def field(data):
         return struct.pack('>H', len(data)) + data
 
     auth = home / 'display.auth'
     auth.write_bytes(struct.pack('>H', 256) + field(socket.gethostname().encode()) + field(b'') + field(b'MIT-MAGIC-COOKIE-1') + field(os.urandom(16)))
     rd, wr = os.pipe()
-    with subprocess.Popen(['Xwayland', '-displayfd', str(wr), '-auth', str(auth),
-                           '-noreset', '-nolisten', 'tcp', '-geometry', '1400x980'],
-                          pass_fds=[wr], stderr=subprocess.DEVNULL) as proc:
+    command = [server, '-displayfd', str(wr), '-auth', str(auth),
+               '-noreset', '-nolisten', 'tcp', *options]
+    with (
+        os.fdopen(rd, 'rb') as reader,
+        os.fdopen(wr, 'wb') as writer,
+        subprocess.Popen(command, pass_fds=[wr], stderr=subprocess.DEVNULL) as proc,
+    ):
         try:
-            os.close(wr)
-            number = os.read(rd, 64).decode().strip()
-            os.close(rd)
+            writer.close()
+            if not select.select([reader], [], [], DISPLAY_START_TIMEOUT)[0]:
+                raise TimeoutError(f'{server} did not report a display number')
+            number = reader.read1(64).decode().strip()
             if not number.isdecimal() or ':' + number == os.environ.get('DISPLAY'):
-                raise RuntimeError('A separate Xwayland display is required')
-            env.update(DISPLAY=':' + number, XAUTHORITY=str(auth))
-            os.environ['XAUTHORITY'] = str(auth)
-            env.pop('WAYLAND_DISPLAY', None)
-            d = display.Display(env['DISPLAY'])
-            assert d.has_extension('XTEST')
-            print('display', d.screen().width_in_pixels, d.screen().height_in_pixels, flush=True)
-            yield d
-            d.close()
+                raise RuntimeError(f'A separate {server} display is required')
+            with display_environment(env, DISPLAY=':' + number, XAUTHORITY=str(auth),
+                                     WAYLAND_DISPLAY=None, WAYLAND_SOCKET=None):
+                # python-xlib reads the cookie from the driver's environment.
+                with display_environment(os.environ, XAUTHORITY=str(auth)):
+                    connection = display.Display(env['DISPLAY'])
+                with closing(connection) as d:
+                    if not d.has_extension('XTEST'):
+                        raise RuntimeError(f'{server} does not support XTEST')
+                    print(server, d.screen().width_in_pixels, d.screen().height_in_pixels, flush=True)
+                    yield d
         finally:
+            # Popen.__exit__ waits indefinitely if a stuck server ignores SIGTERM.
             proc.terminate()
+            try:
+                proc.wait(timeout=DISPLAY_STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def window(d):
@@ -436,6 +492,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         home = Path(temp)
         env = dict(os.environ, DSH_HOME=temp, DSH_PROFILE='web', MOCK_DSH_KEY='test')
+        backend = display_server(env)
         for name in ['DSH_BIN','DSH_WEB_URL','DSH_SESSION','DEEPSEEK_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY']:
             env.pop(name, None)
         with server(home, env) as (api, model):
@@ -460,7 +517,7 @@ def main():
                 files = [f for f in (home/'sessions').glob('*/*') if f.name == sid]
                 counts[title] = sum(f.stat().st_size for root in files for f in root.rglob('*') if f.is_file())
             meta = dict(case=args.case, turns=dict(fixtures), session_bytes=counts,
-                        viewport=[WIDTH,HEIGHT], rounds=args.rounds,
+                        viewport=[WIDTH,HEIGHT], display_server=backend, rounds=args.rounds,
                         host=subprocess.check_output([DSH, '--version'],env=env,text=True).strip(),
                         node=subprocess.check_output(['node','--version'],text=True).strip(),
                         chrome=None if args.baseline else subprocess.check_output([env.get("CHROME","/opt/google/chrome/chrome"),'--version'],text=True,stderr=subprocess.DEVNULL).strip())
@@ -469,7 +526,7 @@ def main():
                 meta['baseline_sha256'] = digest(args.baseline)
             (args.output/'meta.json').write_text(json.dumps(meta,indent=2)+'\n')
             print('sessions ready',meta,flush=True)
-            with screen(home, env) as d:
+            with screen(home, env, browser=not args.baseline) as d:
                 for title, kind in clients:
                     out = args.output / (title + '-' + kind)
                     out.mkdir(exist_ok=True)

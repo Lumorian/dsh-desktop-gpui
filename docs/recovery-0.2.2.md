@@ -49,4 +49,4 @@ python3 tests/benchmark/recovery.py --output target/recovery
 python3 tests/benchmark/report.py docs/benchmarks/0.2.2/long
 ```
 
-构建需要先安装 [README](../README.md) 所列依赖。归档测试要求 dist 下只有一个目标归档，在临时目录解压后调用包内运行环境。窗口恢复测试限 Linux，需要 Wayland、Xwayland、Python Xlib、Pillow 和支持 pidfd 的系统。该测试只向本次启动、核对过可执行路径的直接子进程发送 SIGTERM。Windows 和 macOS 已配置归档 CI，此次未实机运行。
+构建需要先安装 [README](../README.md) 所列依赖。归档测试要求 dist 下只有一个目标归档，在临时目录解压后调用包内运行环境。窗口恢复测试限 Linux，需要 Python Xlib、Pillow 和支持 pidfd 的系统。当前脚本默认使用 Xvfb 在后台运行，[窗口测试说明](../tests/benchmark/README.md)中列出了依赖和切换到 Xwayland 的方法。该测试只向本次启动、核对过可执行路径的直接子进程发送 SIGTERM。Windows 和 macOS 已配置归档 CI，此次未实机运行。
