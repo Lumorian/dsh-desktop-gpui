@@ -1,0 +1,1180 @@
+//! The terminal panel: tabs of a session, the screen, keys and input method.
+use super::*;
+use crate::{
+    terminal::{
+        BACKGROUND, Cursor, FOREGROUND, Info, Link, Modifiers as Held, Run, Screen, Signal, encode,
+        mouse,
+    },
+    view::*,
+};
+use alacritty_terminal::{term::TermMode, vte::ansi::CursorShape};
+use gpui_component::input::Input;
+use std::{cell::Cell, ops::Range, rc::Rc};
+
+const SIZE: f32 = 13.;
+const HEIGHT: f32 = 18.;
+const PADDING: f32 = 8.;
+
+actions!(terminal, [Tab, BackTab, Copy, Paste, Toggle]);
+
+pub fn bind_keys(cx: &mut App) {
+    let here = Some("Terminal");
+    cx.bind_keys([
+        // Root uses Tab to move the focus. A shell needs it for completion.
+        KeyBinding::new("tab", Tab, here),
+        KeyBinding::new("shift-tab", BackTab, here),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", Copy, here),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", Paste, here),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", Copy, here),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", Paste, here),
+        KeyBinding::new("ctrl-`", Toggle, None),
+    ]);
+    // Root also binds Ctrl+C to copying. In a shell it interrupts.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new("ctrl-c", NoAction, here)]);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Metrics {
+    bounds: Bounds<Pixels>,
+    cell: f32,
+}
+struct Shell {
+    path: String,
+    name: String,
+}
+
+pub struct Shells {
+    url: String,
+    session: String,
+    link: Option<Link>,
+    generation: u64,
+    roster: Vec<Info>,
+    held: Vec<String>,
+    active: Option<Screen>,
+    /// The tab that was open last, by session.
+    last: HashMap<String, String>,
+    /// Counts attachments, so late frames of an old one are ignored.
+    attachment: u64,
+    shells: Option<Vec<Shell>>,
+    choosing: bool,
+    creating: bool,
+    /// Start a shell if the session turns out to have none.
+    pub wanted: bool,
+    /// The terminal whose hand-back has to be confirmed.
+    confirming: Option<String>,
+    lost: bool,
+    error: String,
+    title: Entity<InputState>,
+    renaming: bool,
+    metrics: Rc<Cell<Metrics>>,
+    marked: String,
+    dragging: bool,
+    wheel: f32,
+    pub focus: FocusHandle,
+}
+
+impl Shells {
+    pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let title = cx.new(|cx| InputState::new(w, cx).placeholder("终端名称"));
+        cx.subscribe(&title, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.rename(cx);
+            }
+        })
+        .detach();
+        Self {
+            url: String::new(),
+            session: String::new(),
+            link: None,
+            generation: 0,
+            roster: Vec::new(),
+            held: Vec::new(),
+            active: None,
+            last: HashMap::new(),
+            attachment: 0,
+            shells: None,
+            choosing: false,
+            creating: false,
+            wanted: false,
+            confirming: None,
+            lost: false,
+            error: String::new(),
+            title,
+            renaming: false,
+            metrics: Rc::default(),
+            marked: String::new(),
+            dragging: false,
+            wheel: 0.,
+            focus: cx.focus_handle(),
+        }
+    }
+    /// Show the terminals of a session. An empty one closes the connection,
+    /// the processes keep running in the Harness.
+    pub fn follow(&mut self, url: &str, session: &str, cx: &mut Context<Self>) {
+        if self.link.is_some() && !self.lost && self.session == session && self.url == url {
+            return;
+        }
+        self.generation += 1;
+        (self.url, self.session) = (url.into(), session.into());
+        self.link = None;
+        self.roster.clear();
+        self.held.clear();
+        self.active = None;
+        self.shells = None;
+        self.choosing = false;
+        self.creating = false;
+        self.confirming = None;
+        self.renaming = false;
+        self.lost = false;
+        self.error.clear();
+        self.marked.clear();
+        cx.notify();
+        if url.is_empty() || session.is_empty() {
+            return;
+        }
+        let (link, signals) = Link::open(url.into(), session.into());
+        link.call("terminal/shells", json!({"agentId":session}));
+        self.link = Some(link);
+        let generation = self.generation;
+        cx.spawn(async move |view, cx| {
+            while let Ok(first) = signals.recv().await {
+                let open = view.update(cx, |this, cx| {
+                    if generation != this.generation {
+                        return false;
+                    }
+                    this.signal(first, cx);
+                    // Bound the work of one frame, a program can print faster
+                    // than any screen shows.
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_millis(6)
+                        && let Ok(next) = signals.try_recv()
+                    {
+                        this.signal(next, cx);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !open.unwrap_or(false) {
+                    break;
+                }
+                async_io::Timer::after(Duration::from_millis(8)).await;
+            }
+        })
+        .detach();
+    }
+    fn stream(&self) -> String {
+        format!("attach-{}", self.attachment)
+    }
+    fn signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
+        match signal {
+            Signal::Item(stream, value) if stream == "roster" => self.list(&value, cx),
+            Signal::Item(stream, value) if stream == self.stream() => {
+                let Some(screen) = &mut self.active else {
+                    return;
+                };
+                let items = screen.frame(&value);
+                let broken = screen.broken;
+                if value["type"] == "snapshot" {
+                    self.error.clear();
+                    self.fit();
+                }
+                if let Some(link) = &self.link {
+                    link.items(&stream, items);
+                }
+                if broken {
+                    self.attach_again();
+                }
+            }
+            Signal::Closed(stream, reason) if stream == self.stream() => {
+                if let Some(screen) = &mut self.active {
+                    screen.detach();
+                }
+                // A flood of output can outrun this client. The next
+                // attachment starts from the current screen.
+                if reason.contains("exceeded its buffer") {
+                    self.attach_again();
+                } else if !reason.is_empty() {
+                    self.error = reason;
+                }
+            }
+            Signal::Reply(method, id, result) => self.reply(method, id, result, cx),
+            Signal::Lost(reason) => {
+                self.lost = true;
+                self.error = format!("终端连接已断开 · {reason}");
+                if let Some(screen) = &mut self.active {
+                    screen.detach();
+                }
+            }
+            _ => (),
+        }
+    }
+    fn list(&mut self, value: &Value, cx: &mut Context<Self>) {
+        self.roster = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Info::read)
+            .collect();
+        let Some(link) = &self.link else { return };
+        // A hold keeps the Harness from reclaiming an idle shell.
+        for info in &self.roster {
+            if !self.held.contains(&info.id) {
+                let args = json!({"sessionId":self.session,"id":info.id});
+                link.subscribe(&format!("hold-{}", info.id), "terminal/retain", args);
+                self.held.push(info.id.clone());
+            }
+        }
+        self.held
+            .retain(|id| self.roster.iter().any(|info| info.id == *id));
+        let gone = self
+            .active
+            .as_ref()
+            .is_some_and(|screen| !self.roster.iter().any(|info| info.id == screen.info.id));
+        if gone {
+            self.active = None;
+            self.renaming = false;
+            self.confirming = None;
+        }
+        let last = self.last.get(&self.session);
+        let last = self.roster.iter().find(|info| Some(&info.id) == last);
+        if self.active.is_none()
+            && !self.creating
+            && let Some(info) = last.or(self.roster.last())
+        {
+            self.attach(info.id.clone(), cx);
+        }
+        if std::mem::take(&mut self.wanted) && self.roster.is_empty() {
+            self.start(None, cx);
+        }
+    }
+    fn attach(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(link) = &self.link else { return };
+        link.unsubscribe(&format!("attach-{}", self.attachment));
+        self.attachment += 1;
+        let info = self
+            .roster
+            .iter()
+            .find(|info| info.id == id)
+            .cloned()
+            .unwrap_or(Info {
+                id: id.clone(),
+                running: true,
+                ..Info::default()
+            });
+        // Keep the old picture until the new one arrives.
+        match &mut self.active {
+            Some(screen) if screen.info.id == id => screen.detach(),
+            _ => self.active = Some(Screen::new(info)),
+        }
+        self.last.insert(self.session.clone(), id.clone());
+        self.renaming = false;
+        self.confirming = None;
+        self.error.clear();
+        let args = json!({"agentId":self.session,"id":id});
+        link.subscribe(&self.stream(), "terminal/attach", args);
+        cx.notify();
+    }
+    fn attach_again(&mut self) {
+        let Some((link, screen)) = self.link.as_ref().zip(self.active.as_mut()) else {
+            return;
+        };
+        link.unsubscribe(&format!("attach-{}", self.attachment));
+        self.attachment += 1;
+        screen.detach();
+        let args = json!({"agentId":self.session,"id":screen.info.id});
+        let stream = format!("attach-{}", self.attachment);
+        link.subscribe(&stream, "terminal/attach", args);
+    }
+    fn reply(
+        &mut self,
+        method: &str,
+        id: String,
+        result: anyhow::Result<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match result {
+            Ok(value) => value,
+            Err(e) => {
+                self.creating = false;
+                // Without the list, the default shell can still be started.
+                // What concerns another tab would be read as about this one.
+                let here = matches!(method, "terminal/create" | "terminal/close");
+                if method != "terminal/shells" && (here || self.shows(&id)) {
+                    let mut text = e.to_string();
+                    if method == "terminal/close" {
+                        let closed = self.roster.iter().find(|info| info.id == id);
+                        let title = closed.map_or("", |info| &info.title);
+                        text = format!("「{title}」没有关闭 · {text}");
+                    }
+                    self.error = if text.contains("limit reached") {
+                        "终端数量已达上限，请关闭不用的终端后重试。已退出的终端也计入数量。".into()
+                    } else {
+                        text
+                    };
+                }
+                return;
+            }
+        };
+        match method {
+            "terminal/shells" => {
+                let shells = value.as_array().into_iter().flatten().map(|shell| Shell {
+                    path: s(&shell["path"]).into(),
+                    name: s(&shell["name"]).into(),
+                });
+                self.shells = Some(shells.collect());
+            }
+            "terminal/create" => {
+                self.creating = false;
+                self.attach(s(&value["id"]).into(), cx);
+            }
+            // Another tab may be open by now. It must not be handed back.
+            "terminal/handBack" if self.shows(&id) => match s(&value) {
+                "needs-confirmation" => self.confirming = Some(id),
+                "unavailable" => self.error = "这个终端已无法交还给 Agent。".into(),
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    fn create(&mut self, path: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        self.start(path, cx);
+    }
+    fn start(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.choosing = false;
+        let Some(link) = self.link.as_ref().filter(|_| !self.creating && !self.lost) else {
+            return;
+        };
+        let (cols, rows) = self.grid().unwrap_or((80, 24));
+        let mut request = json!({"id":uuid::Uuid::new_v4().to_string(),"cols":cols,"rows":rows});
+        if let Some(path) = path {
+            request["shellPath"] = json!(path);
+        }
+        self.creating = true;
+        self.error.clear();
+        let args = json!({"agentId":self.session,"request":request});
+        link.call("terminal/create", args);
+        cx.notify();
+    }
+    fn close(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(link) = &self.link {
+            link.call("terminal/close", json!({"agentId":self.session,"id":id}));
+        }
+        cx.notify();
+    }
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let title = self.title.read(cx).value().trim().to_owned();
+        if let (Some(link), Some(screen)) = (&self.link, &self.active)
+            && !title.is_empty()
+            && title.chars().count() <= 120
+        {
+            let args = json!({"agentId":self.session,"id":screen.info.id,"title":title});
+            link.call("terminal/rename", args);
+        }
+        self.renaming = false;
+        cx.notify();
+    }
+    fn shows(&self, id: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|screen| screen.info.id == id)
+    }
+    fn hand_back(&mut self, id: &str, confirmed: bool, cx: &mut Context<Self>) {
+        self.confirming = None;
+        if let Some(link) = &self.link {
+            let args = json!({"agentId":self.session,"id":id,"confirmed":confirmed});
+            link.call("terminal/handBack", args);
+        }
+        cx.notify();
+    }
+    /// Columns and rows that fit the panel.
+    fn grid(&self) -> Option<(usize, usize)> {
+        let metrics = self.metrics.get();
+        if metrics.cell <= 0. {
+            return None;
+        }
+        let width = f32::from(metrics.bounds.size.width) - 2. * PADDING;
+        let height = f32::from(metrics.bounds.size.height) - 2. * PADDING;
+        Some((
+            ((width / metrics.cell) as usize).clamp(2, 500),
+            ((height / HEIGHT) as usize).clamp(1, 200),
+        ))
+    }
+    fn fit(&mut self) {
+        if let Some((columns, rows)) = self.grid()
+            && let Some(screen) = &mut self.active
+            && let Some(item) = screen.resize(columns, rows)
+            && let Some(link) = &self.link
+        {
+            link.items(&format!("attach-{}", self.attachment), vec![item]);
+        }
+    }
+    fn send(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
+        let stream = self.stream();
+        if let (Some(link), Some(screen)) = (&self.link, &mut self.active) {
+            link.items(&stream, act(screen));
+        }
+        cx.notify();
+    }
+    /// Cell under the pointer, and whether its right half was hit.
+    fn cell(&self, position: Point<Pixels>) -> (usize, usize, bool) {
+        let metrics = self.metrics.get();
+        let local = position - metrics.bounds.origin;
+        let x = ((f32::from(local.x) - PADDING) / metrics.cell.max(1.)).max(0.);
+        let y = ((f32::from(local.y) - PADDING) / HEIGHT).max(0.);
+        let (columns, rows) = self.active.as_ref().map_or((2, 1), Screen::size);
+        let past = x as usize >= columns;
+        (
+            (x as usize).min(columns - 1),
+            (y as usize).min(rows - 1),
+            past || x.fract() > 0.5,
+        )
+    }
+    fn press(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        let (column, row, right) = self.cell(event.position);
+        let reports = |screen: &Screen| {
+            screen.mode().intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift
+        };
+        if self.active.as_ref().is_some_and(reports) {
+            self.send(cx, |screen| {
+                let report = mouse(screen.mode(), 0, column, row, true);
+                screen.write(report)
+            });
+            return;
+        }
+        if let Some(screen) = &mut self.active {
+            screen.select(column, row, right, event.click_count);
+            self.dragging = true;
+        }
+        cx.notify();
+    }
+    fn release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dragging) {
+            return;
+        }
+        let (column, row, _) = self.cell(event.position);
+        self.send(cx, |screen| {
+            if !screen.mode().intersects(TermMode::MOUSE_MODE) {
+                return Vec::new();
+            }
+            let report = mouse(screen.mode(), 0, column, row, false);
+            screen.write(report)
+        });
+    }
+    fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.dragging || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (column, row, right) = self.cell(event.position);
+        if let Some(screen) = &mut self.active {
+            screen.extend(column, row, right);
+            cx.notify();
+        }
+    }
+    fn scrolled(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        self.wheel += f32::from(event.delta.pixel_delta(px(HEIGHT)).y) / HEIGHT;
+        let lines = self.wheel.trunc();
+        self.wheel -= lines;
+        if lines != 0. {
+            let (column, row, _) = self.cell(event.position);
+            self.send(cx, |screen| screen.wheel(lines as i32, column, row));
+        }
+        cx.stop_propagation();
+    }
+    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        // While composing, keys belong to the input method.
+        if stroke.modifiers.platform || !self.marked.is_empty() {
+            return;
+        }
+        let held = Held {
+            control: stroke.modifiers.control,
+            alt: stroke.modifiers.alt,
+            shift: stroke.modifiers.shift,
+        };
+        let mode = self.active.as_ref().map(Screen::mode).unwrap_or_default();
+        if let Some(text) = encode(&stroke.key, held, mode) {
+            self.send(cx, |screen| screen.write(text));
+            cx.stop_propagation();
+        }
+    }
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.active.as_ref().and_then(Screen::selected) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.send(cx, |screen| screen.paste(&text));
+        }
+    }
+    fn tabs(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.active.as_ref().map(|screen| screen.info.id.as_str());
+        let several = self.shells.as_ref().is_some_and(|shells| shells.len() > 1);
+        row()
+            .h(px(40.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(LINE_COLOR))
+            .child(
+                row()
+                    .id("terminal-tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .children(self.roster.iter().enumerate().map(|(i, info)| {
+                        let (show, close) = (info.id.clone(), info.id.clone());
+                        let current = active == Some(info.id.as_str());
+                        row()
+                            .id(("terminal", i))
+                            .h(px(28.))
+                            .max_w(px(160.))
+                            .flex_shrink_0()
+                            .pl_2()
+                            .gap_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .when(current, |x| x.bg(rgb(TINT)))
+                            .hover(|x| x.bg(rgb(TINT)))
+                            .child(
+                                icon(if info.by_agent {
+                                    "bot"
+                                } else {
+                                    "square-terminal"
+                                })
+                                .size(px(13.))
+                                .text_color(rgb(if info.running { INK } else { MUTED })),
+                            )
+                            .child(div().min_w_0().truncate().child(info.title.clone()))
+                            .child(
+                                button("close-terminal", "close", "")
+                                    .id(("close-terminal", i))
+                                    .size(px(22.))
+                                    .px_0()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close(&close, cx);
+                                    })),
+                            )
+                            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                                w.focus(&this.focus, cx);
+                                if this.active.as_ref().is_none_or(|s| s.info.id != show) {
+                                    this.attach(show.clone(), cx);
+                                } else if event.click_count() == 2 {
+                                    this.edit_title(w, cx);
+                                }
+                            }))
+                    })),
+            )
+            .child(
+                button("new-terminal", "plus", "")
+                    .mark("new-terminal")
+                    .on_click(cx.listener(|this, _, w, cx| this.create(None, w, cx))),
+            )
+            .when(several, |x| {
+                x.child(
+                    button("choose-shell", "chevron-down", "")
+                        .w(px(24.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choosing = !this.choosing;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+    fn edit_title(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.active.as_ref().map(|s| s.info.title.clone()) else {
+            return;
+        };
+        self.renaming = true;
+        self.title.update(cx, |input, cx| {
+            input.set_value(title, w, cx);
+            input.focus(w, cx);
+            input.select_all(w, cx);
+        });
+        cx.notify();
+    }
+    /// One line about the state of the visible terminal, with its action.
+    fn notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let line = |text: String| {
+            row()
+                .flex_shrink_0()
+                .min_h(px(32.))
+                .px_3()
+                .bg(rgb(PAPER))
+                .text_size(px(12.))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        if self.lost || !self.error.is_empty() {
+            return Some(
+                line(self.error.clone()).text_color(rgb(RED)).child(
+                    button("reattach", "refresh", "重新连接")
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.lost {
+                                let (url, session) = (this.url.clone(), this.session.clone());
+                                this.follow(&url, &session, cx);
+                            } else {
+                                this.error.clear();
+                                this.attach_again();
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
+        }
+        let screen = self.active.as_ref()?;
+        let info = &screen.info;
+        let id = info.id.clone();
+        if self.confirming.as_ref() == Some(&id) {
+            return Some(
+                line("终端里可能有程序正在运行。交还后，Agent 的输入会直接发给它。".into())
+                    .child(
+                        button("keep-control", "x", "取消")
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirming = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("confirm-hand-back", "check", "交还")
+                            .mark("confirm-hand-back")
+                            .text_xs()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.hand_back(&id, true, cx)),
+                            ),
+                    ),
+            );
+        }
+        if !info.running {
+            return Some(line(match (info.exit, info.error.is_empty()) {
+                (_, false) => format!("终端错误：{}", info.error),
+                (Some(code), _) => format!("进程已退出（{code}）"),
+                _ => "进程已退出".into(),
+            }));
+        }
+        if !screen.connected {
+            return Some(line("正在连接…".into()));
+        }
+        if !screen.writable {
+            return Some(
+                line("输入由另一个窗口控制。".into()).child(
+                    button("take-control", "keyboard", "接管输入")
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            w.focus(&this.focus, cx);
+                            this.attach_again();
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        if info.by_agent {
+            let sandbox = match info.sandbox.as_str() {
+                "read-only" => " · 只读沙箱",
+                "workspace-write" => " · 工作区沙箱",
+                _ => "",
+            };
+            if info.agent_controls {
+                let text = format!("由 Agent 控制{sandbox}。你一输入就由你接管。");
+                return Some(line(text));
+            }
+            return Some(
+                line(format!("由你控制{sandbox}")).when(!info.released, |x| {
+                    x.child(
+                        button("hand-back", "bot", "交还给 Agent")
+                            .mark("hand-back")
+                            .text_xs()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.hand_back(&id, false, cx)),
+                            ),
+                    )
+                }),
+            );
+        }
+        None
+    }
+    fn canvas(&self, focused: bool, cx: &mut Context<Self>) -> Div {
+        let rows = self.active.as_ref().map(Screen::rows).unwrap_or_default();
+        let live = self
+            .active
+            .as_ref()
+            .is_some_and(|screen| screen.info.running && screen.connected);
+        let cursor = self
+            .active
+            .as_ref()
+            .and_then(Screen::cursor)
+            .filter(|_| live);
+        let marked = self.marked.clone();
+        let family = chat::mono(cx);
+        let metrics = self.metrics.clone();
+        let view = cx.entity();
+        let focus = self.focus.clone();
+        div().size_full().child(
+            canvas(
+                move |bounds, w, cx| {
+                    let font = font(family);
+                    let id = w.text_system().resolve_font(&font);
+                    let advance = w.text_system().advance(id, px(SIZE), 'm');
+                    let cell = advance.map_or(8., |size| f32::from(size.width));
+                    let next = Metrics { bounds, cell };
+                    let old = metrics.replace(next);
+                    if old.bounds.size != bounds.size || old.cell != cell {
+                        let view = view.clone();
+                        cx.defer(move |cx| view.update(cx, |this, _| this.fit()));
+                    }
+                    (font, cell, view)
+                },
+                move |bounds, (font, cell, view), w, cx| {
+                    let handler = ElementInputHandler::new(bounds, view);
+                    w.handle_input(&focus, handler, cx);
+                    let origin = bounds.origin + point(px(PADDING), px(PADDING));
+                    paint(&rows, cursor, &marked, focused, &font, cell, origin, w, cx);
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    rows: &[Vec<Run>],
+    cursor: Option<Cursor>,
+    marked: &str,
+    focused: bool,
+    font: &Font,
+    cell: f32,
+    origin: Point<Pixels>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let place = |column: usize, row: usize| {
+        origin + point(px(column as f32 * cell), px(row as f32 * HEIGHT))
+    };
+    let area = |column: usize, row: usize, columns: usize| Bounds {
+        origin: place(column, row),
+        size: size(px(columns as f32 * cell), px(HEIGHT)),
+    };
+    for (y, runs) in rows.iter().enumerate() {
+        for run in runs {
+            if let Some(back) = run.ink.back {
+                w.paint_quad(gpui::fill(area(run.column, y, run.columns), rgb(back)));
+            }
+        }
+    }
+    let block = cursor.filter(|cursor| focused && cursor.shape == CursorShape::Block);
+    if let Some(cursor) = cursor {
+        let columns = if cursor.wide { 2 } else { 1 };
+        let full = area(cursor.column, cursor.row, columns);
+        let color = rgb(FOREGROUND);
+        match cursor.shape {
+            _ if !focused => w.paint_quad(outline(full, color, BorderStyle::Solid)),
+            CursorShape::Beam => {
+                let size = size(px(1.5), full.size.height);
+                w.paint_quad(gpui::fill(Bounds { size, ..full }, color));
+            }
+            CursorShape::Underline => {
+                let line = Bounds {
+                    origin: full.origin + point(px(0.), full.size.height - px(2.)),
+                    size: size(full.size.width, px(2.)),
+                };
+                w.paint_quad(gpui::fill(line, color));
+            }
+            _ => w.paint_quad(gpui::fill(full, color)),
+        }
+    }
+    let mut text = |text: &str, column: usize, y: usize, run: &Run, color: u32| {
+        let mut font = font.clone();
+        if run.ink.bold {
+            font.weight = FontWeight::BOLD;
+        }
+        if run.ink.italic {
+            font.style = FontStyle::Italic;
+        }
+        let style = TextRun {
+            len: text.len(),
+            font,
+            color: rgb(color).into(),
+            background_color: None,
+            underline: run.ink.underline.then(|| UnderlineStyle {
+                thickness: px(1.),
+                ..UnderlineStyle::default()
+            }),
+            strikethrough: run.strike.then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            }),
+        };
+        // Fallback fonts have other widths. Pin each glyph to its cell.
+        let width = px(cell * if run.wide { 2. } else { 1. });
+        let line =
+            w.text_system()
+                .shape_line(text.to_owned().into(), px(SIZE), &[style], Some(width));
+        let _ = line.paint(place(column, y), px(HEIGHT), TextAlign::Left, None, w, cx);
+    };
+    for (y, runs) in rows.iter().enumerate() {
+        for run in runs {
+            let color = run.ink.color.unwrap_or(FOREGROUND);
+            if !run.text.trim().is_empty() {
+                text(&run.text, run.column, y, run, color);
+            }
+            // The glyph below a solid cursor changes to the background color.
+            if let Some(cursor) = block.filter(|cursor| {
+                cursor.row == y && (run.column..run.column + run.columns).contains(&cursor.column)
+            }) {
+                let glyph = if run.wide || !run.text.is_ascii() {
+                    run.text.as_str()
+                } else {
+                    let at = cursor.column - run.column;
+                    &run.text[at..at + 1]
+                };
+                text(glyph, cursor.column, y, run, BACKGROUND);
+            }
+        }
+    }
+    if let Some(cursor) = cursor.filter(|_| !marked.is_empty()) {
+        let columns = marked
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>();
+        let back = area(cursor.column, cursor.row, columns);
+        w.paint_quad(gpui::fill(back, rgb(BACKGROUND)));
+        let style = TextRun {
+            len: marked.len(),
+            font: font.clone(),
+            color: rgb(FOREGROUND).into(),
+            background_color: None,
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                ..UnderlineStyle::default()
+            }),
+            strikethrough: None,
+        };
+        let line = w
+            .text_system()
+            .shape_line(marked.to_owned().into(), px(SIZE), &[style], None);
+        let start = place(cursor.column, cursor.row);
+        let _ = line.paint(start, px(HEIGHT), TextAlign::Left, None, w, cx);
+    }
+}
+
+impl EntityInputHandler for Shells {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<u16> = self.marked.encode_utf16().collect();
+        Some(String::from_utf16_lossy(units.get(range)?))
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked.clear();
+        cx.notify();
+    }
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked.clear();
+        let text = text.replace('\n', "\r");
+        self.send(cx, |screen| screen.write(text));
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = text.into();
+        cx.notify();
+    }
+    /// Where the input method opens its list.
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cursor = self.active.as_ref()?.cursor()?;
+        let cell = self.metrics.get().cell;
+        Some(Bounds {
+            origin: bounds.origin
+                + point(
+                    px(PADDING + cursor.column as f32 * cell),
+                    px(PADDING + cursor.row as f32 * HEIGHT),
+                ),
+            size: size(px(cell), px(HEIGHT)),
+        })
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for Shells {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(w) && w.is_window_active();
+        let empty = self.active.is_none();
+        col()
+            .size_full()
+            .bg(rgb(BACKGROUND))
+            .child(self.tabs(cx))
+            .when(self.choosing, |x| {
+                let shells = self.shells.iter().flatten().enumerate();
+                x.child(
+                    col()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(rgb(LINE_COLOR))
+                        .child(small("选择 Shell").px_2())
+                        .children(shells.map(|(i, shell)| {
+                            let path = shell.path.clone();
+                            row()
+                                .id(("shell", i))
+                                .h(px(30.))
+                                .px_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .hover(|x| x.bg(rgb(TINT)))
+                                .child(shell.name.clone())
+                                .child(small(shell.path.clone()))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.create(Some(path.clone()), w, cx);
+                                }))
+                        })),
+                )
+            })
+            .when(self.renaming, |x| {
+                x.child(
+                    row()
+                        .p_2()
+                        .child(div().flex_1().child(Input::new(&self.title).h(px(28.))))
+                        .child(
+                            button("save-title", "check", "")
+                                .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
+                        ),
+                )
+            })
+            .children(self.notice(cx))
+            .child(if empty {
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(small(if self.creating {
+                        "正在启动…"
+                    } else if self.link.is_none() {
+                        "请先选择会话"
+                    } else {
+                        "在会话工作区运行命令"
+                    }))
+                    .when(!self.creating && self.link.is_some(), |x| {
+                        x.child(
+                            button("first-terminal", "square-terminal", "新建终端")
+                                .border_1()
+                                .border_color(rgb(LINE_COLOR))
+                                .on_click(cx.listener(|this, _, w, cx| this.create(None, w, cx))),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id("terminal-screen")
+                    .key_context("Terminal")
+                    .track_focus(&self.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .cursor_text()
+                    .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+                    .on_action(cx.listener(|this, _: &Tab, _, cx| {
+                        this.send(cx, |screen| screen.write("\t".into()));
+                    }))
+                    .on_action(cx.listener(|this, _: &BackTab, _, cx| {
+                        this.send(cx, |screen| screen.write("\u{1b}[Z".into()));
+                    }))
+                    .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+                    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event, w, cx| this.press(event, w, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event, _, cx| this.release(event, cx)),
+                    )
+                    .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
+                    .on_scroll(cx.listener(|this, event, _, cx| this.scrolled(event, cx)))
+                    .child(self.canvas(focused, cx))
+                    .into_any_element()
+            })
+    }
+}
+
+/// For src/screens.rs, which does not run on Windows.
+#[cfg(all(test, not(windows)))]
+impl Shells {
+    pub fn screen_text(&self) -> String {
+        self.active.as_ref().map(Screen::text).unwrap_or_default()
+    }
+    pub fn linked(&self) -> bool {
+        self.link.is_some()
+    }
+    pub fn ready(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| s.connected && s.writable)
+    }
+    pub fn close_all(&mut self, cx: &mut Context<Self>) {
+        for info in self.roster.clone() {
+            self.close(&info.id, cx);
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.roster.len()
+    }
+    pub fn columns(&self) -> usize {
+        self.active.as_ref().map_or(0, |screen| screen.size().0)
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::{Link, Signal};
+    use crate::screens::Stage;
+    use serde_json::{Value, json};
+
+    /// A program may run in the terminal that is handed back, so the user
+    /// has to confirm it for that one.
+    #[test]
+    fn only_the_terminal_that_was_asked_for_is_handed_back() {
+        let (mut stage, _jobs) = Stage::alone();
+        let (link, calls) = Link::idle();
+        let shells = stage.act(|app, _, _| {
+            (app.inspector, app.terminal) = (true, true);
+            app.url = "http://127.0.0.1:1".into();
+            app.shells.clone()
+        });
+        let info = |id: &str| {
+            json!({"id":id,"title":id,"state":"running","origin":"agent","control":"user",
+                "cols":80,"rows":24})
+        };
+        let snapshot =
+            |id: &str| json!({"type":"snapshot","writable":true,"screen":"","info":info(id)});
+        stage.act(|_, _, cx| {
+            shells.update(cx, |shells, cx| {
+                (shells.session, shells.url) = ("test".into(), "http://127.0.0.1:1".into());
+                shells.link = Some(link);
+                let opened = |shells: &super::Shells| {
+                    let screen = shells.active.as_ref().unwrap();
+                    screen.info.id.clone()
+                };
+                shells.list(&json!([info("b"), info("a")]), cx);
+                assert_eq!(opened(shells), "a");
+                // The panel returns to the tab that was open.
+                shells.attach("b".into(), cx);
+                shells.active = None;
+                shells.list(&json!([info("b"), info("a")]), cx);
+                assert_eq!(opened(shells), "b");
+            });
+        });
+        let show = |stage: &mut Stage, id: &str| {
+            stage.act(|_, _, cx| {
+                shells.update(cx, |shells, cx| {
+                    shells.attach(id.into(), cx);
+                    shells.signal(Signal::Item(shells.stream(), snapshot(id)), cx);
+                });
+            });
+        };
+        let reply = |stage: &mut Stage, result| {
+            let reply = Signal::Reply("terminal/handBack", "a".to_owned(), result);
+            stage.act(|_, _, cx| {
+                shells.update(cx, |shells, cx| {
+                    shells.signal(reply, cx);
+                    std::mem::take(&mut shells.error)
+                })
+            })
+        };
+        let asks = |stage: &mut Stage| {
+            reply(stage, Ok(json!("needs-confirmation")));
+            stage.shows("confirm-hand-back")
+        };
+        // Any tab can be closed, so the message has to name it.
+        stage.act(|_, _, cx| {
+            shells.update(cx, |shells, cx| {
+                let refused = Err(anyhow::anyhow!("refused"));
+                shells.signal(Signal::Reply("terminal/close", "b".into(), refused), cx);
+                assert!(std::mem::take(&mut shells.error).contains("「b」"));
+            });
+        });
+        let unavailable = || Ok(json!("unavailable"));
+        let failed = || Err(anyhow::anyhow!("a is closed"));
+        let sent = || -> Vec<(Value, Value)> {
+            let calls = calls().into_iter();
+            calls
+                .filter(|(method, _)| *method == "terminal/handBack")
+                .map(|(_, args)| (args["id"].clone(), args["confirmed"].clone()))
+                .collect()
+        };
+        show(&mut stage, "a");
+        stage.click("hand-back");
+        show(&mut stage, "b");
+        assert!(!asks(&mut stage), "this is another terminal");
+        for result in [unavailable(), failed()] {
+            assert_eq!(reply(&mut stage, result), "", "and so is its problem");
+        }
+        show(&mut stage, "a");
+        for result in [unavailable(), failed()] {
+            assert_ne!(reply(&mut stage, result), "");
+        }
+        assert!(asks(&mut stage));
+        stage.click("confirm-hand-back");
+        assert_eq!(
+            sent(),
+            [(json!("a"), json!(false)), (json!("a"), json!(true))]
+        );
+    }
+}
