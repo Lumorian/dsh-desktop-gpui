@@ -1625,6 +1625,16 @@ fn a_line_that_was_not_sent_can_be_found_again() {
     }
 }
 
+/// How a command can end without the user getting what was asked for.
+fn failures() -> [(&'static str, Option<anyhow::Result<Value>>); 4] {
+    let refused = json!({"result":{"kind":"error","text":"refused"}});
+    [
+        ("请查看会话记录", Some(Err(anyhow::anyhow!("timeout")))),
+        ("没有这条指令", Some(Ok(Value::Null))),
+        ("refused", Some(Ok(refused))),
+        ("请确认会话记录后重试", None),
+    ]
+}
 /// Without a reply, the connection is lost and then there again.
 fn end(stage: &mut Stage, id: &str, result: Option<anyhow::Result<Value>>) {
     if let Some(result) = result {
@@ -1641,6 +1651,64 @@ fn end(stage: &mut Stage, id: &str, result: Option<anyhow::Result<Value>>) {
     stage.act(|app, _, _| app.client = "window".into());
 }
 
+/// The user goes on with the next text, or to another session, before a
+/// command fails. Its line, its file and the reason stay where it was sent.
+#[test]
+fn a_command_that_failed_is_found_in_its_session() {
+    for (at, (reason, _)) in failures().iter().enumerate() {
+        for next in ["next", "", LINE] {
+            for away in ["", "other", "other and back"] {
+                let case = format!("{reason} / {next} / {away}");
+                let (mut stage, jobs) = Stage::alone();
+                commands(&mut stage);
+                compose(&mut stage, LINE);
+                stage.act(|app, w, cx| {
+                    app.add_file(Attached::read("a.txt".into()), w, cx);
+                    app.send(w, cx);
+                });
+                let id = executed(&jobs).remove(0).0;
+                compose(&mut stage, next);
+                assert!(!stage.shows("switch-draft"));
+                if !away.is_empty() {
+                    enter(&mut stage, "other");
+                    compose(&mut stage, "for the other");
+                }
+                if away == "other and back" {
+                    enter(&mut stage, "test");
+                }
+                let result = failures()[at].1.take();
+                end(&mut stage, &id, result);
+                if away == "other" {
+                    let other = ("for the other".into(), String::new(), String::new());
+                    assert_eq!(composed(&mut stage), other, "{case}");
+                    assert!(!stage.shows("switch-draft"));
+                    enter(&mut stage, "test");
+                }
+                let (text, file, error) = composed(&mut stage);
+                assert_eq!(text, next, "{case}");
+                if next != LINE {
+                    assert_eq!(file, "", "{case}");
+                    assert!(hint(&mut stage).contains(reason), "{case}");
+                    stage.click("switch-draft");
+                }
+                let sent = composed(&mut stage);
+                assert_eq!((&*sent.0, &*sent.1), (LINE, "a.txt"), "{case}");
+                assert!(sent.2.contains(reason), "{case}: {}", sent.2);
+                if away.is_empty() && at < 3 {
+                    assert_eq!(error, sent.2, "it is said at once");
+                }
+                assert!(executed(&jobs).is_empty(), "it was sent again");
+                assert_eq!(stage.shows("switch-draft"), next == "next");
+                if next == "next" {
+                    stage.click("switch-draft");
+                    let edit = (next.to_owned(), String::new(), String::new());
+                    assert_eq!(composed(&mut stage), edit, "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// Send a line, with a file if it has a name. Returns the request.
 fn run(stage: &mut Stage, jobs: &Receiver<Job>, line: &str, file: &str) -> String {
     compose(stage, line);
@@ -1653,6 +1721,30 @@ fn run(stage: &mut Stage, jobs: &Receiver<Job>, line: &str, file: &str) -> Strin
     let mut sent = executed(jobs);
     assert_eq!(sent.len(), 1, "{line} was not sent");
     sent.remove(0).0
+}
+
+/// A command that reads nothing leaves the composer at once. When nobody
+/// knows whether it ran, its session still says so.
+#[test]
+fn a_bare_command_is_found_again_unless_the_conversation_tells() {
+    for (at, (reason, _)) in failures().iter().enumerate() {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, "/compact", "");
+        compose(&mut stage, "next");
+        enter(&mut stage, "other");
+        end(&mut stage, &id, failures()[at].1.take());
+        enter(&mut stage, "test");
+        assert_eq!(composed(&mut stage).0, "next");
+        if *reason == "refused" {
+            assert!(!stage.shows("switch-draft"));
+            continue;
+        }
+        stage.click("switch-draft");
+        let (text, _, error) = composed(&mut stage);
+        assert_eq!(text, "/compact");
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 /// A button writes nothing into the composer, and takes nothing out of it.
@@ -1814,6 +1906,304 @@ fn the_next_line_moves_into_the_session_as_it_is() {
     assert_eq!(executed(&jobs).remove(0).2, "/compact");
 }
 
+/// If it does not arrive, it can be found where it was written. So can a
+/// message of a session.
+#[test]
+fn a_message_that_failed_can_be_found_again() {
+    for home in [true, false] {
+        for lost in [false, true] {
+            for next in ["next", "", LINE] {
+                let (mut stage, jobs) = Stage::alone();
+                let method = if home {
+                    self::home(&mut stage);
+                    "session/create"
+                } else {
+                    "session/prompt"
+                };
+                let sent = if home { LINE } else { "hello" };
+                let next = if next == LINE { sent } else { next };
+                compose(&mut stage, sent);
+                let epoch = stage.act(|app, w, cx| {
+                    app.add_file(Attached::read("a.txt".into()), w, cx);
+                    app.send(w, cx);
+                    app.epoch
+                });
+                assert!(jobs.try_iter().any(|job| match job {
+                    Job::Begin(..) => home,
+                    Job::Prompt(..) => !home,
+                    _ => false,
+                }));
+                compose(&mut stage, next);
+                if lost {
+                    end(&mut stage, "", None);
+                } else {
+                    let failed = Err(anyhow::anyhow!("timeout"));
+                    stage.tell(Update::Response(method, epoch, failed));
+                }
+                let reason = if lost {
+                    "提交结果未知"
+                } else {
+                    "timeout"
+                };
+                if next != sent {
+                    let (text, file, _) = composed(&mut stage);
+                    assert_eq!((&*text, &*file), (next, ""));
+                    assert!(hint(&mut stage).contains(reason));
+                    stage.click("switch-draft");
+                }
+                let (text, file, error) = composed(&mut stage);
+                assert_eq!((&*text, &*file), (sent, "a.txt"));
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(stage.shows("switch-draft"), next == "next");
+            }
+        }
+    }
+    // A line can turn out to be a message after the connection was closed.
+    let (mut stage, _jobs) = Stage::alone();
+    compose(&mut stage, "/src holds the code");
+    stage.act(|app, w, cx| {
+        app.send(w, cx);
+        app.jobs = Some(std::sync::mpsc::channel().0);
+    });
+    compose(&mut stage, "next");
+    commands(&mut stage);
+    assert!(hint(&mut stage).contains("无法发送"));
+    stage.click("switch-draft");
+    assert_eq!(composed(&mut stage).0, "/src holds the code");
+    // The reason is still there after a look at another session.
+    for (session, text, reason) in [
+        ("", "hello", "无法创建会话"),
+        ("test", "hello", "无法发送"),
+        ("test", LINE, "指令未发送"),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        home(&mut stage);
+        enter(&mut stage, session);
+        commands(&mut stage);
+        compose(&mut stage, text);
+        drop(jobs);
+        send(&mut stage);
+        let kept = composed(&mut stage);
+        assert!(kept.0 == text && kept.2.contains(reason), "{kept:?}");
+        assert!(stage.act(|app, _, _| app.jobs.is_none()), "not connected");
+        enter(&mut stage, "other");
+        enter(&mut stage, session);
+        assert_eq!(composed(&mut stage), kept);
+    }
+}
+
+/// Messages that were sent, with their number.
+fn messages(jobs: &Receiver<Job>) -> Vec<(String, uuid::Uuid)> {
+    jobs.try_iter()
+        .filter_map(|job| match job {
+            Job::Prompt(_, _, text, _, number) => Some((text, number)),
+            Job::Long(..) => panic!("a message was run as a command"),
+            _ => None,
+        })
+        .collect()
+}
+fn reply(stage: &mut Stage, arrived: bool) {
+    let reply = if arrived {
+        Ok(json!({}))
+    } else {
+        Err(anyhow::anyhow!("timeout"))
+    };
+    let epoch = stage.act(|app, _, _| app.epoch);
+    stage.tell(Update::Response("session/prompt", epoch, reply));
+}
+/// The commands of the session are not the same any more.
+fn commands_changed(stage: &mut Stage) {
+    let changed = json!({"type":"emit","event":"commands/change","args":[]});
+    stage.tell(Update::Interaction(changed));
+}
+
+/// The first try may have arrived. Its number tells the Harness, whatever was
+/// sent in between.
+#[test]
+fn a_message_is_sent_again_with_its_number() {
+    for file in [None, Some("a.txt")] {
+        let (mut stage, jobs) = Stage::alone();
+        let attach = |stage: &mut Stage| {
+            if let Some(file) = file {
+                stage.act(|app, w, cx| app.add_file(Attached::read(file.into()), w, cx));
+            }
+        };
+        let sent = |stage: &mut Stage| {
+            send(stage);
+            messages(&jobs).remove(0)
+        };
+        compose(&mut stage, "hello");
+        attach(&mut stage);
+        let first = sent(&mut stage);
+        compose(&mut stage, "next");
+        reply(&mut stage, false);
+        assert_ne!(sent(&mut stage).1, first.1);
+        reply(&mut stage, true);
+        stage.click("switch-draft");
+        for arrived in [false, false, true] {
+            assert_eq!(sent(&mut stage), first);
+            reply(&mut stage, arrived);
+            if !arrived {
+                // The same file can be chosen again.
+                attach(&mut stage);
+            }
+        }
+        // The same text is another message now. When this one fails as well,
+        // each of them keeps its number.
+        compose(&mut stage, "hello");
+        attach(&mut stage);
+        let second = sent(&mut stage);
+        assert_ne!(second.1, first.1);
+        compose(&mut stage, "next");
+        reply(&mut stage, false);
+        sent(&mut stage);
+        reply(&mut stage, true);
+        compose(&mut stage, "hello");
+        let third = sent(&mut stage);
+        assert_ne!(third.1, second.1);
+        reply(&mut stage, false);
+        for (number, more) in [(second.1, true), (third.1, false)] {
+            stage.click("switch-draft");
+            assert_eq!(sent(&mut stage).1, number);
+            reply(&mut stage, true);
+            assert_eq!(stage.shows("switch-draft"), more);
+        }
+    }
+    // Typing it again is a retry as long as nothing else was sent. Once it
+    // arrived, the one that was kept is not offered any more.
+    let (mut stage, jobs) = Stage::alone();
+    compose(&mut stage, "hello");
+    send(&mut stage);
+    compose(&mut stage, "next");
+    reply(&mut stage, false);
+    assert!(stage.shows("switch-draft"));
+    compose(&mut stage, "hello");
+    send(&mut stage);
+    let sent = messages(&jobs);
+    assert_eq!(sent[0], sent[1]);
+    reply(&mut stage, true);
+    assert_eq!(composed(&mut stage), Default::default());
+    assert!(!stage.shows("switch-draft"));
+    // With a file that changed it is another message. The Harness would leave
+    // it out if it came with the number of the first one.
+    let path = std::env::temp_dir().join(format!("dsh-{}.txt", uuid::Uuid::new_v4()));
+    let (mut stage, jobs) = Stage::alone();
+    let sent = |stage: &mut Stage, content: &str| {
+        std::fs::write(&path, content).unwrap();
+        let file = Attached::read(path.clone());
+        stage.act(|app, w, cx| app.add_file(file, w, cx));
+        send(stage);
+        messages(&jobs).remove(0).1
+    };
+    compose(&mut stage, "hello");
+    let first = sent(&mut stage, "one");
+    compose(&mut stage, "next");
+    reply(&mut stage, false);
+    send(&mut stage);
+    reply(&mut stage, true);
+    stage.click("switch-draft");
+    messages(&jobs);
+    for (content, same) in [("one", true), ("two", false)] {
+        assert_eq!(sent(&mut stage, content) == first, same, "{content}");
+        reply(&mut stage, false);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// What was typed for a question that ended does not change what is in the
+/// composer, which could be a line that is sent again.
+#[test]
+fn text_for_a_question_waits_in_its_session() {
+    for away in [false, true] {
+        for draft in [LINE, ""] {
+            let (mut stage, jobs) = Stage::alone();
+            commands(&mut stage);
+            let mut kept = Default::default();
+            if !draft.is_empty() {
+                let id = run(&mut stage, &jobs, draft, "a.txt");
+                end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+                kept = composed(&mut stage);
+                assert!(kept.2.contains("timeout"));
+            }
+            stage.tell(question("e", "", "?"));
+            stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+            if away {
+                enter(&mut stage, "other");
+            }
+            let ended = json!({"type":"cancel","eventId":"e"});
+            stage.tell(Update::Interaction(ended));
+            if away {
+                assert_eq!(composed(&mut stage), Default::default());
+                assert!(!stage.shows("switch-draft"), "this is another session");
+                enter(&mut stage, "test");
+            }
+            if !draft.is_empty() {
+                assert_eq!(composed(&mut stage), kept);
+                assert!(hint(&mut stage).contains("提问已结束"));
+                stage.click("switch-draft");
+            }
+            let (text, file, _) = composed(&mut stage);
+            assert_eq!((&*text, &*file), ("?\ntyped", ""));
+            assert_eq!(stage.shows("switch-draft"), !draft.is_empty());
+        }
+    }
+}
+
+/// Each line keeps its own file and reason, whatever came after it.
+#[test]
+fn several_lines_that_failed_are_all_kept() {
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let refused = |text: &str| Some(Ok(json!({"result":{"kind":"error","text":text}})));
+    for (line, file, reason) in [(LINE, "a.txt", "one"), ("/goal b", "b.txt", "two")] {
+        let id = run(&mut stage, &jobs, line, file);
+        // The user looks at the earlier one only after this one ended.
+        assert!(!stage.shows("switch-draft"));
+        stage.act(|app, w, cx| app.switch_draft(w, cx));
+        assert_eq!(composed(&mut stage).0, line);
+        compose(&mut stage, "next");
+        end(&mut stage, &id, refused(reason));
+    }
+    let drafts = [
+        ("/goal b", "b.txt", "two"),
+        (LINE, "a.txt", "one"),
+        ("next", "", ""),
+    ];
+    for (text, file, error) in drafts.iter().cycle().take(6) {
+        stage.click("switch-draft");
+        let shown = ((*text).into(), (*file).into(), (*error).into());
+        assert_eq!(composed(&mut stage), shown);
+    }
+    stage.write("!");
+    assert_eq!(composed(&mut stage).0, "next!");
+    // Only the reason leaves with its line, not what is said about something else.
+    stage.click("switch-draft");
+    stage.click("switch-draft");
+    assert_eq!(composed(&mut stage).0, LINE);
+    stage.act(|app, _, _| app.error = "another".into());
+    stage.click("switch-draft");
+    assert_eq!(composed(&mut stage).2, "another");
+    // A file that was chosen later does not go with a line that was sent
+    // without it. The next text can also be nothing but a file.
+    for (file, next) in [("a.txt", LINE), ("", LINE), ("a.txt", ""), ("", "")] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, LINE, file);
+        compose(&mut stage, next);
+        stage.act(|app, w, cx| app.add_file(Attached::read("b.txt".into()), w, cx));
+        end(&mut stage, &id, refused("one"));
+        for (text, file, error) in [
+            (next, "b.txt", "one"),
+            (LINE, file, "one"),
+            (next, "b.txt", ""),
+        ] {
+            let shown = (text.into(), file.into(), error.into());
+            assert_eq!(composed(&mut stage), shown);
+            stage.click("switch-draft");
+        }
+    }
+}
+
 /// The client handles these itself. Their lines are done at once.
 #[test]
 fn a_command_of_the_client_leaves_the_composer() {
@@ -1834,6 +2224,126 @@ fn a_command_of_the_client_leaves_the_composer() {
         assert!(stage.act(|app, _, _| app.panel == panel));
         assert!(executed(&jobs).is_empty());
     }
+}
+
+/// The same line can fail twice. Each result is said beside its own.
+#[test]
+fn two_results_of_the_same_line_are_both_kept() {
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let [first, second, _] = [(); 3].map(|()| run(&mut stage, &jobs, "/compact", ""));
+    end(&mut stage, &first, Some(Err(anyhow::anyhow!("timeout"))));
+    stage.click("switch-draft");
+    end(&mut stage, &second, Some(Ok(Value::Null)));
+    for _ in 0..2 {
+        assert!(composed(&mut stage).2.contains("timeout"));
+        assert!(hint(&mut stage).contains("没有这条指令"));
+        stage.click("switch-draft");
+        assert!(composed(&mut stage).2.contains("没有这条指令"));
+        assert!(hint(&mut stage).contains("timeout"));
+        stage.click("switch-draft");
+    }
+    // A lost connection is said at once, whatever is in the composer.
+    stage.act(|app, _, cx| app.offline("测试".into(), cx));
+    assert_eq!(composed(&mut stage).2, "测试");
+    assert!(hint(&mut stage).contains("提交结果未知"));
+    // So is the result of a message.
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let id = run(&mut stage, &jobs, "/compact", "");
+    compose(&mut stage, "hello");
+    send(&mut stage);
+    compose(&mut stage, "/compact");
+    end(&mut stage, &id, Some(Ok(Value::Null)));
+    reply(&mut stage, false);
+    assert!(composed(&mut stage).2.contains("没有这条指令"));
+    assert!(hint(&mut stage).contains("timeout"));
+    // What has no draft is only said here.
+    let failed = Err(anyhow::anyhow!("unreadable"));
+    stage.tell(Update::Response("models/catalog", 0, failed));
+    assert_eq!(composed(&mut stage).2, "unreadable");
+}
+
+/// The same text can be sent again while the first try runs. If that one fails,
+/// it is back in the composer, and the success of the other does not take it.
+#[test]
+fn a_success_leaves_an_earlier_try_alone() {
+    let success = || Some(Ok(json!({"result":{"kind":"success"}})));
+    for (list, away) in [
+        (json!([]), false),
+        (json!([{"name":"compact"}]), false),
+        (json!([{"name":"compact","input":{}}]), false),
+        (json!([{"name":"compact","input":{}}]), true),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let first = run(&mut stage, &jobs, "/compact", "");
+        commands_changed(&mut stage);
+        compose(&mut stage, "/compact");
+        send(&mut stage);
+        end(&mut stage, &first, Some(Err(anyhow::anyhow!("timeout"))));
+        let kept = composed(&mut stage);
+        assert!(kept.2.contains("timeout"));
+        let message = list == json!([]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+        if message {
+            assert_eq!(messages(&jobs).len(), 1);
+            reply(&mut stage, true);
+        } else {
+            let (second, ..) = executed(&jobs).remove(0);
+            if away {
+                enter(&mut stage, "other");
+            }
+            end(&mut stage, &second, success());
+        }
+        enter(&mut stage, "other");
+        enter(&mut stage, "test");
+        assert_eq!(composed(&mut stage), kept);
+    }
+}
+
+/// A line can be sent after it waited. By then, the composer can hold one that
+/// failed.
+#[test]
+fn a_line_that_waited_leaves_the_next_one_alone() {
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let id = run(&mut stage, &jobs, "/compact", "");
+    commands_changed(&mut stage);
+    compose(&mut stage, "/src holds the code");
+    send(&mut stage);
+    compose(&mut stage, "/compact");
+    end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+    let kept = composed(&mut stage);
+    assert!(kept.2.contains("timeout"));
+    stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+    assert_eq!(messages(&jobs)[0].0, "/src holds the code");
+    reply(&mut stage, true);
+    enter(&mut stage, "other");
+    enter(&mut stage, "test");
+    assert_eq!(composed(&mut stage), kept);
+}
+
+/// The menu of a name would cover the button, and a second click would run
+/// what is under it.
+#[test]
+fn switching_twice_brings_the_first_draft_back() {
+    let (mut stage, jobs) = Stage::alone();
+    let list = json!([{"name":"compact-all"},{"name":"compact"}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(list)));
+    let id = run(&mut stage, &jobs, "/compact", "");
+    compose(&mut stage, "next");
+    end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+    assert!(stage.shows("switch-draft"));
+    let button = crate::view::MARKS.with_borrow(|marks| marks["switch-draft"].center());
+    for text in ["/compact", "next", "/compact"] {
+        stage.click_at(button);
+        assert_eq!(composed(&mut stage).0, text);
+        assert!(executed(&jobs).is_empty(), "it was sent again");
+    }
+    // Enter sends this line, not the first name that fits.
+    stage.key("enter");
+    assert_eq!(executed(&jobs).remove(0).2, "/compact");
 }
 
 /// The menu helps to write a name. It leaves a line alone that is complete,
@@ -1874,6 +2384,184 @@ fn the_menu_opens_for_what_is_typed() {
     enter(&mut stage, "other");
     enter(&mut stage, "test");
     assert_eq!(composed(&mut stage).2, "");
+}
+
+/// A plugin can take its command away. Its line does not turn into a message
+/// by being sent again.
+#[test]
+fn a_command_that_is_gone_is_not_sent_as_a_message() {
+    for file in ["a.txt", ""] {
+        let (mut stage, jobs) = Stage::alone();
+        let list = json!([{"name":"goal","input":{}}]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+        // Either the list knows the command, or also the Harness did.
+        if file.is_empty() {
+            let id = run(&mut stage, &jobs, LINE, file);
+            compose(&mut stage, "next");
+            end(&mut stage, &id, Some(Ok(Value::Null)));
+            stage.click("switch-draft");
+        } else {
+            compose(&mut stage, LINE);
+            stage.act(|app, w, cx| {
+                app.add_file(Attached::read(file.into()), w, cx);
+                app.send(w, cx);
+            });
+        }
+        commands_changed(&mut stage);
+        for attached in [file, file, "b.txt"] {
+            if attached != file {
+                stage.act(|app, w, cx| app.add_file(Attached::read(attached.into()), w, cx));
+            }
+            send(&mut stage);
+            stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+            assert!(executed(&jobs).is_empty());
+            let (text, file, error) = composed(&mut stage);
+            assert_eq!((&*text, &*file), (LINE, attached));
+            assert!(error.contains("没有这条指令，未发送"), "{error}");
+        }
+        // Another text has never been a command.
+        compose(&mut stage, "/goal more");
+        send(&mut stage);
+        assert_eq!(messages(&jobs)[0].0, "/goal more");
+    }
+}
+
+/// A plugin can also add a command with that name. A message is not run by
+/// being sent again.
+#[test]
+fn a_message_is_not_run_when_it_is_sent_again() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Response("commands/list", 0, Ok(json!([]))));
+    compose(&mut stage, LINE);
+    send(&mut stage);
+    reply(&mut stage, false);
+    assert_eq!(messages(&jobs).len(), 1);
+    commands_changed(&mut stage);
+    for _ in 0..2 {
+        send(&mut stage);
+        commands(&mut stage);
+        assert!(messages(&jobs).is_empty());
+        let (text, _, error) = composed(&mut stage);
+        assert_eq!(text, LINE);
+        assert!(error.contains("消息未发送"), "{error}");
+    }
+    compose(&mut stage, "/goal more");
+    send(&mut stage);
+    assert_eq!(executed(&jobs).remove(0).2, "/goal more");
+}
+
+/// A file is read in the background. By then, its draft can be sent, or
+/// another one can be in the composer.
+#[test]
+fn a_file_goes_to_the_draft_that_it_was_chosen_for() {
+    let answered = |stage: &mut Stage| {
+        stage.tell(question("e", "", "?"));
+        stage.act(|app, _, _| app.desk.asks[0].write("typed"));
+        let ended = json!({"type":"cancel","eventId":"e"});
+        stage.tell(Update::Interaction(ended));
+    };
+    type Way<'a> = (&'a str, &'a dyn Fn(&mut Stage), &'a str, &'a str);
+    let ways: [Way; 5] = [
+        ("next", &|_| (), "next", "late.txt"),
+        ("next", &|stage| stage.click("switch-draft"), LINE, "a.txt"),
+        ("next", &send, "next", ""),
+        ("", &answered, "?\ntyped", ""),
+        (
+            "next",
+            &|stage| {
+                send(stage);
+                reply(stage, true);
+            },
+            "",
+            "",
+        ),
+    ];
+    for (next, change, text, file) in ways {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, LINE, "a.txt");
+        compose(&mut stage, next);
+        end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+        let chosen = stage.act(|app, _, _| app.switched);
+        change(&mut stage);
+        stage.act(|app, w, cx| {
+            app.file_read(Attached::read("late.txt".into()), chosen, w, cx);
+        });
+        let shown = composed(&mut stage);
+        assert_eq!((&*shown.0, &*shown.1), (text, file));
+        assert_eq!(shown.2.contains("late.txt"), file != "late.txt");
+    }
+    // A command can fail after the file was chosen. Its own comes back.
+    for next in [LINE, "next"] {
+        let (mut stage, jobs) = Stage::alone();
+        commands(&mut stage);
+        let id = run(&mut stage, &jobs, LINE, "a.txt");
+        compose(&mut stage, next);
+        let chosen = stage.act(|app, _, _| app.switched);
+        end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+        stage.act(|app, w, cx| {
+            app.file_read(Attached::read("late.txt".into()), chosen, w, cx);
+        });
+        let file = if next == LINE { "a.txt" } else { "late.txt" };
+        let shown = composed(&mut stage);
+        assert_eq!((&*shown.0, &*shown.1), (next, file));
+    }
+}
+
+/// What is being sent must not change, and neither must its settings.
+#[test]
+fn drafts_are_not_switched_while_something_is_sent() {
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let id = run(&mut stage, &jobs, LINE, "");
+    compose(&mut stage, "next");
+    end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+    let option = "permissionPresets/set";
+    for method in [option, "session/prompt"] {
+        assert!(stage.shows("switch-draft"), "before {method}");
+        stage.act(|app, w, cx| match method {
+            "session/prompt" => app.send(w, cx),
+            _ => app.change_option(method, json!({}), cx),
+        });
+        assert!(!stage.shows("switch-draft"), "during {method}");
+        stage.act(|app, w, cx| app.switch_draft(w, cx));
+        assert_eq!(composed(&mut stage).0, "next");
+        stage.tell(Update::Response(method, 0, Ok(json!({}))));
+    }
+    assert!(stage.shows("switch-draft"));
+    // Nothing is on its way any more, so nothing is unknown.
+    stage.act(|app, _, cx| app.offline("测试".into(), cx));
+    assert_eq!(composed(&mut stage).2, "测试");
+}
+
+/// An edited line is another line.
+#[test]
+fn a_reason_stays_until_the_line_is_edited() {
+    let (mut stage, jobs) = Stage::alone();
+    commands(&mut stage);
+    let id = run(&mut stage, &jobs, LINE, "");
+    let refused = json!({"result":{"kind":"error","text":"refused"}});
+    end(&mut stage, &id, Some(Ok(refused)));
+    let error = |stage: &mut Stage| {
+        enter(stage, "other");
+        assert_eq!(composed(stage).2, "");
+        enter(stage, "test");
+        composed(stage).2
+    };
+    assert_eq!(error(&mut stage), "refused");
+    assert_eq!(error(&mut stage), "refused", "it was only said once");
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    stage.write("!");
+    assert_eq!(composed(&mut stage).2, "refused", "the user reads it");
+    assert_eq!(error(&mut stage), "");
+    // So is one that is sent again.
+    commands(&mut stage);
+    let id = run(&mut stage, &jobs, LINE, "");
+    end(&mut stage, &id, Some(Err(anyhow::anyhow!("timeout"))));
+    assert!(error(&mut stage).contains("timeout"));
+    commands(&mut stage);
+    run(&mut stage, &jobs, LINE, "");
+    assert_eq!(error(&mut stage), "", "nobody knows yet how it ends");
 }
 
 /// Leaving plan mode puts a notice for the model into the queue.

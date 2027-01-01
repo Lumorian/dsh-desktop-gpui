@@ -436,9 +436,7 @@ impl Desktop {
         self.cards.disconnected();
         self.error = reason.clone();
         self.commands_disconnected(&reason, cx);
-        if self.pending.take().is_some() {
-            self.error = format!("{reason} · {UNKNOWN}");
-        }
+        self.retain_submission(format!("{reason} · {UNKNOWN}"), cx);
     }
     fn change_option(&mut self, method: &'static str, args: Value, cx: &App) {
         if self.option_pending.is_some()
@@ -678,6 +676,12 @@ impl Desktop {
         self.not_sent(sent, reason.into(), cx);
         self.offline(reason.into(), cx);
     }
+    /// A message that did not arrive, or nobody knows.
+    fn retain_submission(&mut self, note: String, cx: &App) {
+        if let Some(sent) = self.pending.take() {
+            self.not_sent(sent, note, cx);
+        }
+    }
     /// What was sent just now must not change any more.
     fn sending(&self) -> bool {
         self.pending.is_some() || self.option_pending.is_some() || self.slash.busy(&self.session)
@@ -822,11 +826,12 @@ impl Desktop {
         }
         cx.notify();
     }
-    fn prompt(&mut self, sent: Draft, cx: &App) {
+    fn prompt(&mut self, mut sent: Draft, cx: &App) {
         let file = sent.file.as_ref().map(|file| file.path.clone());
-        let request_id = self
-            .outbox
-            .request(&self.session, &sent.text, file.as_deref());
+        let request_id = *sent.request.get_or_insert_with(|| {
+            self.outbox
+                .request(&self.session, &sent.text, file.as_deref())
+        });
         if !self.jobs.as_ref().is_some_and(|tx| {
             tx.send(Job::Prompt(
                 self.epoch,
@@ -1065,10 +1070,12 @@ impl Desktop {
                             }
                             _ => e.to_string(),
                         };
-                        if matches!(method, "session/prompt" | "session/create") {
-                            self.pending = None;
+                        let sends = matches!(method, "session/prompt" | "session/create");
+                        if sends && self.pending.is_some() {
+                            self.retain_submission(error, cx);
+                        } else {
+                            self.error = error;
                         }
-                        self.error = error;
                         return true;
                     }
                 };
@@ -1146,7 +1153,13 @@ impl Desktop {
                     "session/prompt" => {
                         self.outbox.complete(&self.session);
                         if let Some(sent) = self.pending.take() {
-                            self.used_up(&self.session.clone(), &sent, w, cx);
+                            let session = self.session.clone();
+                            if let Some(request) = sent.request {
+                                for file in self.drafts.arrived(&session, request) {
+                                    file.release(w, cx);
+                                }
+                            }
+                            self.used_up(&session, &sent, w, cx);
                         }
                     }
                     "session/selectModel" => self.model = route(&data["selected"]),

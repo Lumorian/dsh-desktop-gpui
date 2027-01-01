@@ -238,14 +238,17 @@ impl Desktop {
             self.not_sent(sent, "指令未发送，切换会话时还在读取指令列表".into(), cx);
         }
     }
-    /// Nothing gets an answer any more.
+    /// Nothing gets an answer any more. What was sent stays in its session.
     pub fn commands_disconnected(&mut self, reason: &str, cx: &App) {
-        if self.slash.held(&self.session) {
-            self.error = format!("{reason} · {UNKNOWN}");
-        }
         let slash = std::mem::take(&mut self.slash);
         if let Some(sent) = slash.waiting {
             self.not_sent(sent, format!("{reason} · 指令未发送，已保留草稿"), cx);
+        }
+        for sent in slash.running.into_values() {
+            if let Some(draft) = sent.draft {
+                let note = format!("{reason} · {UNKNOWN}");
+                self.keep(&sent.session, Draft { note, ..draft }, cx);
+            }
         }
     }
     /// Commands follow plugins and the preset of a session.
@@ -482,15 +485,18 @@ impl Desktop {
             Ok(_) => None,
         };
         let (session, draft, input) = (sent.session, sent.draft, sent.input);
-        if let Some(note) = problem {
-            if session == self.session {
+        let Some(sent) = draft else {
+            // The button is still there, and shows what is on.
+            if let Some(note) = problem
+                && session == self.session
+            {
                 self.error = note;
             }
             return;
-        }
-        if let Some(sent) = draft
-            && input
-        {
+        };
+        if let Some(note) = problem {
+            self.keep(&session, Draft { note, ..sent }, cx);
+        } else if input {
             self.used_up(&session, &sent, w, cx);
         }
     }

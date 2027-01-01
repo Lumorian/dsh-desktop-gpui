@@ -2,6 +2,7 @@
 //! session the front entry is the editor to restore, ahead of any retries.
 use crate::pictures::Attached;
 use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Draft {
@@ -12,6 +13,9 @@ pub struct Draft {
     /// Whether it was sent as a command or as a message. Sent again, it does
     /// not turn into the other one.
     pub command: Option<bool>,
+    /// The number that a message was sent with. It may have arrived, so a
+    /// retry gets the same one, whatever else was sent in between.
+    pub request: Option<Uuid>,
 }
 
 impl Draft {
@@ -19,8 +23,8 @@ impl Draft {
         self.text.trim().is_empty() && self.file.is_none()
     }
     /// Take over what is known about an earlier draft, as far as it holds for
-    /// this one. A command is one by its text. The reason is for the same file
-    /// as well, which can be chosen again.
+    /// this one. A command is one by its text. The reason and the number are
+    /// for the same file as well, which can be chosen again.
     pub fn recall(&mut self, earlier: &Self) {
         if self.text != earlier.text {
             return;
@@ -29,17 +33,19 @@ impl Draft {
         let file = self.file.as_ref().map(Attached::version);
         if file == earlier.file.as_ref().map(Attached::version) {
             self.note = earlier.note.clone();
+            self.request = earlier.request;
         }
     }
     /// Whether something is known about it, because it was here before.
     fn known(&self) -> bool {
-        !self.note.is_empty() || self.command.is_some()
+        !self.note.is_empty() || self.command.is_some() || self.request.is_some()
     }
     /// Whether nothing is lost when only the other one stays.
     fn copy_of(&self, other: &Self) -> bool {
         let unsent = Self {
             note: String::new(),
             command: None,
+            request: None,
             ..other.clone()
         };
         *self == *other || *self == unsent
@@ -107,6 +113,18 @@ impl Drafts {
         }
         Some(next)
     }
+
+    /// A message arrived, so it is not offered again. It may have been kept
+    /// when nobody knew. Returns the files that nothing needs any more.
+    pub fn arrived(&mut self, session: &str, request: Uuid) -> Vec<Attached> {
+        let Some(drafts) = self.0.get_mut(session) else {
+            return Vec::new();
+        };
+        let all = std::mem::take(drafts).into_iter();
+        let (gone, left): (VecDeque<_>, _) = all.partition(|draft| draft.request == Some(request));
+        *drafts = left;
+        gone.into_iter().filter_map(|draft| draft.file).collect()
+    }
 }
 
 #[cfg(test)]
@@ -133,10 +151,11 @@ mod tests {
         assert!(drafts.next("b").is_none());
     }
 
-    fn sent(note: &str, command: bool) -> Draft {
+    fn sent(note: &str, command: bool, number: u128) -> Draft {
         Draft {
             note: note.into(),
             command: Some(command),
+            request: Some(Uuid::from_u128(number)),
             ..draft("sent")
         }
     }
@@ -145,12 +164,13 @@ mod tests {
     /// come out of it.
     #[test]
     fn a_copy_goes_only_if_it_says_nothing_else() {
-        let first = sent("timeout", false);
+        let first = sent("timeout", false, 1);
         for (copy, other) in [
             (true, draft("sent")),
             (true, first.clone()),
-            (false, sent("refused", false)),
-            (false, sent("timeout", true)),
+            (false, sent("refused", false, 1)),
+            (false, sent("timeout", true, 1)),
+            (false, sent("timeout", false, 2)),
             (false, draft("other")),
         ] {
             let mut drafts = Drafts::default();
@@ -171,10 +191,15 @@ mod tests {
     /// Any of it tells that the draft was here before.
     #[test]
     fn what_came_back_is_not_taken_out() {
-        for (note, command) in [("timeout", None), ("", Some(false))] {
+        for (note, command, request) in [
+            ("timeout", None, None),
+            ("", Some(false), None),
+            ("", None, Some(Uuid::nil())),
+        ] {
             let back = Draft {
                 note: note.into(),
                 command,
+                request,
                 ..draft("sent")
             };
             let mut editor = back.clone();
@@ -191,7 +216,7 @@ mod tests {
         let file = |name: &str| Some(Attached::read(name.into()));
         let first = Draft {
             file: file("a.txt"),
-            ..sent("timeout", true)
+            ..sent("timeout", true, 1)
         };
         let recall = |text: &str, file| {
             let mut draft = Draft {
@@ -199,17 +224,29 @@ mod tests {
                 ..draft(text)
             };
             draft.recall(&first);
-            (draft.note, draft.command)
+            (draft.note, draft.command, draft.request)
         };
-        let all = ("timeout".to_owned(), first.command);
+        let all = ("timeout".to_owned(), first.command, first.request);
         assert_eq!(recall("sent", first.file.clone()), all);
         assert_eq!(recall("sent", file("a.txt")), all, "it was chosen again");
         for other in [file("b.txt"), None] {
-            let kind = (String::new(), first.command);
+            let kind = (String::new(), first.command, None);
             assert_eq!(recall("sent", other), kind);
         }
         let nothing = Default::default();
         assert_eq!(recall("other", first.file.clone()), nothing);
+    }
+
+    #[test]
+    fn a_message_that_arrived_is_not_offered_again() {
+        let mut drafts = Drafts::default();
+        drafts.save("b", sent("timeout", false, 1));
+        for number in [1, 2, 1] {
+            drafts.save("a", sent("timeout", false, number));
+        }
+        drafts.arrived("a", Uuid::from_u128(1));
+        assert!(drafts.restore("a").request == Some(Uuid::from_u128(2)));
+        assert!(drafts.next("a").is_none() && drafts.next("b").is_some());
     }
 
     #[test]
