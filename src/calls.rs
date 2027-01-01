@@ -214,7 +214,8 @@ impl Call {
         }
     }
     fn merge(&mut self, other: Self) {
-        if self.name.is_empty() {
+        // An approval says for which tool it asks. The call itself is certain.
+        if self.name.is_empty() || (other.known && !self.known) {
             self.name = other.name;
         }
         if self.raw.is_empty() {
@@ -360,6 +361,14 @@ impl Calls {
         for question in open {
             self.decide(&question);
         }
+    }
+    /// The questions about this call that are not decided.
+    pub fn open_questions(&self, call: &str) -> impl Iterator<Item = &String> {
+        let open = self.asked.iter().filter(move |(_, id)| ***id == *call);
+        open.map(|(question, _)| question)
+    }
+    pub fn is_open(&self, question: &str) -> bool {
+        self.asked.contains_key(question)
     }
     fn decide(&mut self, question: &str) -> Option<Arc<str>> {
         let id = self.asked.get(question)?.clone();
@@ -507,6 +516,21 @@ mod tests {
         );
         newer.absorb(older);
         assert_eq!(newer.get("x").unwrap().decision, "allowed-once");
+    }
+    /// An approval says for which tool it asks, and can be read before the call.
+    #[test]
+    fn a_call_has_its_own_name() {
+        let asked =
+            json!({"type":"approval/asked","data":{"id":"q","callId":"a","toolName":"other"}});
+        let start = call("a", "bash", json!({"command":"ls"}));
+        for order in [[&asked, &start], [&start, &asked]] {
+            let mut calls = Calls::default();
+            for event in order {
+                calls.apply(event);
+            }
+            let call = calls.get("a").unwrap();
+            assert_eq!((&*call.name, &*call.target), ("bash", "ls"));
+        }
     }
     #[test]
     fn a_finished_turn_interrupts_only_its_own_calls() {

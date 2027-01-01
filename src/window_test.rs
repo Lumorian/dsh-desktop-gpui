@@ -8,7 +8,7 @@ use crate::{
     harness::{Job, Update},
     pictures::Attached,
     screens::{Stage, record},
-    timeline::Batch,
+    timeline::{Batch, Timeline},
     trace::Entry,
 };
 use gpui::{AppContext, Context, Window};
@@ -66,25 +66,54 @@ fn the_next_approval_has_to_be_selected_again() {
     assert_eq!(requests(&jobs)[0].1["outcome"]["value"], "rejected");
 }
 
+/// The next record of the history.
+fn next(stage: &mut Stage, (kind, data): (&str, Value)) {
+    let (now, last) = stage.act(|app, _, _| (app.epoch, app.timeline.last));
+    let mut update = record(last.unwrap_or(900_000) + 1, kind, data);
+    if let Update::Event(epoch, ..) = &mut update {
+        *epoch = now;
+    }
+    stage.tell(update);
+}
+/// What the Harness writes down before it asks for an approval.
+fn asks(id: &str, call: &str, tool: &str) -> (&'static str, Value) {
+    let data = json!({"id":id,"callId":call,"toolName":tool});
+    ("approval/asked", data)
+}
+fn request(event: &str, call: &str, tool: &str) -> Update {
+    Update::Interaction(
+        json!({"type":"waterfall","event":"approval/request","eventId":event,
+        "agentId":"test","request":{"callId":call,"toolName":tool}}),
+    )
+}
 /// A tool call, and the approval that it waits for.
 fn guarded(stage: &mut Stage, event: &str, name: &str, args: Value) {
     let id = format!("call-{event}");
     let call = json!({"turn":90,"step":1,"callId":id,"name":name,"arguments":args.to_string()});
-    let seq = stage.act(|app, _, _| app.timeline.last.unwrap_or(900_000) + 1);
-    stage.tell(record(seq, "tool/call", call));
-    stage.tell(Update::Interaction(
-        json!({"type":"waterfall","event":"approval/request","eventId":event,
-        "agentId":"test","request":{"callId":id,"toolName":name}}),
-    ));
+    next(stage, ("tool/call", call));
+    next(stage, asks(event, &id, name));
+    stage.tell(request(event, &id, name));
 }
 
 /// A reason is not what runs. When the request does not say which call it is
-/// for, nobody can see that here.
+/// for, nobody can see that here. A record can have an empty id as well, and
+/// that is not the one.
 #[test]
 fn a_request_without_a_call_can_only_be_refused() {
-    for key in [false, true] {
+    let cases = [(None, None), (Some(""), None), (Some(""), Some(""))];
+    for (case, key) in (0..6).map(|i| (cases[i / 2], i % 2 == 0)) {
         let (mut stage, jobs) = Stage::alone();
-        stage.tell(approval("a", "permission required"));
+        let (known, asked) = case;
+        if let Some(id) = known {
+            let args = json!({"command":"ls"}).to_string();
+            let call = json!({"turn":90,"step":1,"callId":id,"name":"bash","arguments":args});
+            stage.tell(record(900_001, "tool/call", call));
+        }
+        let mut request = approval("a", "permission required");
+        if let (Update::Interaction(v), Some(id)) = (&mut request, asked) {
+            v["request"]["callId"] = json!(id);
+        }
+        stage.tell(request);
         assert!(stage.shows("unread-call") && stage.shows("request-web"));
         assert!(!stage.shows("laying-out"), "there is nothing to wait for");
         stage.click("approval");
@@ -99,6 +128,294 @@ fn a_request_without_a_call_can_only_be_refused() {
         let sent = requests(&jobs);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1["outcome"]["value"], "rejected");
+    }
+}
+
+/// The call `c`, and how it ends.
+fn runs(name: &str, command: &str) -> (&'static str, Value) {
+    let args = json!({"command":command}).to_string();
+    let data = json!({"turn":90,"step":1,"callId":"c","name":name,"arguments":args});
+    ("tool/call", data)
+}
+fn ends() -> (&'static str, Value) {
+    let content = json!([{"type":"text","text":"x"}]);
+    let message = json!({"toolCallId":"c","content":content});
+    ("tool/result", json!({"turn":90,"step":1,"message":message}))
+}
+fn decided_on(id: &str) -> (&'static str, Value) {
+    let data = json!({"id":id,"outcome":"allowed-once"});
+    ("approval/decided", data)
+}
+
+/// The id of a call can come again in a later step. A request shows the call
+/// that asks, or none.
+#[test]
+fn a_request_shows_no_other_call() {
+    let (first, asks) = (runs("bash", "ls"), asks("q", "c", "bash"));
+    for (records, fits) in [
+        (vec![first.clone(), asks.clone()], true),
+        (vec![runs("read", "ls"), asks.clone()], false),
+        (vec![first.clone(), ends(), asks.clone()], false),
+        (
+            vec![first, ends(), runs("bash", "rm -r build"), asks],
+            false,
+        ),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        for data in records {
+            next(&mut stage, data);
+        }
+        stage.tell(request("a", "c", "bash"));
+        assert_eq!(stage.shows("approval-lines"), fits);
+        assert_eq!(stage.shows("unread-call"), !fits);
+        assert_eq!(stage.shows("request-web"), !fits);
+        assert!(!stage.shows("laying-out"), "there is nothing to wait for");
+        stage.click("approval");
+        stage.key("enter");
+        stage.click("allow");
+        let sent = requests(&jobs);
+        assert_eq!(sent.len(), usize::from(fits));
+        if fits {
+            assert_eq!(sent[0].1["outcome"]["value"], "allowed-once");
+            // The call can end before the answer is confirmed.
+            for data in [decided_on("q"), ends()] {
+                next(&mut stage, data);
+                assert!(stage.shows("approval-lines") && !stage.shows("unread-call"));
+            }
+        } else {
+            stage.click("deny");
+            assert_eq!(requests(&jobs)[0].1["outcome"]["value"], "rejected");
+        }
+    }
+    // The reply to an answer can get lost. Then there is nothing left to
+    // allow, and the history shows that.
+    let (mut stage, jobs) = Stage::alone();
+    guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+    stage.click("allow");
+    assert_eq!(requests(&jobs).len(), 1);
+    next(&mut stage, decided_on("a"));
+    let lost = Err(anyhow::anyhow!("lost"));
+    stage.tell(Update::Answered("window".into(), "a".into(), lost));
+    assert!(stage.shows("unread-call") && !stage.shows("laying-out"));
+    stage.click("allow");
+    assert!(requests(&jobs).is_empty());
+    stage.click("deny");
+    assert_eq!(requests(&jobs).len(), 1);
+    // It can also end right in front of the click.
+    let (mut stage, jobs) = Stage::alone();
+    guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+    let at = stage.place("allow").center();
+    stage.early_click_at(at, |app, w, cx| {
+        let message = json!({"toolCallId":"call-a","content":[]});
+        let seq = app.timeline.last.unwrap() + 1;
+        app.apply(
+            record(seq, "tool/result", json!({"message":message})),
+            w,
+            cx,
+        );
+    });
+    assert!(requests(&jobs).is_empty());
+}
+
+/// Requests and the history come over different connections. While the history
+/// is behind, an earlier call with the same id seems to run. Only the record
+/// of the request itself shows that all before it was read.
+#[test]
+fn a_request_waits_for_its_own_record() {
+    let over = || Update::Interaction(json!({"type":"cancel","eventId":"first"}));
+    for way in [
+        "not asked",
+        "another call",
+        "elsewhere",
+        "elsewhere at once",
+        "here",
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        next(&mut stage, runs("bash", "echo old"));
+        let (record, first) = (asks("q1", "c", "bash"), request("first", "c", "bash"));
+        match way {
+            "another call" => next(&mut stage, asks("q1", "b", "bash")),
+            "elsewhere" => {
+                next(&mut stage, record);
+                stage.tell(first);
+                stage.tell(over());
+            }
+            "elsewhere at once" => {
+                stage.tell(first);
+                stage.tell(over());
+                next(&mut stage, record);
+            }
+            "here" => {
+                next(&mut stage, record);
+                stage.tell(first);
+                stage.click("allow");
+                let taken = Ok(Value::Null);
+                stage.tell(Update::Answered("window".into(), "first".into(), taken));
+            }
+            _ => (),
+        }
+        requests(&jobs);
+        stage.tell(request("second", "c", "bash"));
+        let blocked = |stage: &mut Stage, hint: &str| {
+            assert!(stage.shows(hint), "{way}");
+            assert!(!stage.shows("approval-lines"), "{way}");
+            stage.click("approval");
+            stage.key("enter");
+            stage.click("allow");
+            assert!(requests(&jobs).is_empty(), "{way}");
+        };
+        blocked(&mut stage, "laying-out");
+        // The history catches up.
+        for data in [decided_on("q1"), ends(), runs("bash", "echo new")] {
+            next(&mut stage, data);
+            blocked(&mut stage, "laying-out");
+        }
+        next(&mut stage, asks("q2", "c", "bash"));
+        blocked(&mut stage, "unread-call");
+    }
+}
+
+/// The record can come last. A call inside of one that is on an older page has
+/// no row of its own that would change with it.
+#[test]
+fn a_request_is_drawn_when_its_record_comes() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(request("a", "d", "read"));
+    let args = json!({"file_path":"a.rs"});
+    let call = json!({"turn":90,"step":1,"parentCallId":"older","subCallId":"d",
+        "name":"read","arguments":args});
+    next(&mut stage, ("tool/ptc-dispatch-start", call));
+    assert!(stage.act(|app, _, _| app.desk.request.is_none()));
+    let (kind, data) = asks("q", "d", "read");
+    stage.hear(record(900_002, kind, data));
+    assert!(stage.act(|app, _, _| app.desk.request.is_some()));
+}
+
+/// A request comes, and its session is opened right before or after that.
+fn requested(event: &str, opened: bool) -> (Stage, Receiver<Job>, u64) {
+    let (mut stage, jobs) = Stage::alone();
+    let open = |stage: &mut Stage, session: &str| {
+        stage.act(|app, w, cx| app.select(session.into(), w, cx));
+    };
+    open(&mut stage, if opened { "test" } else { "other" });
+    stage.tell(request(event, "c", "bash"));
+    if !opened {
+        open(&mut stage, "test");
+    }
+    let epoch = stage.act(|app, _, _| app.epoch);
+    (stage, jobs, epoch)
+}
+/// Records that are read at once.
+fn page(records: &[(&str, Value)]) -> Timeline {
+    let record = |(seq, (kind, data)): (u64, &(&str, Value))| json!({"event":{"seq":seq,"time":seq,"type":kind,"data":data}});
+    let records: Vec<_> = (900_001..).zip(records).map(record).collect();
+    Timeline::snapshot(&json!({"records":records}))
+}
+
+/// What a request is for can also be on an older page.
+#[test]
+fn a_request_can_come_before_the_history() {
+    for (opened, older) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut stage, jobs, epoch) = requested("a", opened);
+        let records = [runs("bash", "ls"), asks("q", "c", "bash")];
+        let read = if older { &[] } else { &records[..] };
+        stage.tell(Update::Snapshot(epoch, page(read), json!({"asOf":0})));
+        if older {
+            assert!(!stage.shows("approval-lines"));
+            stage.tell(Update::Older(epoch, Ok(page(&records))));
+        }
+        requests(&jobs);
+        assert!(stage.shows("approval-lines"), "{opened} {older}");
+        stage.click("allow");
+        assert_eq!(requests(&jobs).len(), 1, "{opened} {older}");
+    }
+}
+/// A request can also end before its records are there. The next one of the
+/// same call waits for its own question.
+#[test]
+fn a_request_can_end_before_the_history() {
+    let question = |id: &str| vec![asks(id, "c", "bash"), decided_on(id)];
+    let records = [vec![runs("bash", "ls")], question("q1"), question("q2")].concat();
+    // Which question of the call it was, and how many records are read at once.
+    for (number, read) in [(1, 1), (1, 2), (1, 3), (2, 3)] {
+        for opened in [false, true] {
+            let (mut stage, jobs, epoch) = requested("first", opened);
+            let (history, rest) = records[..=2 * number].split_at(read);
+            let over = json!({"type":"cancel","eventId":"first"});
+            let mut news = [
+                Update::Interaction(over),
+                Update::Snapshot(epoch, page(history), json!({"asOf":0})),
+            ];
+            // The decision before it is not the one about this request.
+            if number == 2 {
+                news.reverse();
+            }
+            news.into_iter().for_each(|news| stage.tell(news));
+            stage.tell(request("a", "c", "bash"));
+            requests(&jobs);
+            for record in rest.iter().chain([&asks("q", "c", "bash")]) {
+                stage.click("allow");
+                assert_eq!(requests(&jobs), [], "{number} {read} {opened}");
+                next(&mut stage, record.clone());
+            }
+            stage.click("allow");
+            assert_eq!(requests(&jobs).len(), 1, "{number} {read} {opened}");
+        }
+    }
+}
+
+/// A call can ask for a second approval as soon as it has the first one, and
+/// the news of that can come in any order.
+#[test]
+fn a_call_can_ask_twice() {
+    let news = ["reply", "decided", "asked", "request"];
+    let mut orders = vec![vec![]];
+    for _ in news {
+        let longer = orders.iter().flat_map(|order: &Vec<&str>| {
+            let rest = news.iter().filter(|name| !order.contains(name));
+            rest.map(|name| [order.as_slice(), &[*name]].concat())
+        });
+        orders = longer.collect();
+    }
+    let place = |order: &[&str], name| order.iter().position(|news| *news == name);
+    orders.retain(|order| place(order, "decided") < place(order, "asked"));
+    assert_eq!(orders.len(), 12);
+    for (order, here) in orders
+        .iter()
+        .flat_map(|order| [(order, true), (order, false)])
+    {
+        // The end of a request and the next one come over the same connection.
+        if !here && place(order, "reply") > place(order, "request") {
+            continue;
+        }
+        let (mut stage, jobs) = Stage::alone();
+        next(&mut stage, runs("bash", "ls"));
+        next(&mut stage, asks("q1", "c", "bash"));
+        stage.tell(request("first", "c", "bash"));
+        if here {
+            stage.click("allow");
+            assert_eq!(requests(&jobs)[0].1["eventId"], "first");
+        }
+        for name in order {
+            match *name {
+                "reply" if here => stage.tell(Update::Answered(
+                    "window".into(),
+                    "first".into(),
+                    Ok(Value::Null),
+                )),
+                "reply" => stage.tell(Update::Interaction(
+                    json!({"type":"cancel","eventId":"first"}),
+                )),
+                "decided" => next(&mut stage, decided_on("q1")),
+                "asked" => next(&mut stage, asks("q2", "c", "bash")),
+                _ => stage.tell(request("second", "c", "bash")),
+            }
+        }
+        assert!(stage.shows("approval-lines"), "{order:?} {here}");
+        stage.click("allow");
+        let sent = requests(&jobs);
+        assert_eq!(sent.len(), 1, "{order:?} {here}");
+        assert_eq!(sent[0].1["eventId"], "second");
     }
 }
 
@@ -3910,7 +4227,14 @@ fn a_line_goes_only_to_what_its_name_stood_for() {
     };
     let nothing = (json!([]), json!([]));
     let bare = |id: &str| (json!([{"name":"note","definitionId":id}]), Value::Null);
+    // An empty id says as little as none.
+    let blank = |about: &str| -> Lists {
+        let (mut list, skills) = command("a", about);
+        list[0]["definitionId"] = json!("");
+        (list, skills)
+    };
     let cases = [
+        (blank("x"), blank("y"), "不再是写下时的那条指令"),
         (
             command("a", "x"),
             command("b", "x"),
@@ -4793,14 +5117,11 @@ fn enter_is_for_what_is_on_screen() {
     }
     // The content of a request, which comes from another stream.
     let (mut stage, jobs) = Stage::alone();
-    stage.tell(Update::Interaction(
-        json!({"type":"waterfall","event":"approval/request","eventId":"a",
-        "agentId":"test","request":{"callId":"c","toolName":"bash"}}),
-    ));
+    stage.tell(request("a", "c", "bash"));
     stage.click("approval");
-    let args = json!({"command":"ls"}).to_string();
-    let call = json!({"turn":90,"step":1,"callId":"c","name":"bash","arguments":args});
-    stage.hear(record(900_001, "tool/call", call));
+    next(&mut stage, runs("bash", "ls"));
+    let (kind, data) = asks("q", "c", "bash");
+    stage.hear(record(900_002, kind, data));
     stage.early_key("enter");
     assert!(requests(&jobs).is_empty());
     stage.key("enter");

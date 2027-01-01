@@ -934,6 +934,9 @@ mod tests {
                 .iter()
                 .any(|v| v["agentId"] == app.session)
         });
+        // The history has the same question, and with it the call.
+        stage.until("the call", |app| app.desk.request.is_some());
+        assert!(stage.shows("approval-lines") && !stage.shows("unread-call"));
         stage.shot("approval");
         // Typing must never approve, only the selected card reacts to Enter.
         stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));

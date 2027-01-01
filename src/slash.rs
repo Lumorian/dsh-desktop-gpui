@@ -104,7 +104,8 @@ fn reads(command: &Value) -> bool {
 /// Tells a command or a skill from another one of its name. Not every plugin
 /// gives its command an id. Then all that is told about it counts.
 fn definition(listed: &Value) -> String {
-    let id = listed["definitionId"].as_str().or(listed["path"].as_str());
+    let ids = ["definitionId", "path"].map(|key| s(&listed[key]));
+    let id = ids.into_iter().find(|id| !id.is_empty());
     id.map_or_else(|| listed.to_string(), str::to_owned)
 }
 

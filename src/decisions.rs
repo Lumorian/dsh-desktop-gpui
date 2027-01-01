@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     aim::Target,
     ask::{Ask, Form, Wait, rejection},
+    calls::{Call, Status},
     markdown::{self, Block},
     view::*,
 };
@@ -25,11 +26,33 @@ const LATE: Duration = Duration::from_secs(60);
 /// What an approval shows of its call. A call can hold a whole file, so it is
 /// only read once.
 #[derive(Clone)]
-struct Request {
+pub struct Request {
     event: String,
+    call: Arc<Call>,
     /// The tool and what it works on, never shortened.
     tool: String,
     lines: chat::Laid<sheet::Sheet>,
+}
+
+/// A request for approval. Before it comes here, the Harness writes the same
+/// question into the history.
+struct Claim {
+    event: String,
+    call: String,
+    question: Option<String>,
+}
+
+/// Which call a request is for.
+enum Asking {
+    Call(Arc<Call>),
+    /// The history has not come that far.
+    Unread,
+    /// The request does not say it.
+    Unnamed,
+    /// The one with this id cannot be it.
+    Other,
+    /// It does not matter any more.
+    Over,
 }
 
 #[derive(Default)]
@@ -40,9 +63,11 @@ pub struct Desk {
     pub lost: Vec<Ask>,
     /// Prepared text of the visible card, by request.
     detail: Option<(String, chat::Laid<Vec<Block>>)>,
-    request: Option<Request>,
+    pub request: Option<Request>,
     /// The approval whose call is not known, and whether it took too long.
     unread: Option<(String, bool, Task<()>)>,
+    /// The requests of the open session, also those that have ended.
+    claims: Vec<Claim>,
     /// Questions that this client answered, and when.
     answered: Vec<(Instant, Ask)>,
     /// Calls of the open session whose question is not settled.
@@ -59,6 +84,7 @@ impl Desk {
     /// Another session is opened. Its history has to be read first.
     pub fn leave(&mut self) {
         self.unread = None;
+        self.claims.clear();
         self.listed.clear();
     }
 }
@@ -1066,6 +1092,80 @@ impl Desktop {
                     .child(dark("allow-consent", "允许", !busy).when(!busy, |x| x.on_click(allow))),
             )
     }
+    /// Find the question of each request in the history. They come over two
+    /// connections, and the id of a call can come again. So only this tells
+    /// that the history has all that came before the request. A question is
+    /// only good for one request, also when that has ended by now.
+    pub fn claim_questions(&mut self) {
+        let claims = &mut self.desk.claims;
+        for item in &self.approvals.items {
+            let event = s(&item["eventId"]);
+            let known = claims.iter().any(|claim| claim.event == event);
+            if !known && item["agentId"] == self.session {
+                claims.push(Claim {
+                    event: event.into(),
+                    call: s(&item["request"]["callId"]).into(),
+                    question: None,
+                });
+            }
+        }
+        for at in 0..claims.len() {
+            let claim = &claims[at];
+            if claim.question.is_none() {
+                let free = |id: &&String| {
+                    claims
+                        .iter()
+                        .all(|claim| claim.question.as_ref() != Some(*id))
+                };
+                let mut open = self.timeline.calls.open_questions(&claim.call);
+                let question = open.find(free).cloned();
+                drop(open);
+                claims[at].question = question;
+            }
+        }
+    }
+    /// The history was read. If it has a decision about the same call, that can
+    /// be the one about a request that has ended by now. Such a request does
+    /// not take the next question.
+    pub fn questions_read(&mut self) {
+        self.claim_questions();
+        let (waiting, calls) = (&self.approvals.items, &self.timeline.calls);
+        self.desk.claims.retain(|claim| {
+            let call = calls.get(&claim.call);
+            claim.question.is_some()
+                || call.is_none_or(|call| call.decision.is_empty())
+                || waiting.iter().any(|item| item["eventId"] == *claim.event)
+        });
+    }
+    fn asking(&self, pending: &Value) -> Asking {
+        let request = &pending["request"];
+        let id = s(&request["callId"]);
+        // A record can have an empty id as well.
+        if id.is_empty() {
+            return Asking::Unnamed;
+        }
+        let calls = &self.timeline.calls;
+        let mut claims = self.desk.claims.iter();
+        let claim = claims.find(|claim| claim.event == s(&pending["eventId"]));
+        match claim.and_then(|claim| claim.question.as_ref()) {
+            None => return Asking::Unread,
+            Some(question) if !calls.is_open(question) => return Asking::Over,
+            Some(_) => (),
+        }
+        match calls.get(id) {
+            // An earlier call with this id has ended, or is one of another tool.
+            Some(call) if call.known => {
+                let runs = call.status == Status::Running;
+                if runs && call.name == s(&request["toolName"]) {
+                    Asking::Call(call.clone())
+                } else {
+                    Asking::Other
+                }
+            }
+            // The question alone does not tell what is called.
+            _ => Asking::Unread,
+        }
+    }
     fn decide_approval(&mut self, event: &Value, allow: bool, cx: &mut Context<Self>) {
         let pending = self
             .approvals
@@ -1073,7 +1173,9 @@ impl Desktop {
             .iter()
             .find(|item| item["eventId"] == *event && item["agentId"] == self.session)
             .cloned();
-        if let Some(pending) = pending {
+        // The history can have gone on since the card was drawn.
+        let fits = |pending: &Value| matches!(self.asking(pending), Asking::Call(_));
+        if let Some(pending) = pending.filter(|pending| !allow || fits(pending)) {
             let decision = if allow { "allowed-once" } else { "rejected" };
             self.answer(&pending, Some(decision), cx);
             cx.notify();
@@ -1087,29 +1189,28 @@ impl Desktop {
             .or(request["reason"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("工具 {} 请求越权执行", s(&request["toolName"])));
-        let call = self.timeline.calls.get(s(&request["callId"])).cloned();
-        // The record of the approval alone does not tell what is called.
-        let call = call.filter(|call| call.known);
-        let ready = self.desk.request.take();
-        let ready = ready.filter(|ready| ready.event == id);
-        let ready = call.clone().map(|call| {
-            ready.unwrap_or_else(|| {
+        let shown = self.desk.request.take();
+        let shown = shown.filter(|shown| shown.event == id);
+        let asking = self.asking(pending);
+        let ready = match &asking {
+            Asking::Call(call) => Some(shown.unwrap_or_else(|| {
+                let call = call.clone();
                 let subject = match call.raw.trim() {
                     "" | "{}" | "null" => "没有参数".into(),
                     _ => call.subject(),
                 };
                 Request {
                     event: id.clone(),
+                    call: call.clone(),
                     tool: format!("{} · {subject}", call.verb().1),
                     lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
                 }
-            })
-        });
+            })),
+            // The call can end before the answer is confirmed.
+            _ => shown.filter(|_| busy),
+        };
         self.desk.request.clone_from(&ready);
-        // Without a name, there is nothing to wait for.
-        let named = !s(&request["callId"]).is_empty();
-        let unread = ready.is_none() && named;
-        if !unread {
+        if !matches!(asking, Asking::Unread) {
             self.desk.unread = None;
         } else if !matches!(&self.desk.unread, Some((event, ..)) if *event == id) {
             let timer = cx.background_executor().timer(READING);
@@ -1124,13 +1225,15 @@ impl Desktop {
             });
             self.desk.unread = Some((id.clone(), false, timer));
         }
-        let missing = if ready.is_some() {
-            None
-        } else if named {
-            let late = matches!(self.desk.unread, Some((_, true, _)));
-            late.then_some("没有读到这次调用的内容，暂时不能允许。")
-        } else {
-            Some("请求没有指明是哪次调用，无法核对内容，不能在这里允许。")
+        let missing = match asking {
+            _ if ready.is_some() => None,
+            Asking::Unnamed => Some("请求没有指明是哪次调用，无法核对内容，不能在这里允许。"),
+            Asking::Other => Some("找到的调用与这次请求对不上，无法核对内容，不能在这里允许。"),
+            Asking::Over => Some("这次请求已经有结果，不能再允许。"),
+            _ => {
+                let late = matches!(self.desk.unread, Some((_, true, _)));
+                late.then_some("没有读到这次调用的内容，暂时不能允许。")
+            }
         };
         // Nobody can agree to what is not on screen, however long it takes.
         let waiting = ready.as_ref().is_none_or(|ready| !ready.lines.is_ready());
@@ -1139,6 +1242,9 @@ impl Desktop {
         } else {
             "选中卡片后可按 Enter 允许、Esc 拒绝"
         };
+        let full = ready
+            .as_ref()
+            .map(|ready| (title.clone(), ready.call.clone()));
         let (tool, sheet) = ready
             .map(|ready| (ready.tool, ready.lines.get().cloned()))
             .unzip();
@@ -1147,7 +1253,6 @@ impl Desktop {
         let cut = sheet
             .as_ref()
             .is_some_and(|sheet| sheet.lines.len() > SHOWN || sheet.is_cut());
-        let full = call.map(|call| (title.clone(), call));
         let event = &pending["eventId"];
         let (allow, reject, keyed) = (event.clone(), event.clone(), event.clone());
         let picked = event.clone();
@@ -1307,6 +1412,11 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::{Arc, mpsc::Receiver};
 
+    /// What the Harness writes down before it asks for an approval.
+    fn asked(seq: u64, tool: &str) -> Update {
+        let data = json!({"id":seq.to_string(),"callId":"c","toolName":tool,"reason":"?"});
+        record(seq, "approval/asked", data)
+    }
     fn approval(event: &str) -> Update {
         Update::Interaction(
             json!({"type":"waterfall","event":"approval/request","eventId":event,
@@ -1327,6 +1437,7 @@ mod tests {
         let (mut stage, _jobs) = Stage::alone();
         let args = json!({"file_path":"a","content":"x".repeat(9000)});
         stage.call("write", args, None);
+        stage.tell(asked(900_002, "write"));
         stage.tell(approval("a"));
         let drawn = |stage: &mut Stage| {
             assert!(stage.shows("full-request"));
@@ -1347,6 +1458,7 @@ mod tests {
                 json!({"file_path":"a.rs","content":"fn a() {}"}),
                 None,
             );
+            stage.tell(asked(900_002, "write"));
             stage.hear(approval("a"));
             assert!(stage.shows("laying-out"));
             (stage, jobs)
@@ -1379,15 +1491,16 @@ mod tests {
         let args = json!({"file_path":"a.toml","content":"x = 2"}).to_string();
         let call = json!({"callId":"c","name":"write","arguments":args});
         let arrives = |stage: &mut Stage| {
-            let mut update = record(900_001, "tool/call", call.clone());
-            if let Update::Event(epoch, ..) = &mut update {
-                *epoch = stage.act(|app, _, _| app.epoch);
+            let call = record(900_001, "tool/call", call.clone());
+            for mut update in [call, asked(900_002, "write")] {
+                if let Update::Event(epoch, ..) = &mut update {
+                    *epoch = stage.act(|app, _, _| app.epoch);
+                }
+                stage.tell(update);
             }
-            stage.tell(update);
         };
         // This one names the call, and not what it does.
-        let asked = json!({"callId":"c","toolName":"write","reason":"?"});
-        stage.tell(record(900_000, "approval/asked", asked));
+        stage.tell(asked(900_000, "write"));
         stage.tell(approval("a"));
         let blocked = |stage: &mut Stage, hint: &str| {
             for name in ["laying-out", "unread-call", "request-web"] {
@@ -1409,6 +1522,8 @@ mod tests {
             for session in ["other", "test"] {
                 stage.act(|app, w, cx| app.select(session.into(), w, cx));
             }
+            let epoch = stage.act(|app, _, _| app.epoch);
+            stage.tell(Update::Snapshot(epoch, Default::default(), json!({})));
         };
         // It arrives in time or late, and is allowed at once or after its
         // history was read again, with the button or the key.
@@ -1498,7 +1613,11 @@ mod tests {
         for update in [started(""), started("{}"), written(""), written("{}")] {
             let (mut stage, jobs) = Stage::alone();
             stage.tell(update);
-            stage.tell(approval("a"));
+            stage.tell(asked(900_002, "refresh"));
+            stage.tell(Update::Interaction(
+                json!({"type":"waterfall","event":"approval/request","eventId":"a",
+                "agentId":"test","request":{"callId":"c","toolName":"refresh"}}),
+            ));
             assert!(stage.shows("text refresh · 没有参数"));
             assert!(!stage.shows("laying-out") && !stage.shows("approval-lines"));
             stage.click("allow");

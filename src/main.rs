@@ -782,6 +782,7 @@ impl Desktop {
         self.epoch += 1;
         self.failed_options.clear();
         self.timeline = Timeline::default();
+        self.claim_questions();
         self.opened.clear();
         self.ledger.reset();
         self.full = None;
@@ -1045,7 +1046,10 @@ impl Desktop {
                     self.client = s(&v["clientId"]).into();
                     self.sync_shells(cx);
                 }
-                "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
+                "waterfall" if v["event"] == "approval/request" => {
+                    self.approvals.add(v);
+                    self.claim_questions();
+                }
                 "waterfall" if v["event"] == "user-questions/request" => {
                     match ask::Ask::request(&v) {
                         Some(ask) => self.add_ask(ask, w, cx),
@@ -1239,6 +1243,7 @@ impl Desktop {
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
                 self.timeline = timeline;
+                self.questions_read();
                 self.ledger.stale();
                 self.dirty_tail = None;
                 self.wheel.clear();
@@ -1260,6 +1265,7 @@ impl Desktop {
                             self.list.splice(index..index + 1, 0);
                         }
                         self.list.splice(0..0, change.added);
+                        self.claim_questions();
                     }
                     Err(e) => self.error = e.to_string(),
                 }
@@ -1313,6 +1319,8 @@ impl Desktop {
                         self.mode = s(&meta["agentPreset"]).into();
                         true
                     }
+                    // The card of a request goes by these.
+                    "approval/asked" | "approval/decided" => true,
                     _ => false,
                 };
                 if matches!(
@@ -1323,7 +1331,11 @@ impl Desktop {
                 {
                     self.invalidate_tail(start);
                 }
-                if let Some(start) = self.timeline.commit(batch) {
+                let changed = self.timeline.commit(batch);
+                if kind == "approval/asked" {
+                    self.claim_questions();
+                }
+                if let Some(start) = changed {
                     self.invalidate_tail(start);
                 } else if !metadata_changed && self.dirty_tail.is_none() {
                     return self.panel == Panel::Trace;
