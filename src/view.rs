@@ -242,6 +242,8 @@ impl Desktop {
                                     i.set_value("", w, cx)
                                 }
                             });
+                            // Setting a value reports no change.
+                            this.filter(cx);
                             cx.notify();
                         },
                     )))

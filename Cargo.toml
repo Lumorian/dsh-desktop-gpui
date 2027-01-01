@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+# Without font-kit the macOS window draws no text.
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
 gpui-component = "=1.2.0"
 gpui-kit-assets = "=1.2.0"
 serde_json = "1"
