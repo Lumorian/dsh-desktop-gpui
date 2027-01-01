@@ -5,7 +5,10 @@ use super::*;
 use crate::view::fill;
 use crate::view::*;
 use gpui_component::input::{Input, Textarea};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::LazyCell,
+    collections::{BTreeMap, HashSet},
+};
 
 pub type Path = Vec<String>;
 
@@ -62,9 +65,33 @@ fn has(value: &Value, path: &[String]) -> bool {
     }
 }
 
+/// The place of a secret, or of a change.
+fn place(v: &Value) -> Path {
+    let keys = v["path"].as_array().into_iter().flatten();
+    keys.map(|key| s(key).to_owned()).collect()
+}
+/// Where the secrets are, and whether one is stored there. Nothing else is
+/// told about them.
+fn secrets(view: &Value) -> BTreeMap<Path, bool> {
+    let slots = view["secrets"].as_array().into_iter().flatten();
+    slots
+        .map(|slot| (place(slot), slot["set"] == true))
+        .collect()
+}
+
+/// What the editor of a field says while it is empty.
+fn hint(control: &Control) -> &'static str {
+    match control {
+        Control::Secret { set: true } => "已配置，填写后替换",
+        Control::Secret { set: false } => "未配置",
+        _ => "使用默认值",
+    }
+}
+
 /// Walk the object fields of a schema. Nested objects become groups.
 pub fn fields(view: &Value) -> Vec<Field> {
-    fn walk(schema: &Value, id: &Value, path: &Path, secrets: &Value, out: &mut Vec<Field>) {
+    type Secrets = BTreeMap<Path, bool>;
+    fn walk(schema: &Value, id: &Value, path: &Path, secrets: &Secrets, out: &mut Vec<Field>) {
         for (key, id) in node(schema, id)["dict"].as_object().into_iter().flatten() {
             let field = node(schema, id);
             let mut path = path.clone();
@@ -85,16 +112,9 @@ pub fn fields(view: &Value) -> Vec<Field> {
                     max: meta["max"].as_f64(),
                     whole: meta["step"].as_f64().is_some_and(|step| step >= 1.),
                 },
-                "string" if meta["role"] == "secret" => {
-                    let slot = secrets
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|slot| slot["path"] == json!(path));
-                    Control::Secret {
-                        set: slot.is_some_and(|slot| slot["set"] == true),
-                    }
-                }
+                "string" if meta["role"] == "secret" => Control::Secret {
+                    set: secrets.get(&path) == Some(&true),
+                },
                 "string" => Control::Text,
                 "union" => {
                     let options: Vec<_> = field["list"]
@@ -127,22 +147,21 @@ pub fn fields(view: &Value) -> Vec<Field> {
         schema,
         &schema["uid"],
         &Path::new(),
-        &view["secrets"],
+        &secrets(view),
         &mut out,
     );
     out
 }
 
+/// Places inside of a field that were changed elsewhere, while it was edited.
+/// A secret comes with whether one was stored before, because nobody can see
+/// what it is now.
+type Lost = BTreeMap<Path, Option<bool>>;
+
 /// Carry an edit over to values that were changed elsewhere. In a map, only
 /// the entries that the user touched count as edited. `lost` collects the
 /// places where the edit replaces what was written elsewhere.
-fn merge(
-    old: &Value,
-    mine: &Value,
-    latest: &Value,
-    place: &[String],
-    lost: &mut BTreeSet<Path>,
-) -> Value {
+fn merge(old: &Value, mine: &Value, latest: &Value, place: &[String], lost: &mut Lost) -> Value {
     let none = serde_json::Map::new();
     let (old, mine, latest) = match (old, mine, latest) {
         (Value::Object(old), Value::Object(mine), Value::Object(latest)) => (old, mine, latest),
@@ -150,7 +169,7 @@ fn merge(
         (Value::Null, Value::Object(mine), Value::Object(latest)) => (&none, mine, latest),
         _ => {
             if latest != old && latest != mine {
-                lost.insert(place.to_vec());
+                lost.insert(place.to_vec(), None);
             }
             return mine.clone();
         }
@@ -160,7 +179,7 @@ fn merge(
     out.retain(|key, theirs| {
         let removed = old.contains_key(key) && !mine.contains_key(key);
         if removed && old.get(key) != Some(theirs) {
-            lost.insert(below(key));
+            lost.insert(below(key), None);
         }
         !removed
     });
@@ -291,9 +310,8 @@ pub struct Form {
     view: Value,
     fields: Vec<Field>,
     staged: BTreeMap<Path, Edit>,
-    /// Places inside of a field that were changed elsewhere, while the edit of
-    /// that field was made.
-    replaced: BTreeMap<Path, BTreeSet<Path>>,
+    /// What the edit of each field may replace.
+    replaced: BTreeMap<Path, Lost>,
     lines: HashMap<Path, Entity<InputState>>,
     areas: HashMap<Path, Entity<TextareaState>>,
     saving: bool,
@@ -448,6 +466,16 @@ impl Form {
     fn rebase(&mut self, latest: Value, w: &mut Window, cx: &mut App) {
         self.stale = false;
         let old = std::mem::replace(&mut self.view, latest);
+        let (stored, stores) = (secrets(&old), secrets(&self.view));
+        for field in &mut self.fields {
+            if let Field::Item { path, control } = field
+                && let Control::Secret { set } = control
+            {
+                *set = stores.get(path) == Some(&true);
+                let hint = hint(control);
+                self.lines[path].update(cx, |input, cx| input.set_placeholder(hint, w, cx));
+            }
+        }
         for field in self.fields.clone() {
             let Field::Item { path, .. } = field else {
                 continue;
@@ -455,6 +483,13 @@ impl Form {
             let latest = at(&self.view["value"], &path).clone();
             let before = at(&old["value"], &path);
             let mut lost = self.replaced.remove(&path).unwrap_or_default();
+            for secret in stored.keys().chain(stores.keys()) {
+                if let Some(place) = secret.strip_prefix(path.as_slice()) {
+                    let before = stored.get(secret) == Some(&true);
+                    let known = lost.entry(place.to_vec());
+                    known.or_insert(Some(before));
+                }
+            }
             match self.staged.remove(&path) {
                 None => self.show(&path, &latest, w, cx),
                 Some(Edit::Set(mine)) => {
@@ -468,7 +503,7 @@ impl Form {
                 }
                 Some(edit) => {
                     if latest != *before {
-                        lost.insert(Path::new());
+                        lost.insert(Path::new(), None);
                     }
                     self.replaced.insert(path.clone(), lost);
                     self.stage(path, edit);
@@ -484,13 +519,18 @@ impl Form {
             );
         }
     }
-    /// Text on screen in the editor of a field.
+    /// Text in the editor of a field, and what it says while it is empty.
     #[cfg(all(test, not(windows)))]
-    pub fn typed_text(&self, field: &str, cx: &App) -> String {
+    pub fn editor_text(&self, field: &str, cx: &App) -> (String, String) {
         let path: Path = field.split('.').map(str::to_owned).collect();
-        let line = self.lines.get(&path).map(|input| input.read(cx).value());
-        let area = self.areas.get(&path).map(|input| input.read(cx).value());
-        line.or(area).unwrap().to_string()
+        let (text, shown) = match self.lines.get(&path).map(|input| input.read(cx)) {
+            Some(input) => (input.value(), input.presentation()),
+            None => {
+                let input = self.areas[&path].read(cx);
+                (input.value(), input.presentation())
+            }
+        };
+        (text.to_string(), shown.placeholder().to_string())
     }
     fn stage(&mut self, path: Path, edit: Edit) {
         self.message.clear();
@@ -510,6 +550,43 @@ impl Form {
         self.staged.remove(path);
         self.replaced.remove(path);
     }
+    /// Where something is written or deleted when this edit is saved.
+    fn touched(&self, path: &Path) -> HashSet<Path> {
+        let mut ops = Vec::new();
+        if let Some(Edit::Set(mine)) = self.staged.get(path) {
+            let old = at(&self.view["value"], path);
+            self.changes(path.clone(), old, mine, &mut ops);
+        }
+        ops.iter().map(place).collect()
+    }
+    /// What is known about a secret that is replaced when this edit is saved:
+    /// whether it was stored before and is now, and whether it goes together
+    /// with what it belongs to.
+    fn secret_elsewhere(
+        &self,
+        path: &Path,
+        place: &[String],
+        (before, now, gone): (bool, bool, bool),
+    ) -> Option<String> {
+        let writes = match (self.staged.get(path)?, place.is_empty()) {
+            (Edit::Set(mine), false) => !at(mine, place).is_null() || now && gone,
+            (Edit::Unset, _) => now,
+            // The field is the secret, or nobody knows yet what this is going
+            // to be.
+            (Edit::Set(_), true) | (Edit::Invalid(_), _) => true,
+        };
+        let news = match (before, now) {
+            _ if !writes => return None,
+            (false, false) => return None,
+            (false, true) => "现在已设置，之前没有",
+            (true, false) => "现在没有设置，之前有",
+            (true, true) => "可能在别处换过，无法判断",
+        };
+        Some(match place.is_empty() {
+            true => format!("这个密钥{news}"),
+            false => format!("密钥 {} {news}", place.join(".")),
+        })
+    }
     /// What was written elsewhere, and is replaced when this edit is saved.
     fn elsewhere(&self, path: &Path) -> Vec<String> {
         const SHOWN: usize = 2000;
@@ -519,8 +596,17 @@ impl Form {
             Some(Edit::Invalid(_)) => None,
             _ => Some(self.shown(path)),
         };
+        // The same for every secret, and there can be hundreds.
+        let stored = LazyCell::new(|| secrets(&self.view));
+        let touched = LazyCell::new(|| self.touched(path));
         let places = self.replaced.get(path).into_iter().flatten();
-        let lines = places.filter_map(|place| {
+        let lines = places.filter_map(|(place, secret)| {
+            if let Some(before) = secret {
+                let whole = [path.as_slice(), place].concat();
+                let now = stored.get(&whole) == Some(&true);
+                let gone = (0..=whole.len()).any(|end| touched.contains(&whole[..end]));
+                return self.secret_elsewhere(path, place, (*before, now, gone));
+            }
             let theirs = at(theirs, place);
             if mine.is_some_and(|mine| at(mine, place) == theirs) {
                 return None;
@@ -660,11 +746,7 @@ impl Desktop {
                 continue;
             };
             let value = text(&control, at(&form.view["value"], &path));
-            let hint = match &control {
-                Control::Secret { set: true } => "已配置，填写后替换",
-                Control::Secret { set: false } => "未配置",
-                _ => "使用默认值",
-            };
+            let hint = hint(&control);
             let key = path.clone();
             let kind = control.clone();
             match control {
@@ -1088,6 +1170,7 @@ impl Desktop {
                 x.child(
                     col()
                         .id(("elsewhere", index))
+                        .mark(format!("elsewhere-{}", path.join(".")))
                         .max_h(px(120.))
                         .overflow_y_scroll()
                         .text_xs()
@@ -1116,7 +1199,7 @@ pub fn toggle(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Control, Edit, Field, Form, Path, at, describe, fields, parse, text};
+    use super::{Control, Edit, Field, Form, Path, at, describe, fields, parse, secrets, text};
     use gpui::ScrollHandle;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
@@ -1159,6 +1242,42 @@ mod tests {
     }
     fn path(text: &str) -> Path {
         text.split('.').map(str::to_owned).collect()
+    }
+    /// What is stored, and what a save writes, is the same for every secret.
+    /// To find it out for each of them stops the window for seconds.
+    #[test]
+    fn many_secrets_are_looked_up_once() {
+        const MANY: usize = 256;
+        let names: Vec<_> = (0..MANY).map(|at| format!("s{at}")).collect();
+        let servers = |url: &str| -> Value {
+            let server = |name: &String| (name.clone(), json!({"url":url}));
+            names.iter().map(server).collect()
+        };
+        let place = |name: &String| vec![name.clone(), "token".to_owned()];
+        let slot = |name: &String| json!({"path":["servers",name,"token"],"set":true});
+        let (mut form, field) = (form(), path("servers"));
+        form.view["value"]["servers"] = servers("x");
+        form.view["secrets"] = names.iter().map(slot).collect();
+        let lost = names.iter().map(|name| (place(name), Some(true)));
+        form.replaced.insert(field.clone(), lost.collect());
+        let least = |work: &dyn Fn()| {
+            let time = |_| {
+                let start = std::time::Instant::now();
+                work();
+                start.elapsed()
+            };
+            (0..5).map(time).min().unwrap()
+        };
+        // The first edit leaves the secrets alone, the other deletes them all.
+        for (edit, told) in [(Edit::Set(servers("y")), 0), (Edit::Unset, MANY)] {
+            form.staged.insert(field.clone(), edit);
+            let once = least(&|| {
+                assert_eq!(secrets(&form.view).len(), MANY);
+                assert_eq!(form.touched(&field).len(), MANY - told);
+            });
+            let all = least(&|| assert_eq!(form.elsewhere(&field).len(), told));
+            assert!(all < once * 32, "{all:?}, but {once:?} for one");
+        }
     }
     #[test]
     fn every_schema_type_gets_a_control() {

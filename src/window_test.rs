@@ -1113,13 +1113,27 @@ fn describe(stage: &mut Stage, view: Value) {
 }
 /// Replace the text of a field, as a user would.
 fn retype(stage: &mut Stage, field: &str, text: &str) {
+    select(stage, field);
+    stage.write(text);
+}
+/// The same with text from somewhere else, which arrives at once.
+fn paste(stage: &mut Stage, field: &str, text: &str) {
+    let text = gpui::ClipboardItem::new_string(text.into());
+    stage.act(|_, _, cx| cx.write_to_clipboard(text));
+    select(stage, field);
+    stage.key(if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    });
+}
+fn select(stage: &mut Stage, field: &str) {
     stage.click(field);
     stage.key(if cfg!(target_os = "macos") {
         "cmd-a"
     } else {
         "ctrl-a"
     });
-    stage.write(text);
 }
 fn saved(jobs: &Receiver<Job>) -> Option<Value> {
     let sent = requests(jobs).into_iter();
@@ -1132,7 +1146,7 @@ fn save_failed(stage: &mut Stage, why: &'static str) {
 }
 /// Text on screen in a field.
 fn shown(stage: &mut Stage, field: &str) -> String {
-    stage.act(|app, _, cx| app.form.as_ref().unwrap().typed_text(field, cx))
+    stage.act(|app, _, cx| app.form.as_ref().unwrap().editor_text(field, cx).0)
 }
 
 /// A list changed elsewhere is shown before it can be edited again.
@@ -1292,16 +1306,178 @@ fn a_change_made_elsewhere_can_be_taken_over() {
     assert_eq!(notes(&mut stage), (true, true));
 }
 
+/// Settings that are one secret, and whether it is stored.
+fn secret(revision: u64, set: bool) -> Value {
+    let mut view = settings(revision, json!({}));
+    view["secrets"] = json!([{"path":["key"],"set":set}]);
+    view["schema"] = json!({"uid":1,"refs":{
+        "1":{"type":"object","dict":{"key":2}},"2":{"type":"string","meta":{"role":"secret"}}
+    }});
+    view
+}
+
+/// What can be told about a secret that was changed elsewhere.
+const SECRET_NOTES: [&str; 3] = [
+    "现在已设置，之前没有",
+    "现在没有设置，之前有",
+    "可能在别处换过，无法判断",
+];
+
+/// The Harness only says whether a secret is stored. Before a save replaces
+/// it, the page tells as much as that tells.
+#[test]
+fn a_secret_changed_elsewhere_is_reported() {
+    for (states, note) in [
+        (&[false, true][..], Some(0)),
+        (&[true, false], Some(1)),
+        (&[true, true], Some(2)),
+        (&[false, false], None),
+        // What counts is how it was when the edit was made.
+        (&[false, true, true], Some(0)),
+        (&[false, true, false], None),
+        (&[true, false, true], Some(2)),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        let hint = |stage: &mut Stage| {
+            stage.act(|app, _, cx| app.form.as_ref().unwrap().editor_text("key", cx).1)
+        };
+        let notes = |stage: &mut Stage| {
+            let notes = SECRET_NOTES.map(|note| stage.shows(&format!("text 这个密钥{note}")));
+            let count = notes.iter().filter(|shown| **shown).count();
+            assert_eq!(count, usize::from(stage.shows("elsewhere-key")));
+            notes.iter().position(|shown| *shown)
+        };
+        open_settings(&mut stage, secret(4, states[0]));
+        retype(&mut stage, "field-key", "mine");
+        for (revision, now) in (5..).zip(&states[1..]) {
+            stage.click("save-form");
+            assert_eq!(saved(&jobs).unwrap()["expectedRevision"], revision - 1);
+            save_failed(&mut stage, "revision conflict");
+            describe(&mut stage, secret(revision, *now));
+            assert_eq!(hint(&mut stage).contains("已配置"), *now);
+        }
+        assert_eq!(notes(&mut stage), note, "{states:?}");
+        assert_eq!(shown(&mut stage, "key"), "mine");
+        assert_eq!(saved(&jobs), None, "only the user saves it");
+        stage.click("save-form");
+        let set = json!([{"op":"set","path":["key"],"value":"mine"}]);
+        assert_eq!(saved(&jobs).unwrap()["ops"], set);
+        save_failed(&mut stage, "key is too short");
+        // Without the edit, the stored one stays. Another edit is a new one.
+        for text in [" ", "next"] {
+            retype(&mut stage, "field-key", text);
+            assert_eq!(notes(&mut stage), None);
+        }
+    }
+}
+
+/// The text of a map does not show its secrets either. They are only told
+/// about if the edit writes or deletes them.
+#[test]
+fn a_secret_in_a_map_changed_elsewhere_is_reported() {
+    let servers = json!({"a":{"url":"x"},"b":{"url":"x"}});
+    let view = |revision: u64, set: [bool; 2]| {
+        let mut value = first();
+        value["servers"] = servers.clone();
+        let mut view = settings(revision, value);
+        // A place can be left out when nothing is stored there.
+        let set = ["a", "b"].into_iter().zip(set).filter(|(_, set)| *set);
+        let slot = |(name, _)| json!({"path":["servers",name,"token"],"set":true});
+        view["secrets"] = set.map(slot).collect();
+        view
+    };
+    let (set, cleared, unsure) = (0, 1, 2);
+    let write = json!({"a":{"url":"x","token":"mine"},"b":{"url":"x"}});
+    let (rename, delete) = (
+        json!({"a":{"url":"y"},"b":{"url":"x"}}),
+        json!({"a":{"url":"x"}}),
+    );
+    // Some settings take an address in place of an entry, or of all of them.
+    let (address, list) = (
+        json!({"a":{"url":"x"},"b":"x"}),
+        json!({"a":{"url":"x"},"b":["x"]}),
+    );
+    for (edit, before, now, expected) in [
+        (Some(&write), [false, true], [true, true], vec![("a", set)]),
+        (
+            Some(&write),
+            [true, false],
+            [false, true],
+            vec![("a", cleared)],
+        ),
+        (
+            Some(&write),
+            [true, true],
+            [true, false],
+            vec![("a", unsure)],
+        ),
+        (Some(&rename), [true, false], [true, true], vec![]),
+        (Some(&delete), [true, false], [true, true], vec![("b", set)]),
+        (
+            Some(&delete),
+            [true, true],
+            [false, true],
+            vec![("b", unsure)],
+        ),
+        (Some(&delete), [false, true], [true, false], vec![]),
+        (
+            Some(&address),
+            [true, false],
+            [true, true],
+            vec![("b", set)],
+        ),
+        (Some(&address), [true, true], [true, false], vec![]),
+        (Some(&list), [true, true], [true, true], vec![("b", unsure)]),
+        (
+            Some(&json!("x")),
+            [false, true],
+            [true, true],
+            vec![("a", set), ("b", unsure)],
+        ),
+        // The default has no secrets.
+        (None, [true, false], [true, false], vec![("a", unsure)]),
+        (None, [true, false], [false, true], vec![("b", set)]),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        let notes = |stage: &mut Stage| {
+            let mut all = Vec::new();
+            for name in ["a", "b"] {
+                let text = |note: &str| format!("text 密钥 {name}.token {note}");
+                let shown = SECRET_NOTES.map(|note| stage.shows(&text(note)));
+                let shown = shown.into_iter().enumerate().filter(|(_, shown)| *shown);
+                all.extend(shown.map(|(note, _)| (name, note)));
+            }
+            all
+        };
+        open_settings(&mut stage, view(4, before));
+        match edit {
+            Some(edit) => paste(&mut stage, "field-servers", &edit.to_string()),
+            None => stage.click("reset-servers"),
+        }
+        stage.click("save-form");
+        save_failed(&mut stage, "revision conflict");
+        describe(&mut stage, view(5, now));
+        assert_eq!(notes(&mut stage), expected, "{edit:?} {before:?} {now:?}");
+    }
+    // Nobody knows yet what this is going to be.
+    let (mut stage, _jobs) = Stage::alone();
+    open_settings(&mut stage, view(4, [false, false]));
+    paste(&mut stage, "field-servers", &rename.to_string());
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    describe(&mut stage, view(5, [false, true]));
+    let note = format!("text 密钥 b.token {}", SECRET_NOTES[0]);
+    assert!(!stage.shows(&note));
+    retype(&mut stage, "field-servers", "{");
+    assert!(stage.shows(&note));
+}
+
 /// Spaces cannot be seen in the field of a secret, and must not delete it.
 #[test]
 fn an_empty_secret_stays_as_it_is() {
     let (mut stage, jobs) = Stage::alone();
-    let mut view = settings(4, json!({}));
-    view["secrets"] = json!([{"path":["key"],"set":true}]);
+    let mut view = secret(4, true);
     view["user"] = json!({"key":null});
-    view["schema"] = json!({"uid":1,"refs":{
-        "1":{"type":"object","dict":{"key":2}},"2":{"type":"string","meta":{"role":"secret"}}
-    }});
     open_settings(&mut stage, view);
     retype(&mut stage, "field-key", "  ");
     stage.click("save-form");
