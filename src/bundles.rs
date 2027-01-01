@@ -125,8 +125,8 @@ impl Outcome {
     }
 }
 
-/// A text as it can be shown: its web addresses without a login. The Harness
-/// records them in the same way.
+/// A text as it can be shown: its addresses without a secret. What counts as
+/// one is the same as for the Harness.
 fn public(text: &str) -> String {
     let (mut shown, mut rest) = (String::new(), text);
     while let Some(at) = rest.find("://") {
@@ -134,10 +134,17 @@ fn public(text: &str) -> String {
         let before = scheme.to_ascii_lowercase();
         let web = before.ends_with("http://") || before.ends_with("https://");
         let mut parts = address.split(|c: char| c == '/' || c.is_whitespace());
-        let host = parts.next().filter(|_| web).unwrap_or("");
-        let login = host.rfind('@').map_or(0, |at| at + 1);
+        let host = parts.next().unwrap_or("");
         shown += scheme;
-        rest = &address[login..];
+        rest = match host.rfind('@') {
+            // The name alone can be a token here.
+            Some(at) if web => &address[at + 1..],
+            Some(at) => {
+                shown.extend(host[..at].split(':').next());
+                &address[at..]
+            }
+            None => address,
+        };
     }
     shown + rest
 }
@@ -179,13 +186,13 @@ fn name_of(v: &Value) -> String {
 fn identity(v: &Value) -> String {
     format!("包名 {} · 来源 {}", s(&v["name"]), source_of(v))
 }
-fn source_of(v: &Value) -> &str {
-    match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
+fn source_of(v: &Value) -> String {
+    public(match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
         ("", _) if v["availability"] == "installation" => "随 DSH 提供",
         ("", "") => "未知",
         ("", target) => target,
         (source, _) => source,
-    }
+    })
 }
 /// A line that is never cut.
 fn whole(text: String) -> Div {
@@ -1033,11 +1040,24 @@ mod tests {
             Outcome::failure(format!("x {own}")).text,
             "x https://a.example/"
         );
+        // Another protocol needs the name, and only the password is a secret.
+        for (address, told) in [
+            (
+                "git+ssh://me:p@ss@a.example:22/x",
+                "git+ssh://me@a.example:22/x",
+            ),
+            ("SSH://me:@a.example/x", "SSH://me@a.example/x"),
+            ("ftp://:secret@a.example/x", "ftp://@a.example/x"),
+        ] {
+            assert_eq!(Outcome::failure(address.into()).text, told);
+        }
         // These name no login, or one without a secret.
         for address in [
             "x@1",
             "github:a/x",
             "ssh://git@a.example/x",
+            "git+ssh://git@a.example:22/x",
+            "ssh://a.example:22/@x:y",
             "http://a.example/@x/y",
         ] {
             assert_eq!(Outcome::failure(address.into()).text, address);

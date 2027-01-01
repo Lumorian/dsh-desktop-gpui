@@ -1619,33 +1619,38 @@ fn plugins_with_one_title_can_be_told_apart() {
         ),
         named(
             "calendar-2",
-            json!({"availability":"profile","source":"calendar-2@^1.0.0"})
+            json!({"availability":"profile","source":"git+https://me:secret@git.example/x.git"})
         ),
         named(
             "calendar-3",
+            json!({"availability":"profile","source":"git+ssh://me:secret@git.example/x.git"})
+        ),
+        named(
+            "calendar-4",
             json!({"availability":"missing","installed":false,"official":true,
-            "installTarget":{"spec":"calendar-3@2.0.0"}})
+            "installTarget":{"spec":"calendar-4@2.0.0"}})
         ),
     ]);
     stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
     let lines = [
         "包名 calendar · 来源 随 DSH 提供",
-        "包名 calendar-2 · 来源 calendar-2@^1.0.0",
-        "包名 calendar-3 · 来源 calendar-3@2.0.0",
+        "包名 calendar-2 · 来源 git+https://git.example/x.git",
+        "包名 calendar-3 · 来源 git+ssh://me@git.example/x.git",
+        "包名 calendar-4 · 来源 calendar-4@2.0.0",
     ];
     for line in lines {
         assert!(stage.shows(&format!("text {line}")), "{line}");
     }
     let asked = |stage: &mut Stage| lines.map(|line| stage.shows(&format!("about {line}")));
-    assert_eq!(asked(&mut stage), [false; 3]);
+    assert_eq!(asked(&mut stage), [false; 4]);
     stage.click("switch-calendar-2");
-    assert_eq!(asked(&mut stage), [false, true, false]);
+    assert_eq!(asked(&mut stage), [false, true, false, false]);
     stage.click("switch-calendar");
-    assert_eq!(asked(&mut stage), [true, false, false]);
-    stage.click("bundle-calendar-2");
-    assert_eq!(asked(&mut stage), [false; 3]);
+    assert_eq!(asked(&mut stage), [true, false, false, false]);
+    stage.click("bundle-calendar-3");
+    assert_eq!(asked(&mut stage), [false; 4]);
     stage.click("remove-bundle");
-    assert_eq!(asked(&mut stage), [false, true, false]);
+    assert_eq!(asked(&mut stage), [false, false, true, false]);
 }
 
 /// The address can name another package by the time it is installed. That of a
