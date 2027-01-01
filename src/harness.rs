@@ -1,14 +1,20 @@
 //! The local Harness is the only writer. Use its authenticated Typert gateway,
 //! never open session databases or duplicate the profile in the client.
-use crate::timeline::{PAGE, Page, Row, Timeline, event_rows, s};
+use crate::{
+    calls::Picture,
+    pictures::{PIXELS, Preview},
+    timeline::{Batch, PAGE, Page, Timeline, s},
+};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
+use gpui::ImageFormat;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader, Read},
     net::{Shutdown, TcpStream},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -20,7 +26,6 @@ use uuid::Uuid;
 
 // Resolve from the executable, including when launched from Finder or a shortcut.
 fn launcher() -> Result<Command> {
-    use std::path::{Path, PathBuf};
     if let Some(path) = env::var_os("DSH_BIN") {
         if Path::new(&path).extension().is_some_and(|ext| ext == "js") {
             let mut cmd = Command::new("node");
@@ -171,7 +176,7 @@ impl Host {
 }
 
 #[derive(Clone)]
-struct Api {
+pub(crate) struct Api {
     client: Client,
     origin: String,
     cookie: String,
@@ -201,7 +206,7 @@ impl Api {
     fn connect(raw: &str) -> Result<Self> {
         Self::login(raw, "answer")
     }
-    fn login(raw: &str, interactions: &str) -> Result<Self> {
+    pub(crate) fn login(raw: &str, interactions: &str) -> Result<Self> {
         let (origin, token) = endpoint(raw)?;
         let client = Client::builder()
             .no_proxy()
@@ -233,7 +238,7 @@ impl Api {
             cookie,
         })
     }
-    fn rpc(&self, method: &str, args: Value) -> Result<Value> {
+    pub(crate) fn rpc(&self, method: &str, args: Value) -> Result<Value> {
         self.rpc_bounded(method, args, None)
     }
     fn rpc_bounded(&self, method: &str, args: Value, limit: Option<usize>) -> Result<Value> {
@@ -247,6 +252,11 @@ impl Api {
             .post(format!("{}/api/{method}", self.origin))
             .header("cookie", &self.cookie)
             .header("origin", &self.origin)
+            .timeout(if worker::slow(method) {
+                LONG
+            } else {
+                Duration::from_secs(45)
+            })
             .json(&envelope)
             .send()?
             .error_for_status()?;
@@ -329,34 +339,15 @@ impl Api {
         &self,
         id: &str,
         text: String,
-        file: Option<std::path::PathBuf>,
+        file: Option<PathBuf>,
         request_id: Uuid,
     ) -> Result<Value> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-
         let mut content = Vec::new();
         if !text.trim().is_empty() {
             content.push(json!({"type":"text","text":text}));
         }
         if let Some(path) = file {
-            const LIMIT: u64 = 16 * 1024 * 1024;
-            ensure!(path.is_file(), "附件不存在或不是普通文件");
-            let file = std::fs::File::open(&path)?;
-            let mut bytes = Vec::new();
-            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 <= LIMIT, "原生附件上传上限为 16 MiB");
-            let name = path
-                .file_name()
-                .context("附件缺少文件名")?
-                .to_string_lossy();
-            let upload = self.rpc(
-                "fileUploads/upload",
-                json!({"agentId":id,"request":{"name":name,"data":STANDARD.encode(bytes)}}),
-            )?;
-            let receipt = upload["receiptId"]
-                .as_str()
-                .context("Harness 未返回附件凭据")?;
-            content.push(json!({"type":"file","receiptId":receipt}));
+            content.push(self.attachment(id, &path)?);
         }
         ensure!(!content.is_empty(), "请输入消息或选择文件");
         let result = self.rpc(
@@ -367,14 +358,58 @@ impl Api {
         ensure!(result["accepted"] == true, "未收到会话入队确认，已保留草稿");
         Ok(result)
     }
-    fn listen(
-        &self,
-        epoch: u64,
-        id: &str,
-        budget: usize,
-        cancel: &mut Cancel,
-        tx: &Sender<Update>,
-    ) -> Result<()> {
+    /// The wire form of a file. The model only sees an image that is sent as
+    /// one, everything else is uploaded and named by its receipt.
+    fn attachment(&self, id: &str, path: &Path) -> Result<Value> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let bytes = read_file(path)?;
+        let name = path
+            .file_name()
+            .context("附件缺少文件名")?
+            .to_string_lossy();
+        if let Some(format) = image_format(&bytes) {
+            return Ok(json!({"type":"image","mediaType":format.mime_type(),
+                "name":name,"data":STANDARD.encode(bytes)}));
+        }
+        let upload = self.rpc(
+            "fileUploads/upload",
+            json!({"agentId":id,"request":{"name":name,"data":STANDARD.encode(bytes)}}),
+        )?;
+        let receipt = upload["receiptId"]
+            .as_str()
+            .context("Harness 未返回附件凭据")?;
+        Ok(json!({"type":"file","receiptId":receipt}))
+    }
+    /// Save the archive that dsh web offers as a download.
+    fn export(&self, session: &str, path: &Path) -> Result<Value> {
+        let mut url = Url::parse(&format!("{}/api/session.export", self.origin))?;
+        url.query_pairs_mut().append_pair("sessionId", session);
+        let mut reply = self
+            .client
+            .get(url)
+            .header("cookie", &self.cookie)
+            .header("origin", &self.origin)
+            .timeout(LONG)
+            .send()?
+            .error_for_status()?;
+        // An interrupted download must not look like a complete archive. The
+        // name is new, because the folder belongs to the user.
+        let part = path.with_file_name(format!(".dsh-export-{}.part", Uuid::new_v4()));
+        let mut file = create_private(&part)?;
+        let saved = (|| -> Result<u64> {
+            let bytes = std::io::copy(&mut reply, &mut file)?;
+            file.sync_all()?;
+            std::fs::rename(&part, path)?;
+            Ok(bytes)
+        })();
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        Ok(json!({"path":path.to_string_lossy(),"bytes":saved?}))
+    }
+    /// Open the authenticated mux. `None` means the caller was cancelled.
+    pub(crate) fn socket(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
         let mut req = format!("ws{}/api/remote.mux", &self.origin[4..]).into_client_request()?;
         req.headers_mut().insert("cookie", self.cookie.parse()?);
         req.headers_mut().insert("origin", self.origin.parse()?);
@@ -383,25 +418,88 @@ impl Api {
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         if !cancel.bind(socket.try_clone()?) {
-            return Ok(());
+            return Ok(None);
         }
-        let limit = byte_limit(budget);
         let config = tungstenite::protocol::WebSocketConfig::default()
             .max_frame_size(Some(limit))
             .max_message_size(Some(limit));
         let (mut ws, _) = tungstenite::client::client_with_config(req, socket, Some(config))
             .map_err(|_| anyhow::anyhow!("Harness WebSocket 握手失败"))?;
         ws.get_mut().set_read_timeout(None)?;
-        let open = |stream: &str, method: &str, args: Value| {
-            Message::text(
-                json!({"type":"open","streamId":stream,"endpoint":method,"payload":{"args":args}})
-                    .to_string(),
-            )
+        Ok(Some(ws))
+    }
+    /// Forward one subscription until it ends or the caller cancels it.
+    fn watch(
+        &self,
+        method: &str,
+        args: Value,
+        cancel: &mut Cancel,
+        mut each: impl FnMut(Value) -> bool,
+    ) -> Result<()> {
+        let Some(mut ws) = self.socket(byte_limit(PAGE), cancel)? else {
+            return Ok(());
+        };
+        ws.send(open("watch", method, args))?;
+        loop {
+            let msg = ws.read()?;
+            if msg.is_close() {
+                return Ok(());
+            }
+            if !msg.is_text() {
+                continue;
+            }
+            let mut packet: Value = serde_json::from_str(msg.to_text()?)?;
+            if packet["type"] == "error" {
+                bail!("{}", s(&packet["error"]["message"]));
+            }
+            if packet["type"] != "item" || !each(packet["value"].take()) {
+                return Ok(());
+            }
+        }
+    }
+    fn picture(&self, session: &str, picture: &Picture) -> Result<Preview> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        ensure!(
+            picture.width * picture.height <= PIXELS,
+            "图片尺寸过大，请通过「打开 Harness」查看"
+        );
+        let value = self.rpc_bounded(
+            "session/attachment",
+            json!({"request":{"sessionId":session,"attachment":*picture.reference}}),
+            Some(96 << 20),
+        )?;
+        let format = match s(&value["attachment"]["mediaType"]) {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" => ImageFormat::Jpeg,
+            "image/webp" => ImageFormat::Webp,
+            "image/gif" => ImageFormat::Gif,
+            other => bail!("不支持的图片格式 {other}"),
+        };
+        let bytes = STANDARD.decode(s(&value["data"]))?;
+        Preview::read(format, bytes)
+    }
+    fn listen(
+        &self,
+        epoch: u64,
+        id: &str,
+        budget: usize,
+        cancel: &mut Cancel,
+        tx: &Sender<Update>,
+    ) -> Result<()> {
+        let Some(mut ws) = self.socket(byte_limit(budget), cancel)? else {
+            return Ok(());
         };
         if epoch == 0 {
             ws.send(open("events", "$events", json!({})))?;
             ws.send(open("workspaces", "workspace/follow", json!({})))?;
         } else {
+            // First, so that nothing changes unseen after the snapshot.
+            ws.send(open(
+                "projections",
+                "session/observeProjections",
+                json!({"request":{"sessionId":id}}),
+            ))?;
             let request = json!({
                 "address": address(id), "maxMessages": budget, "activate":true, "assistantStream": true
             });
@@ -443,6 +541,8 @@ impl Api {
                     ws.send(open(&workspace_stream, "workspace/follow", json!({})))?;
                     continue;
                 }
+                // The conversation stays usable without live plugin state.
+                "error" | "end" if packet["streamId"] == "projections" => continue,
                 "error" => bail!(
                     "{} · {}",
                     s(&packet["streamId"]),
@@ -457,16 +557,34 @@ impl Api {
                 "events" => Update::Interaction(v),
                 stream if epoch == 0 && stream == workspace_stream => Update::Workspace(v),
                 "state" => Update::State(epoch, v),
+                "projections" => {
+                    let mut values = json!({});
+                    for change in v["changes"].as_array_mut().into_iter().flatten() {
+                        let key = s(&change["key"]).to_owned();
+                        if PROJECTIONS.contains(&key.as_str()) {
+                            values[key] = change["val"].take();
+                        }
+                    }
+                    if values.as_object().is_some_and(serde_json::Map::is_empty) {
+                        continue;
+                    }
+                    let seq = v["seq"].as_u64().unwrap_or_default();
+                    Update::Projections(epoch, seq, values)
+                }
                 "follow" => match s(&v["type"]) {
                     "snapshot" => Update::Snapshot(epoch, Timeline::snapshot(&v), {
                         let p = &mut v["projections"]["values"];
-                        json!({"model":p["modelSelection"]["next"],"permission":p["permissions"]["currentValue"],"mode":p["agentPreset"]})
+                        let mut values = json!({"model":p["modelSelection"]["next"],"permission":p["permissions"]["currentValue"],"mode":p["agentPreset"]});
+                        for key in PROJECTIONS {
+                            values[key] = p[key].take();
+                        }
+                        values["asOf"] = v["projections"]["asOfSeq"].take();
+                        values
                     }),
                     "assistant-stream" => Update::Delta(epoch, v["frame"].take()),
                     "event" => {
                         let e = &v["event"];
-                        let mut rows = Vec::new();
-                        event_rows(e, &mut rows);
+                        let batch = Batch::read(e);
                         let kind = s(&e["type"]);
                         let meta = if matches!(
                             kind,
@@ -483,7 +601,7 @@ impl Api {
                             epoch,
                             e["seq"].as_u64().context("无事件序号")?,
                             kind.into(),
-                            rows,
+                            batch,
                             meta,
                         )
                     }
@@ -496,6 +614,55 @@ impl Api {
             }
         }
     }
+}
+/// Time for work that builds, installs or asks a model.
+const LONG: Duration = Duration::from_secs(900);
+/// Session state that plugins publish and this client draws.
+pub const PROJECTIONS: [&str; 3] = ["actionCards", "userQuestions", "plan"];
+
+const ATTACHMENT: u64 = 16 * 1024 * 1024;
+pub fn read_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(path.is_file(), "附件不存在或不是普通文件");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(ATTACHMENT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= ATTACHMENT,
+        "原生附件上传上限为 16 MiB"
+    );
+    Ok(bytes)
+}
+/// The formats a Harness accepts as an image, told by content, not by name.
+pub fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    Some(match bytes {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => ImageFormat::Png,
+        [0xff, 0xd8, 0xff, ..] => ImageFormat::Jpeg,
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => ImageFormat::Gif,
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => ImageFormat::Webp,
+        _ => return None,
+    })
+}
+pub(crate) type Socket = tungstenite::WebSocket<TcpStream>;
+pub(crate) fn open(stream: &str, method: &str, args: Value) -> Message {
+    Message::text(
+        json!({"type":"open","streamId":stream,"endpoint":method,"payload":{"args":args}})
+            .to_string(),
+    )
 }
 #[derive(Debug)]
 struct PageTooLarge;
@@ -521,7 +688,7 @@ pub fn address(id: &str) -> Value {
 
 // Cancelling shuts down the blocking socket, including one still in a handshake.
 #[derive(Default, Clone)]
-struct Cancel(Arc<Mutex<(bool, Option<TcpStream>)>>);
+pub(crate) struct Cancel(Arc<Mutex<(bool, Option<TcpStream>)>>);
 impl Cancel {
     fn bind(&mut self, socket: TcpStream) -> bool {
         let mut guard = self.0.lock().unwrap();
@@ -531,7 +698,10 @@ impl Cancel {
         guard.1 = Some(socket);
         true
     }
-    fn stop(&self) {
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.lock().unwrap().0
+    }
+    pub(crate) fn stop(&self) {
         let mut guard = self.0.lock().unwrap();
         guard.0 = true;
         if let Some(socket) = guard.1.take() {
@@ -547,7 +717,15 @@ pub enum Update {
     Response(&'static str, u64, Result<Value>),
     Older(u64, Result<Page>),
     Snapshot(u64, Timeline, Value),
-    Event(u64, u64, String, Vec<Row>, Value),
+    Event(u64, u64, String, Batch, Value),
+    /// Changed state of plugins, with the record that changed it.
+    Projections(u64, u64, Value),
+    /// One item of a [`Job::Watch`] subscription, or its end.
+    Watched(String, Option<Value>),
+    Picture(Arc<str>, Result<Preview>),
+    /// The reply to a [`Job::Long`], with the subject that it was sent for.
+    /// By then, the user may have moved on to something else.
+    Long(String, &'static str, Result<Value>),
     Delta(u64, Value),
     State(u64, Value),
     Interaction(Value),
@@ -560,21 +738,83 @@ pub enum Job {
     Older(u64, String, u64),
     Follow(u64, String),
     Begin(u64, Value, Option<(String, String)>, String),
-    Prompt(u64, String, String, Option<std::path::PathBuf>, Uuid),
+    Prompt(u64, String, String, Option<PathBuf>, Uuid),
+    /// Subscribe under a key. A second watch with the key replaces the first.
+    Watch(String, &'static str, Value),
+    Unwatch(String),
+    Picture(String, Picture),
+    /// A request that may take minutes, or whose reply has to find what it
+    /// belongs to: subject, method, arguments and the file it sends or
+    /// writes. It holds back nothing else.
+    Long(String, &'static str, Value, Option<PathBuf>),
+}
+/// A new file that nobody else can read, like the session that it is for.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+/// Drop secret fields. The Harness already redacts them, but the client must
+/// not depend on that before it draws or logs a value.
+fn redact(schema: &Value, node: &Value, value: &mut Value) {
+    let node = &schema["refs"][node.to_string().trim_matches('"')];
+    if node["meta"]["role"] == "secret" {
+        *value = Value::Null;
+        return;
+    }
+    // A tuple has a schema for each place.
+    if node["type"] == "tuple" {
+        let parts = node["list"].as_array().into_iter().flatten();
+        let items = value.as_array_mut().into_iter().flatten();
+        parts
+            .zip(items)
+            .for_each(|(part, item)| redact(schema, part, item));
+        return;
+    }
+    // Nobody says which alternative of a union a value belongs to.
+    for part in node["list"].as_array().into_iter().flatten() {
+        redact(schema, part, value);
+    }
+    if node["type"] == "transform" {
+        return redact(schema, &node["inner"], value);
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let inner = if node["type"] == "dict" {
+                    &node["inner"]
+                } else {
+                    &node["dict"][key]
+                };
+                redact(schema, inner, value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact(schema, &node["inner"], item);
+            }
+        }
+        _ => (),
+    }
 }
 // Discard server-only metadata before handing responses to the UI.
-// Only expose top-level enable switches, never credentials or schemas.
 fn project_response(method: &str, data: &mut Value) {
     match method {
         "settings/describe" => {
             let writable = data["writable"] == true;
             for x in data["namespaces"].as_array_mut().into_iter().flatten() {
-                *x = json!({
-                   "ns":x["ns"],"enabled":x["value"]["enabled"].as_bool(),
-                    "writable":writable && x["revision"].is_u64(),
-                    "applies":x["applies"],"revision":x["revision"]
-                });
+                project_settings(x, writable);
             }
+        }
+        "settings/mutate" => project_settings(data, true),
+        "session/projections" => {
+            let mut values = json!({"asOf":data["asOfSeq"]});
+            for key in PROJECTIONS {
+                values[key] = data["values"][key].take();
+            }
+            *data = values;
         }
         "settings/update" => *data = Value::Null,
         "session/list" => {
@@ -598,13 +838,49 @@ fn project_response(method: &str, data: &mut Value) {
         _ => (),
     }
 }
+fn project_settings(x: &mut Value, writable: bool) {
+    let schema = x["schema"].take();
+    let root = schema["uid"].clone();
+    for layer in ["value", "base", "user"] {
+        redact(&schema, &root, &mut x[layer]);
+    }
+    *x = json!({
+        "ns":x["ns"],"enabled":x["value"]["enabled"].as_bool(),
+        "writable":writable && x["revision"].is_u64(),
+        "applies":x["applies"],"revision":x["revision"],
+        "value":x["value"],"base":x["base"],"user":x["user"],
+        "secrets":x["secrets"],"autoGenerate":x["autoGenerate"],"schema":schema
+    });
+}
 #[path = "worker.rs"]
 mod worker;
 pub use worker::{setting, start};
 
 fn execute(api: &Api, job: Job) -> Update {
     match job {
-        Job::Follow(..) => unreachable!("subscriptions are handled by the dispatcher"),
+        Job::Follow(..) | Job::Watch(..) | Job::Unwatch(..) => {
+            unreachable!("subscriptions are handled by the dispatcher")
+        }
+        Job::Picture(session, picture) => {
+            let result = api.picture(&session, &picture);
+            Update::Picture(picture.id, result)
+        }
+        Job::Long(subject, method, mut args, file) => {
+            let run = || match (method, file) {
+                ("session.export", Some(path)) => api.export(&subject, &path),
+                (_, Some(path)) => {
+                    let receipt = api.attachment(s(&args["agentId"]), &path)?;
+                    args["submittedAttachments"] = json!([receipt]);
+                    api.rpc(method, args)
+                }
+                _ => api.rpc(method, args),
+            };
+            let mut result = run();
+            if let Ok(data) = &mut result {
+                project_response(method, data);
+            }
+            Update::Long(subject, method, result)
+        }
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
             "session/prompt",
             epoch,
@@ -653,19 +929,70 @@ fn execute(api: &Api, job: Job) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     #[test]
-    fn project_only_enabled_state_for_the_settings_ui() {
+    fn settings_keep_their_schema_but_never_a_secret() {
+        let secret = json!({"type":"string","meta":{"role":"secret"}});
+        let schema = json!({"uid":1,"refs":{
+            "1":{"type":"object","dict":{"enabled":2,"key":3,"servers":4}},
+            "2":{"type":"boolean"},"3":secret,"4":{"type":"dict","inner":5},
+            "5":{"type":"object","dict":{"token":3,"tags":6}},"6":{"type":"array","inner":3}
+        }});
+        let value = json!({"enabled":true,"key":"leak","servers":{"a":{"token":"leak","tags":["leak"],"url":"kept"}}});
         let mut data = json!({"writable":true,"namespaces":[{
-            "ns":"provider","revision":7,"applies":"live","schema":{"secret":"omitted"},
-            "user":{"key":"omitted"},"value":{"enabled":true,"key":"omitted"}
+            "ns":"provider","revision":7,"applies":"live","schema":schema,"unknown":"leak",
+            "user":value,"base":value,"value":value,"secrets":[{"path":["key"],"set":true}]
         }]});
         project_response("settings/describe", &mut data);
+        let item = &data["namespaces"][0];
+        assert!(!item.to_string().contains("leak"), "{item}");
+        assert_eq!(item["value"]["servers"]["a"]["url"], "kept");
+        assert_eq!(item["secrets"][0]["set"], true);
         assert_eq!(
-            data["namespaces"][0],
-            json!({
-                "ns":"provider","enabled":true,"writable":true,"revision":7,"applies":"live"
-            })
+            (&item["enabled"], &item["writable"]),
+            (&json!(true), &json!(true))
         );
+        assert_eq!(item["schema"]["refs"]["2"]["type"], "boolean");
+        // A value can be an alternative of a union, or the input of a transform.
+        let schema = json!({"uid":1,"refs":{
+            "1":{"type":"object","dict":{"any":2,"made":6}},"2":{"type":"union","list":[4,5]},
+            "4":{"type":"string"},"5":{"type":"object","dict":{"token":3,"url":4}},"3":secret,
+            "6":{"type":"transform","inner":5}
+        }});
+        // Each place of a tuple has its own schema.
+        let pair = json!({"uid":1,"refs":{
+            "1":{"type":"object","dict":{"pair":2,"any":6}},"2":{"type":"tuple","list":[3,4,5]},
+            "3":{"type":"string"},"4":{"type":"object","dict":{"token":5}},"5":secret,
+            "6":{"type":"union","list":[3,2]}
+        }});
+        let value = json!(["kept",{"token":"leak"},"leak"]);
+        let value = json!({"pair":value,"any":value});
+        let mut data = json!({"revision":1,"schema":pair,"value":value,"base":value,"user":value});
+        project_response("settings/mutate", &mut data);
+        let hidden = json!(["kept",{"token":null},null]);
+        assert_eq!(data["value"], json!({"pair":hidden,"any":hidden}));
+        let part = json!({"token":"leak","url":"kept"});
+        let value = json!({"any":part,"made":part});
+        let mut data =
+            json!({"revision":1,"schema":schema,"value":value,"base":value,"user":value});
+        project_response("settings/mutate", &mut data);
+        assert!(!data.to_string().contains("leak"), "{data}");
+        assert_eq!(
+            data["value"],
+            json!({"any":{"token":null,"url":"kept"},"made":{"token":null,"url":"kept"}})
+        );
+    }
+    #[test]
+    fn images_are_told_by_their_content() {
+        let kind = |bytes: &[u8]| image_format(bytes).map(ImageFormat::mime_type);
+        assert_eq!(kind(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(kind(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(kind(b"GIF89a"), Some("image/gif"));
+        assert_eq!(kind(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        // Neither a name nor a similar start makes an image.
+        for other in [&b"RIFF\0\0\0\0WAVE"[..], b"\x89PNG", b"<svg/>", b"GIF", b""] {
+            assert_eq!(kind(other), None);
+        }
     }
     #[test]
     fn bounded_adaptive_history() {
@@ -676,6 +1003,209 @@ mod tests {
         }
         assert_eq!(byte_limit(1), 64 << 20);
         assert!(smaller(1).is_err());
+    }
+    /// A Harness that answers every request with the reply for its path and
+    /// body.
+    fn serve(answer: impl Fn(&str, Value, &mut TcpStream) + Send + Sync + 'static) -> Api {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let answer = Arc::new(answer);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, answer) = (stream.unwrap(), answer.clone());
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert!(reader.read_line(&mut head).unwrap() > 0);
+                    }
+                    let length = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("content-length").then_some(value)
+                    });
+                    let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = serde_json::from_slice(&body).unwrap_or_default();
+                    answer(head.split(' ').nth(1).unwrap(), body, &mut stream);
+                });
+            }
+        });
+        Api {
+            client: Client::builder().no_proxy().build().unwrap(),
+            origin,
+            cookie: "test".into(),
+        }
+    }
+    fn head(length: usize) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+    }
+    /// A folder that is removed at the end of a test.
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            let folder = env::temp_dir().join(format!("dsh-test-{}", Uuid::new_v4()));
+            std::fs::create_dir(&folder).unwrap();
+            Self(folder)
+        }
+        fn files(&self) -> Vec<(String, String)> {
+            let files = std::fs::read_dir(&self.0).unwrap().flatten();
+            let mut files: Vec<_> = files
+                .map(|file| {
+                    let name = file.file_name().into_string().unwrap();
+                    (name, std::fs::read_to_string(file.path()).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    /// The snapshot and later changes come from two streams. A change in
+    /// between must reach one of them.
+    #[test]
+    fn plugin_state_is_watched_before_the_snapshot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api {
+            client: Client::new(),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            cookie: "test".into(),
+        };
+        let (tx, updates) = async_channel::bounded(8);
+        let client = thread::spawn(move || {
+            let mut cancel = Cancel::default();
+            api.listen(1, "session", PAGE, &mut cancel, &tx)
+        });
+        let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            let open = ws.read().unwrap();
+            let open: Value = serde_json::from_str(open.to_text().unwrap()).unwrap();
+            order.push(s(&open["endpoint"]).to_owned());
+        }
+        // Both name the record that their values belong to.
+        let plan = json!({"key":"plan","val":{"active":true}});
+        let change = json!({"type":"projection","seq":20,"changes":[plan]});
+        let snapshot =
+            json!({"type":"snapshot","records":[],"projections":{"asOfSeq":19,"values":{}}});
+        for (stream, value) in [("projections", change), ("follow", snapshot)] {
+            let item = json!({"type":"item","streamId":stream,"value":value});
+            ws.send(Message::text(item.to_string())).unwrap();
+        }
+        ws.close(None).unwrap();
+        assert!(client.join().unwrap().is_err());
+        let Ok(Update::Projections(1, 20, values)) = updates.try_recv() else {
+            panic!("the change lost its record")
+        };
+        assert_eq!(values, json!({"plan":{"active":true}}));
+        let Ok(Update::Snapshot(1, _, model)) = updates.try_recv() else {
+            panic!("the snapshot is missing")
+        };
+        assert_eq!((&model["asOf"], &model["plan"]), (&json!(19), &Value::Null));
+        let at = |name: &str| order.iter().position(|open| open == name).unwrap();
+        assert!(at("session/observeProjections") < at("session/follow"));
+    }
+    /// The user picks one name. No other file in its folder may change.
+    #[test]
+    fn an_export_only_touches_its_own_file() {
+        let api = serve(|path, _, stream| {
+            let length = if path.contains("cut") { 100 } else { 4 };
+            let _ = stream.write_all(format!("{}full", head(length)).as_bytes());
+        });
+        let folder = Folder::new();
+        let other = ("log.zip.part".to_owned(), "of the user".to_owned());
+        std::fs::write(folder.0.join(&other.0), &other.1).unwrap();
+        let target = folder.0.join("log.zip");
+        assert!(api.export("cut", &target).is_err());
+        assert_eq!(folder.files(), std::slice::from_ref(&other));
+        api.export("whole", &target).unwrap();
+        assert_eq!(folder.files(), [("log.zip".into(), "full".into()), other]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+    /// A session can hold anything that its tools have read.
+    #[test]
+    fn an_export_is_a_new_and_private_file() {
+        let folder = Folder::new();
+        let path = folder.0.join("part");
+        std::fs::write(&path, "of the user").unwrap();
+        assert!(create_private(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "of the user");
+        std::fs::remove_file(&path).unwrap();
+        let file = create_private(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+    }
+    /// Two exports to one name do not mix.
+    #[test]
+    fn exports_to_the_same_name_stay_whole() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let api = serve(move |path, _, stream| {
+            let _ = stream.write_all(head(8).as_bytes());
+            if path.contains("slow") {
+                let _ = stream.write_all(b"AAAA");
+                wait.lock().unwrap().recv().unwrap();
+                let _ = stream.write_all(b"AAAA");
+            } else {
+                let _ = stream.write_all(b"BBBBBBBB");
+            }
+        });
+        let folder = Folder::new();
+        let target = folder.0.join("log.zip");
+        let slow = thread::spawn({
+            let (api, target) = (api.clone(), target.clone());
+            move || api.export("slow", &target)
+        });
+        while !folder.files().iter().any(|(_, text)| text == "AAAA") {
+            thread::sleep(Duration::from_millis(2));
+        }
+        api.export("quick", &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "BBBBBBBB");
+        go.send(()).unwrap();
+        slow.join().unwrap().unwrap();
+        assert_eq!(folder.files(), [("log.zip".into(), "AAAAAAAA".into())]);
+    }
+    /// A reply names its request, and the file belongs to its session.
+    #[test]
+    fn the_file_of_a_command_goes_to_its_session() {
+        let (tx, calls) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let api = serve(move |path, body, stream| {
+            let reply = json!({"type":"server-response","rpcId":body["rpcId"],
+                "result":{"ok":true,"value":{"receiptId":"receipt"}}});
+            let reply = reply.to_string();
+            let args = body["payload"]["args"].clone();
+            tx.lock().unwrap().send((path.to_owned(), args)).unwrap();
+            let _ = stream.write_all(format!("{}{reply}", head(reply.len())).as_bytes());
+        });
+        let folder = Folder::new();
+        let file = folder.0.join("notes.txt");
+        std::fs::write(&file, "text").unwrap();
+        let args = json!({"agentId":"session","line":"/plan","submittedAttachments":[]});
+        let job = Job::Long("request".into(), "commands/execute", args, Some(file));
+        let Update::Long(subject, _, result) = execute(&api, job) else {
+            unreachable!()
+        };
+        result.unwrap();
+        assert_eq!(subject, "request");
+        let upload = calls.recv().unwrap();
+        assert_eq!(upload.0, "/api/fileUploads/upload");
+        assert_eq!(upload.1["agentId"], "session");
+        let sent = calls.recv().unwrap().1;
+        assert_eq!(sent["submittedAttachments"][0]["receiptId"], "receipt");
     }
     #[test]
     fn only_loopback() {

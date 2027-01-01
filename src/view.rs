@@ -1,14 +1,15 @@
 use super::*;
 use gpui_component::input::{Input, Textarea};
-use timeline::{Role, Row};
 
-const INK: u32 = 0x101318;
-const MUTED: u32 = 0x797f89;
-const BLUE: u32 = 0x487fff;
-const TINT: u32 = 0xebecee;
-const LINE: u32 = 0xdddddd;
-const PAPER: u32 = 0xf9fafb;
-const GREEN: u32 = 0x08836b;
+pub(crate) const INK: u32 = 0x101318;
+pub(crate) const MUTED: u32 = 0x797f89;
+pub(crate) const BLUE: u32 = 0x487fff;
+pub(crate) const TINT: u32 = 0xebecee;
+pub(crate) const LINE_COLOR: u32 = 0xdddddd;
+pub(crate) const PAPER: u32 = 0xf9fafb;
+pub(crate) const GREEN: u32 = 0x08836b;
+pub(crate) const RED: u32 = 0xc23737;
+pub(crate) const ORANGE: u32 = 0xb7791f;
 
 // Direct-mapped cache for the viewport, independent of history length.
 // Compare content too: prepending pages and streaming can reuse an index.
@@ -16,7 +17,7 @@ const GREEN: u32 = 0x08836b;
 pub(super) struct VisibleText([SharedString; 32]);
 
 impl VisibleText {
-    fn get(&mut self, index: usize, body: &str) -> SharedString {
+    pub(super) fn get(&mut self, index: usize, body: &str) -> SharedString {
         let text = body.trim_end_matches('\n');
         let slot = &mut self.0[index % self.0.len()];
         if slot.as_ref() != text {
@@ -26,17 +27,44 @@ impl VisibleText {
     }
 }
 
-fn row() -> Div {
+/// Let a test find an element on screen. Does nothing outside of tests.
+pub(crate) trait Marked: Sized + ParentElement {
+    #[cfg(not(test))]
+    fn mark(self, _: impl Into<String>) -> Self {
+        self
+    }
+    #[cfg(test)]
+    fn mark(self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let place = move |bounds, _: &mut Window, _: &mut App| {
+            MARKS.with_borrow_mut(|marks| marks.insert(name.clone(), bounds));
+        };
+        self.child(
+            canvas(place, |_, _, _, _| ())
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+    }
+}
+impl<T: ParentElement> Marked for T {}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARKS: std::cell::RefCell<HashMap<String, Bounds<Pixels>>> = Default::default();
+}
+
+pub(crate) fn row() -> Div {
     div().flex().items_center().gap_2()
 }
-fn col() -> Div {
+pub(crate) fn col() -> Div {
     div().flex().flex_col()
 }
-fn fill() -> Div {
+pub(crate) fn fill() -> Div {
     div().flex_1().min_w_0()
 }
 
-fn localized(v: &Value) -> Option<&str> {
+pub(crate) fn localized(v: &Value) -> Option<&str> {
     v.as_str()
         .or_else(|| v["zh"].as_str())
         .or_else(|| v["zh-cn"].as_str())
@@ -72,7 +100,7 @@ fn permission_name(id: &str) -> &str {
 fn arrow() -> Svg {
     icon("chevron-down").size(px(11.)).text_color(rgb(MUTED))
 }
-fn icon(name: &'static str) -> Svg {
+pub(crate) fn icon(name: &'static str) -> Svg {
     let icon = match name {
         "agent-preset" => svg().data(include_bytes!("../assets/agent-preset.svg")),
         "apps-add-compact" => svg().data(include_bytes!("../assets/apps-add-compact.svg")),
@@ -126,16 +154,16 @@ fn button_base(id: &'static str, pic: &'static str, label: &str) -> Stateful<Div
         )
         .when(!label.is_empty(), |x| x.child(label.to_string()))
 }
-fn button(id: &'static str, pic: &'static str, label: &str) -> Stateful<Div> {
+pub(crate) fn button(id: &'static str, pic: &'static str, label: &str) -> Stateful<Div> {
     button_base(id, pic, label).hover(|x| x.bg(rgb(TINT)))
 }
-fn primary(id: &'static str, pic: &'static str, label: &str) -> Stateful<Div> {
+pub(crate) fn primary(id: &'static str, pic: &'static str, label: &str) -> Stateful<Div> {
     button_base(id, pic, label)
         .bg(rgb(BLUE))
         .text_color(white())
         .hover(|x| x.bg(rgb(0x244fd5)))
 }
-fn small(label: impl Into<SharedString>) -> Div {
+pub(crate) fn small(label: impl Into<SharedString>) -> Div {
     div()
         .text_xs()
         .text_color(rgb(MUTED))
@@ -190,7 +218,7 @@ impl Desktop {
             .h_full()
             .bg(rgb(PAPER))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(LINE_COLOR))
             .px_3()
             .pt(px(16.))
             .pb(px(9.))
@@ -211,7 +239,7 @@ impl Desktop {
                     .gap(px(5.))
                     .bg(white())
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(LINE_COLOR))
                     .rounded(px(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -323,8 +351,13 @@ impl Desktop {
                 base.pl(px(if self.registry.flat { 8. } else { 30. }))
                     .when(active, |x| x.bg(rgb(TINT)))
                     .child(fill().truncate().child(title(v)))
-                    .when(v["running"] == true, |x| {
-                        x.child(div().size_2().rounded_full().bg(rgb(BLUE)))
+                    .map(|x| match self.waiting_for(&sid) {
+                        Some(label) => {
+                            x.child(small(label).text_color(rgb(ORANGE)).flex_shrink_0())
+                        }
+                        None => x.when(v["running"] == true, |x| {
+                            x.child(div().size_2().rounded_full().bg(rgb(BLUE)))
+                        }),
                     })
                     .when(active, |x| {
                         x.child(
@@ -354,7 +387,9 @@ impl Desktop {
             Panel::Detail => self
                 .detail
                 .as_ref()
-                .map(|d| d.title.clone())
+                .map(|d| &d.title)
+                .or(self.full.as_ref().map(|(title, _)| title))
+                .cloned()
                 .unwrap_or_default(),
             Panel::Models => "选择模型".into(),
             Panel::Permissions => "访问模式".into(),
@@ -388,7 +423,13 @@ impl Desktop {
             top = top
                 .child(
                     div()
-                        .text_size(px(21.))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(if self.panel == Panel::Detail {
+                            16.
+                        } else {
+                            21.
+                        }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
                 )
@@ -408,28 +449,10 @@ impl Desktop {
                     )
                 })
                 .child(fill())
-                .when(self.timeline.before.is_some(), |x| {
-                    x.child(
-                        button(
-                            "older",
-                            "clock",
-                            if self.loading_page {
-                                "加载中"
-                            } else {
-                                "更早消息"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.loading_page
-                                && let (Some(seq), Some(tx)) = (this.timeline.before, &this.jobs)
-                            {
-                                this.loading_page = true;
-                                let _ = tx.send(Job::Older(this.epoch, this.session.clone(), seq));
-                                cx.notify();
-                            }
-                        })),
-                    )
-                })
+                .when(
+                    self.timeline.before.is_some() && self.panel == Panel::Chat,
+                    |x| x.child(self.older_button(cx)),
+                )
                 .when(!home, |x| {
                     x.child(button("tail", "arrow-down", "").on_click(cx.listener(
                         |this, _, _, cx| {
@@ -451,9 +474,19 @@ impl Desktop {
                         },
                     )))
                 })
+                .when(!home, |x| {
+                    let shown = self.inspector && self.terminal;
+                    x.child(
+                        button("terminal", "square-terminal", "")
+                            .mark("terminal")
+                            .when(shown, |x| x.bg(rgb(TINT)))
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                    )
+                })
                 .child(button("inspector", "panel-right", "").on_click(cx.listener(
                     |this, _, w, cx| {
-                        this.inspector = !this.inspector;
+                        this.inspector = !this.inspector || this.terminal;
+                        this.terminal = false;
                         if this.inspector && w.viewport_size().width < px(860.) {
                             this.sidebar = false;
                         }
@@ -467,7 +500,7 @@ impl Desktop {
                     .pl(px(28.))
                     .gap(px(30.))
                     .border_b_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(LINE_COLOR))
                     .children(
                         [
                             ("chat", "对话", Panel::Chat),
@@ -490,6 +523,51 @@ impl Desktop {
             )
         })
     }
+    /// The terminals with a handle that sets their width.
+    fn terminal_dock(&self, w: &Window) -> Div {
+        let sidebar = if self.sidebar { 280. } else { 0. };
+        // Leave the conversation readable on a small window.
+        let room = f32::from(w.viewport_size().width) - sidebar - 360.;
+        let width = self.dock_width.clamp(280., room.max(280.));
+        div()
+            .flex()
+            .flex_shrink_0()
+            .w(px(width))
+            .h_full()
+            .child(
+                div()
+                    .id("dock-handle")
+                    .w(px(5.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .border_l_1()
+                    .border_color(rgb(LINE_COLOR))
+                    .hover(|x| x.bg(rgb(0xc9d8ff)))
+                    .on_drag(DockHandle, |_, _, _, cx| cx.new(|_| DockHandle)),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(self.shells.clone()))
+    }
+    pub(crate) fn older_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(
+            "older",
+            "clock",
+            if self.loading_page {
+                "加载中"
+            } else {
+                "更早消息"
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !this.loading_page
+                && let (Some(seq), Some(tx)) = (this.timeline.before, &this.jobs)
+            {
+                this.loading_page = true;
+                let _ = tx.send(Job::Older(this.epoch, this.session.clone(), seq));
+                cx.notify();
+            }
+        }))
+    }
     fn inspector(&self, cx: &mut Context<Self>) -> Div {
         let path = self
             .current()
@@ -500,7 +578,7 @@ impl Desktop {
             .w(px(240.))
             .h_full()
             .border_l_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(LINE_COLOR))
             .p_4()
             .gap_3()
             .child(
@@ -524,112 +602,22 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, w, cx| this.resync(w, cx))),
             )
     }
-    fn message(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(b) = &mut self.bench {
-            b.draws += 1;
-        }
-        let Some(Row {
-            role,
-            label,
-            body,
-            detail,
-        }) = self.timeline.rows.get(index)
-        else {
-            return div().into_any_element();
-        };
-        let heading = !label.is_empty();
-        let user = *role == Role::User;
-        let compact = matches!(role, Role::Tool | Role::Thinking | Role::Note);
-        let copy = button("copy", "copy", "")
-            .size(px(26.))
-            .opacity(0.6)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(this.timeline.copy_text(index)));
-            }));
-        let text = self.visible_text.get(index, body);
-        let mut item = col()
-            .w_full()
-            .max_w(px(680.))
-            .when(heading, |x| x.pt(px(if compact { 5. } else { 16. })));
-        if compact || *role == Role::Error {
-            item =
-                item.child(
-                    row()
-                        .rounded_md()
-                        .bg(rgb(if *role == Role::Error {
-                            0xffeeee
-                        } else {
-                            PAPER
-                        }))
-                        .px_2()
-                        .py_1()
-                        .child(icon("chevron-right").text_color(rgb(MUTED)))
-                        .child(small(label.clone()).max_w(px(190.)))
-                        .child(small(text).flex_1().min_w_0())
-                        .when(detail.is_some(), |x| {
-                            x.child(button("inspect", "maximize-2", "展开").on_click(
-                                cx.listener(move |this, _, _, cx| this.expand(index, cx)),
-                            ))
-                        })
-                        .child(copy),
-                );
-        } else {
-            item = item
-                .when(user, |x| x.items_end())
-                .when(heading && !user, |x| {
-                    x.child(
-                        row()
-                            .mb(px(12.))
-                            .pb(px(8.))
-                            .border_b_1()
-                            .border_color(rgb(LINE))
-                            .child(
-                                small(if index >= self.timeline.live_start() {
-                                    "生成中…"
-                                } else {
-                                    "已完成"
-                                })
-                                .text_size(px(14.)),
-                            )
-                            .child(icon("chevron-down").size(px(12.)).text_color(rgb(MUTED))),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .line_height(px(22.))
-                        .whitespace_normal()
-                        .when(user, |x| {
-                            x.bg(rgb(0xedf3fd))
-                                .px_4()
-                                .py(px(10.))
-                                .rounded(px(16.))
-                                .max_w(relative(0.92))
-                        })
-                        .child(text),
-                )
-                .when(heading, |x| x.child(row().mt(px(6.)).child(copy)));
-        }
-        div()
-            .id(("msg", index))
-            .flex()
-            .justify_center()
-            .w_full()
-            .px_5()
-            .child(item)
-            .into_any_element()
-    }
-    fn expand(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.renaming = false;
+    pub(crate) fn expand(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(r) = self.timeline.rows.get(index)
             && let Some(text) = &r.detail
         {
-            let detail = timeline::Detail::new(r.label.clone(), text.clone());
-            self.detail_list.reset(detail.ranges.len());
-            self.detail = Some(detail);
-            self.panel = Panel::Detail;
-            cx.notify();
+            self.open_detail(r.label.clone(), text.clone(), cx);
         }
+    }
+    /// Show a long text in pages.
+    pub(crate) fn open_detail(&mut self, title: String, text: Arc<str>, cx: &mut Context<Self>) {
+        let detail = timeline::Detail::new(title, text);
+        self.renaming = false;
+        self.detail_list.reset(detail.ranges.len());
+        self.detail = Some(detail);
+        self.full = None;
+        self.panel = Panel::Detail;
+        cx.notify();
     }
     fn detail_view(&self, d: &timeline::Detail, cx: &mut Context<Self>) -> Div {
         let text = d.text.clone();
@@ -698,7 +686,7 @@ impl Desktop {
                 .into()
         }
     }
-    fn composer(&self, cx: &mut Context<Self>) -> Div {
+    fn composer(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let home = self.session.is_empty();
         let folder = self
             .registry
@@ -780,120 +768,122 @@ impl Desktop {
                         )
                     })
                     .child(
-                        col()
-                            .bg(white())
-                            .rounded(px(24.))
-                            .border_1()
-                            .border_color(rgb(0xe5e6e8))
-                            .shadow(vec![BoxShadow {
-                                inset: false,
-                                color: rgba(0x0000000e).into(),
-                                offset: point(px(0.), px(2.)),
-                                blur_radius: px(12.),
-                                spread_radius: px(0.),
-                            }])
-                            .p_2()
-                            .when_some(self.attachments.get(&self.session), |x, path| {
-                                let name = path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned();
-                                x.child(
-                                    row()
-                                        .bg(rgb(PAPER))
-                                        .rounded_lg()
-                                        .pl_2()
-                                        .child(icon("paperclip"))
-                                        .child(fill().truncate().child(name))
-                                        .child(button("remove-file", "close", "").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if this.pending.is_none() {
-                                                    this.attachments.remove(&this.session);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )),
-                                )
-                            })
-                            .child(
-                                div().min_h(px(if home { 67. } else { 51. })).child(
-                                    Textarea::new(&self.composer)
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
-                            )
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .child(
-                                        button("plus", "plus", "")
-                                            .rounded_full()
-                                            .bg(rgb(0xf5f6f7))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.attach(cx)),
-                                            ),
-                                    )
-                                    .when(!permission.is_empty(), |x| {
-                                        x.child(
-                                            button(
-                                                "permission",
-                                                "shield",
-                                                permission_name(permission),
-                                            )
-                                            .text_size(px(13.))
-                                            .gap_1()
-                                            .child(arrow())
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.panel(Panel::Permissions, cx)
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .child(fill())
-                                    .when(self.queue > 0, |x| {
-                                        x.child(small(format!("排队 {}", self.queue)))
-                                    })
-                                    .child(
+                        self.slash_frame(w, cx).child(
+                            col()
+                                .bg(white())
+                                .rounded(px(24.))
+                                .border_1()
+                                .border_color(rgb(0xe5e6e8))
+                                .shadow(vec![BoxShadow {
+                                    inset: false,
+                                    color: rgba(0x0000000e).into(),
+                                    offset: point(px(0.), px(2.)),
+                                    blur_radius: px(12.),
+                                    spread_radius: px(0.),
+                                }])
+                                .p_2()
+                                .when_some(self.attachments.get(&self.session), |x, file| {
+                                    x.child(
                                         row()
-                                            .id("models")
-                                            .cursor_pointer()
-                                            .rounded_md()
-                                            .min_w_0()
-                                            .h_8()
-                                            .px_2()
-                                            .mr_2()
-                                            .hover(|x| x.bg(rgb(PAPER)))
-                                            .child(small(self.model_label()).text_size(px(13.)))
-                                            .child(arrow())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.panel(Panel::Models, cx)
-                                            })),
+                                            .bg(rgb(PAPER))
+                                            .rounded_lg()
+                                            .pl_2()
+                                            .child(self.attached(file, cx))
+                                            .child(fill().truncate().child(file.name()))
+                                            .child(button("remove-file", "close", "").on_click(
+                                                cx.listener(|this, _, w, cx| {
+                                                    if this.pending.is_none()
+                                                        && !this.slash.busy(&this.session)
+                                                    {
+                                                        let session = this.session.clone();
+                                                        this.detach(&session, w, cx);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )),
                                     )
-                                    .when(self.running, |x| {
-                                        x.child(
-                                            button("cancel", "square", "")
+                                })
+                                .child(
+                                    div().min_h(px(if home { 67. } else { 51. })).child(
+                                        Textarea::new(&self.composer)
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                                )
+                                .children(self.slash_hint(cx).map(|hint| hint.px_2().pb_1()))
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .child(
+                                            button("plus", "plus", "")
                                                 .rounded_full()
-                                                .bg(rgb(TINT))
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    this.call(
+                                                .bg(rgb(0xf5f6f7))
+                                                .on_click(
+                                                    cx.listener(|this, _, w, cx| {
+                                                        this.attach(w, cx)
+                                                    }),
+                                                ),
+                                        )
+                                        .when(!permission.is_empty(), |x| {
+                                            x.child(
+                                                button(
+                                                    "permission",
+                                                    "shield",
+                                                    permission_name(permission),
+                                                )
+                                                .text_size(px(13.))
+                                                .gap_1()
+                                                .child(arrow())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.panel(Panel::Permissions, cx)
+                                                })),
+                                            )
+                                        })
+                                        .children(self.plan_chip(cx))
+                                        .child(fill())
+                                        .when(self.queue > 0, |x| {
+                                            x.child(small(format!("排队 {}", self.queue)))
+                                        })
+                                        .child(
+                                            row()
+                                                .id("models")
+                                                .cursor_pointer()
+                                                .rounded_md()
+                                                .min_w_0()
+                                                .h_8()
+                                                .px_2()
+                                                .mr_2()
+                                                .hover(|x| x.bg(rgb(PAPER)))
+                                                .child(small(self.model_label()).text_size(px(13.)))
+                                                .child(arrow())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.panel(Panel::Models, cx)
+                                                })),
+                                        )
+                                        .when(self.running, |x| {
+                                            x.child(
+                                                button("cancel", "square", "")
+                                                    .rounded_full()
+                                                    .bg(rgb(TINT))
+                                                    .on_click(cx.listener(|this, _, _, _| {
+                                                        this.call(
                                                 "session/cancel",
                                                 json!({"request":{"sessionId":this.session}}),
                                             );
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        primary("send", "send", "")
-                                            .rounded_full()
-                                            .size(px(32.))
-                                            .when(disabled, |x| x.bg(rgb(0xb1c9fb)))
-                                            .on_click(
-                                                cx.listener(|this, _, w, cx| this.send(w, cx)),
-                                            ),
-                                    ),
-                            ),
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            primary("send", "send", "")
+                                                .rounded_full()
+                                                .size(px(32.))
+                                                .when(disabled, |x| x.bg(rgb(0xb1c9fb)))
+                                                .on_click(
+                                                    cx.listener(|this, _, w, cx| this.send(w, cx)),
+                                                ),
+                                        ),
+                                ),
+                        ),
                     ),
             )
     }
@@ -919,44 +909,6 @@ impl Desktop {
                         }
                     })),
             )
-    }
-    fn trace(&self, cx: &mut Context<Self>) -> Div {
-        col().flex_1().min_h_0().px_6().child(
-            uniform_list(
-                "trace-list",
-                self.timeline.rows.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .filter_map(|i| {
-                            let v = this.timeline.rows.get(i)?;
-                            Some(
-                                row()
-                                    .id(("trace", i))
-                                    .h(px(38.))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|x| x.bg(rgb(PAPER)))
-                                    .child(small(format!("{:04}", i + 1)))
-                                    .child(div().truncate().max_w(px(180.)).child(v.label.clone()))
-                                    .child(
-                                        small(v.body.lines().next().unwrap_or("").to_owned())
-                                            .flex_1()
-                                            .min_w_0(),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.panel(Panel::Chat, cx);
-                                        this.wheel.clear();
-                                        this.list.pause_following_tail();
-                                        this.list.scroll_to_reveal_item(i);
-                                    })),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .flex_1()
-            .min_h_0(),
-        )
     }
     fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
         let (label, sections) = match self.panel {
@@ -1085,7 +1037,14 @@ impl Desktop {
             .items_center()
             .child(card)
     }
-    fn inventory(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn inventory(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(form) = self.form.as_ref().filter(|_| self.panel == Panel::Settings) {
+            return col()
+                .flex_1()
+                .min_h_0()
+                .px_4()
+                .child(self.form_view(form, cx));
+        }
         let (name, count) = match self.panel {
             Panel::Models => ("models-list", self.models.len()),
             Panel::Modes => ("modes-list", self.modes.len()),
@@ -1102,7 +1061,7 @@ impl Desktop {
             Panel::Permissions => "决定 Agent 可以执行哪些操作",
             Panel::Workspaces => "为新会话选择工作区",
             Panel::Plugins => "安装、启用和配置插件",
-            _ => "配置与当前 Harness 共享",
+            _ => "配置与当前 Harness 共享。名称带「界面」的插件只影响网页",
         };
         let mut body = col()
             .flex_1()
@@ -1117,7 +1076,7 @@ impl Desktop {
                     .child(
                         button("reload", "refresh", "刷新")
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(LINE_COLOR))
                             .on_click(cx.listener(|this, _, _, cx| this.panel(this.panel, cx))),
                     )
                     .child(
@@ -1152,7 +1111,7 @@ impl Desktop {
                     .p_3()
                     .rounded_xl()
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(LINE_COLOR))
                     .child(row().child("DeepSeek API Key").child(small(key_hint)))
                     .child(
                         row()
@@ -1223,7 +1182,7 @@ impl Desktop {
             .h(px(54.))
             .px_3()
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(LINE_COLOR))
             .text_sm();
         if self.panel == Panel::Tasks {
             let task = &self.tasks[i];
@@ -1331,23 +1290,30 @@ impl Desktop {
                 .when(selected, |x| x.child(icon("check").text_color(rgb(BLUE))))
                 .on_click(pick);
         }
-        let (v, key, sub) = if self.panel == Panel::Plugins {
-            let v = &self.plugins[i];
+        let settings = self.panel == Panel::Settings;
+        let (v, key, label, sub) = if settings {
+            let v = &self.settings[i];
+            let ns = s(&v["ns"]);
+            let (label, sub) = form::describe(&self.plugins, ns);
             (
                 v,
-                s(&v["entryId"]),
+                ns,
+                label,
+                if sub.is_empty() { ns.to_owned() } else { sub },
+            )
+        } else {
+            let v = &self.plugins[i];
+            let id = s(&v["entryId"]);
+            (
+                v,
+                id,
+                localized(&v["title"]).unwrap_or(id).to_owned(),
                 localized(&v["description"])
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{}   {}", s(&v["moduleName"]), s(&v["phase"]))),
             )
-        } else {
-            let v = &self.settings[i];
-            (
-                v,
-                s(&v["ns"]),
-                format!("{}   ·   rev {}", s(&v["applies"]), v["revision"]),
-            )
         };
+        let page = key.to_owned();
         let mut item = item
             .when(self.panel == Panel::Plugins, |x| {
                 x.h(px(68.)).border_b_0().px_0().gap_3().child(
@@ -1356,7 +1322,7 @@ impl Desktop {
                         .justify_center()
                         .rounded_xl()
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(LINE_COLOR))
                         .child(icon("plugin-pinwheel").text_color(rgb(BLUE)).size(px(24.))),
                 )
             })
@@ -1365,13 +1331,16 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .child(localized(&v["title"]).unwrap_or(key).to_owned()),
-                    )
+                    .child(div().truncate().child(label))
                     .child(small(sub)),
-            );
+            )
+            .when(settings, |x| {
+                x.mark(format!("setting-{page}"))
+                    .cursor_pointer()
+                    .hover(|x| x.bg(rgb(PAPER)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.open_form(&page, w, cx)))
+                    .children(self.unsaved(key))
+            });
         if let Some(enabled) = v["enabled"].as_bool() {
             item = item.child(
                 small(if enabled { "已启用" } else { "已禁用" }).text_color(rgb(if enabled {
@@ -1394,21 +1363,31 @@ impl Desktop {
                         .h(px(20.))
                         .p(px(2.))
                         .rounded_full()
-                        .bg(rgb(if enabled { BLUE } else { LINE }))
+                        .bg(rgb(if enabled { BLUE } else { LINE_COLOR }))
                         .when(enabled, |x| x.justify_end())
                         .child(div().size(px(16.)).bg(white()).rounded_full())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.confirm = Some(change.clone());
                             cx.notify()
                         })),
                 );
             }
         }
-        item
+        item.when(settings, |x| {
+            x.child(icon("chevron-right").size(px(14.)).text_color(rgb(MUTED)))
+        })
+    }
+}
+struct DockHandle;
+impl Render for DockHandle {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
     }
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.trim_pictures(w, cx);
         let chat = self.panel == Panel::Chat || self.panel.dialog();
         if self.panel != Panel::Chat || cx.reduce_motion() {
             self.wheel.clear();
@@ -1420,17 +1399,27 @@ impl Render for Desktop {
             }
         }
         let wide = !self.sidebar || w.viewport_size().width >= px(860.);
-        let approval = self
-            .approvals
-            .items
-            .iter()
-            .position(|v| v["agentId"] == self.session);
+        let dock = self.inspector && wide && matches!(self.panel, Panel::Chat | Panel::Trace);
+        self.terminal_seen(dock && self.terminal, cx);
+        let decision = if chat && !self.session.is_empty() {
+            self.decision(cx)
+        } else {
+            None
+        };
         row()
             .size_full()
             .gap_0()
+            .on_action(cx.listener(|this, _: &shells::Toggle, w, cx| this.toggle_terminal(w, cx)))
             .bg(white())
             .text_color(rgb(INK))
             .text_size(px(14.))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DockHandle>, w, cx| {
+                    let right = w.viewport_size().width - event.event.position.x;
+                    this.dock_width = f32::from(right).max(280.);
+                    cx.notify();
+                }),
+            )
             .when(self.sidebar, |x| x.child(self.sidebar(cx)))
             .child(
                 col()
@@ -1518,12 +1507,48 @@ impl Render for Desktop {
                                 ))),
                         )
                     })
-                    .when(matches!(self.panel, Panel::Plugins | Panel::Tasks), |x| {
-                        x.child(self.inventory(cx))
+                    .when(self.panel == Panel::Plugins, |x| {
+                        x.child(self.plugins_screen(cx))
                     })
+                    .when(self.panel == Panel::Tasks, |x| x.child(self.inventory(cx)))
                     .when_some(self.detail.as_ref(), |x, d| {
                         x.child(self.detail_view(d, cx))
                     })
+                    .when_some(
+                        self.full.clone().filter(|_| self.panel == Panel::Detail),
+                        |x, (_, sheet)| {
+                            let copy = sheet.copy.clone();
+                            x.child(
+                                col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px(px(48.))
+                                    .pb_5()
+                                    .gap_2()
+                                    .child(
+                                        row()
+                                            .child(small(format!("{} 行", sheet.lines.len())))
+                                            .child(fill())
+                                            .child(
+                                                button("full-copy", "copy", "复制全部").on_click(
+                                                    move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy.to_string(),
+                                                            ),
+                                                        )
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        self.sheet_view("full-lines", &sheet, &self.full_scroll)
+                                            .flex_1()
+                                            .min_h_0(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(self.panel == Panel::More, |x| x.child(self.more(cx)))
                     .when(self.panel == Panel::Trace, |x| x.child(self.trace(cx)))
                     .when(chat && self.session.is_empty(), |x| {
@@ -1533,7 +1558,7 @@ impl Render for Desktop {
                                 .min_h_0()
                                 .justify_center()
                                 .pb(px(46.))
-                                .child(self.composer(cx))
+                                .child(self.composer(w, cx))
                                 .when(self.client.is_empty() && self.error.is_empty(), |x| {
                                     x.child(small("正在启动 Harness…").mt_4().text_center())
                                 }),
@@ -1584,76 +1609,22 @@ impl Render for Desktop {
                                     ))),
                             )
                         })
-                        .when_some(approval, |x, i| {
-                            let v = &self.approvals.items[i];
-                            let submitting = self.approvals.sending(s(&v["eventId"]));
-                            let req = &v["request"];
-                            x.child(
-                                col()
-                                    .mx_6()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(rgb(0xfff6e0))
-                                    .gap_2()
-                                    .child(format!("需要授权  ·  {}", s(&req["toolName"])))
-                                    .child(
-                                        div().text_sm().child(
-                                            localized(&req["displayReason"])
-                                                .unwrap_or_else(|| s(&req["reason"]))
-                                                .to_owned(),
-                                        ),
-                                    )
-                                    .child(
-                                        row().children(
-                                            [
-                                                ("deny", "拒绝", "rejected"),
-                                                ("allow", "仅允许一次", "allowed-once"),
-                                            ]
-                                            .map(
-                                                |(id, label, decision)| {
-                                                    let event_id = v["eventId"].clone();
-                                                    button(
-                                                        id,
-                                                        "shield",
-                                                        if submitting {
-                                                            "提交中…"
-                                                        } else {
-                                                            label
-                                                        },
-                                                    )
-                                                    .when(!submitting, |btn| {
-                                                        btn.on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some(a) = this
-                                                                    .approvals
-                                                                    .items
-                                                                    .iter()
-                                                                    .find(|a| {
-                                                                        a["eventId"] == event_id
-                                                                            && a["agentId"]
-                                                                                == this.session
-                                                                    })
-                                                                    .cloned()
-                                                                {
-                                                                    this.answer(&a, Some(decision));
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                    })
-                                                },
-                                            ),
-                                        ),
-                                    ),
-                            )
+                        .children(self.folded_asks(cx))
+                        .map(|x| match decision {
+                            Some(card) => x.child(card),
+                            None => x.child(self.composer(w, cx)),
                         })
-                        .child(self.composer(cx))
                     }),
             )
-            .when(self.inspector && wide && self.panel == Panel::Chat, |x| {
-                x.child(self.inspector(cx))
+            .when(dock, |x| {
+                if self.terminal {
+                    x.child(self.terminal_dock(w))
+                } else {
+                    x.child(self.inspector(cx))
+                }
             })
             .when(self.panel.dialog(), |x| x.child(self.settings_dialog(cx)))
+            .children(self.viewer(w, cx))
     }
 }
 

@@ -1,10 +1,30 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod ask;
+mod bundles;
+mod calls;
+mod cards;
+mod chat;
+mod decisions;
 mod delivery;
+mod form;
 mod harness;
+mod highlight;
+mod ledger;
+mod markdown;
 mod perf;
+mod pictures;
+#[cfg(test)]
+mod screens;
 mod scroll;
+mod sheet;
+mod shells;
+mod slash;
+mod terminal;
 mod timeline;
+mod trace;
 mod view;
+#[cfg(test)]
+mod window_test;
 mod workspace;
 
 use gpui::{prelude::*, *};
@@ -14,7 +34,11 @@ use gpui_component::{
 };
 use harness::{Host, Job, Update};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 use timeline::{Timeline, s};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +81,24 @@ impl Change {
 struct Desktop {
     detail: Option<timeline::Detail>,
     detail_list: ListState,
+    full: Option<(String, Arc<sheet::Sheet>)>,
+    full_scroll: UniformListScrollHandle,
+    opened: HashMap<Arc<str>, chat::Opened>,
+    pictures: pictures::Store,
+    ledger: ledger::Ledger,
+    form: Option<form::Form>,
+    /// Settings pages that were left with unsaved edits.
+    shelf: HashMap<String, form::Form>,
+    bundles: bundles::Bundles,
+    shells: Entity<shells::Shells>,
+    /// Shows the terminals instead of the session facts.
+    terminal: bool,
+    dock_width: f32,
+    desk: decisions::Desk,
+    ask_input: Entity<TextareaState>,
+    decision_focus: FocusHandle,
+    overlay_focus: FocusHandle,
+    trace_focus: FocusHandle,
     confirm: Option<Change>,
     jobs: Option<mpsc::Sender<Job>>,
     url: String,
@@ -93,8 +135,16 @@ struct Desktop {
     title_input: Entity<InputState>,
     renaming: bool,
     composer: Entity<TextareaState>,
+    slash: slash::Slash,
+    cards: cards::Cards,
+    /// The session plans, or will from the next step on.
+    planning: bool,
+    /// The last frame showed the terminal panel.
+    terminal_seen: bool,
+    /// The record that each plugin state of this session is from.
+    projections: HashMap<&'static str, u64>,
     drafts: HashMap<String, String>,
-    attachments: HashMap<String, std::path::PathBuf>,
+    attachments: HashMap<String, pictures::Attached>,
     pending: Option<String>,
     loaded: bool,
     loading_page: bool,
@@ -123,7 +173,7 @@ fn route(v: &Value) -> String {
 }
 
 impl Desktop {
-    fn new(host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(host: Host, args: &[String], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述你想要构建的内容")
@@ -144,6 +194,7 @@ impl Desktop {
         .detach();
         cx.subscribe_in(&composer, window, |this, _, e: &InputEvent, w, cx| {
             if matches!(e, InputEvent::Change) {
+                this.slash_typed(cx);
                 cx.notify();
             }
             if let InputEvent::PressEnter { shift: false, .. } = e {
@@ -158,7 +209,73 @@ impl Desktop {
             }
         })
         .detach();
+        let trace_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索轨迹")
+                .clean_on_escape()
+        });
+        cx.subscribe(&trace_query, |this, query, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.ledger.filter.query = query.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        let ask_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入你的答案")
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(
+            &ask_input,
+            window,
+            |this, _, e: &InputEvent, w, cx| match e {
+                InputEvent::Change => this.ask_typed(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.ask_enter(w, cx),
+                _ => (),
+            },
+        )
+        .detach();
+        let plugin_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索插件")
+                .clean_on_escape()
+        });
+        cx.subscribe(&plugin_query, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let spec =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 dsh-plugin-whale-pet"));
+        cx.subscribe(&spec, |this, _, e: &InputEvent, cx| match e {
+            InputEvent::Change => {
+                this.bundles.spec_changed();
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.inspect_spec(cx),
+            _ => (),
+        })
+        .detach();
         let mut app = Self {
+            form: None,
+            shelf: HashMap::new(),
+            bundles: bundles::Bundles::new(plugin_query, spec),
+            shells: cx.new(|cx| shells::Shells::new(window, cx)),
+            terminal: false,
+            dock_width: 520.,
+            desk: Default::default(),
+            ask_input,
+            decision_focus: cx.focus_handle(),
+            full: None,
+            full_scroll: UniformListScrollHandle::new(),
+            opened: HashMap::new(),
+            pictures: Default::default(),
+            ledger: ledger::Ledger::new(trace_query),
+            overlay_focus: cx.focus_handle(),
+            trace_focus: cx.focus_handle(),
             detail: None,
             detail_list: ListState::new(0, ListAlignment::Top, px(100.)),
             jobs: None,
@@ -201,6 +318,11 @@ impl Desktop {
             title_input,
             renaming: false,
             composer,
+            slash: Default::default(),
+            cards: Default::default(),
+            planning: false,
+            terminal_seen: false,
+            projections: HashMap::new(),
             drafts: HashMap::new(),
             attachments: HashMap::new(),
             pending: None,
@@ -222,7 +344,7 @@ impl Desktop {
             bench: None,
             demo: false,
         };
-        if perf::setup(&mut app, window, cx) {
+        if perf::setup(&mut app, args, window, cx) {
             return app;
         }
         app.connect(window, cx);
@@ -286,14 +408,21 @@ impl Desktop {
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
+        self.asks_disconnected();
         self.reconnect = true;
         self.workspace_ready = false;
         self.loaded = false;
         self.loading_page = false;
+        self.pictures.disconnected();
+        self.bundles.disconnected();
+        let forms = self.form.iter_mut().chain(self.shelf.values_mut());
+        forms.for_each(form::Form::disconnected);
         self.running = false;
         self.queue = 0;
         self.option_pending = None;
-        self.error = if self.pending.take().is_some() {
+        self.cards.disconnected();
+        let unknown = self.slash.disconnected(&self.session);
+        self.error = if self.pending.take().is_some() || unknown {
             format!("{reason} · 提交结果未知，已保留草稿，请确认会话记录后重试")
         } else {
             reason
@@ -325,6 +454,7 @@ impl Desktop {
             || self.pending.is_some()
             || self.option_pending.is_some()
             || !self.failed_options.is_empty()
+            || self.slash.busy(&self.session)
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
@@ -343,8 +473,8 @@ impl Desktop {
         let query = self.search.read(cx).value().to_lowercase();
         self.filtered = self.registry.entries(&self.sessions, &query);
     }
-    fn attach(&self, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.demo {
+    fn attach(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.slash.routing() || self.demo {
             return;
         }
         let path = cx.prompt_for_paths(PathPromptOptions {
@@ -354,19 +484,32 @@ impl Desktop {
             prompt: Some("添加附件 · 最多 16 MiB".into()),
         });
         let epoch = self.epoch;
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(w, async move |view, cx| {
             if let Ok(Ok(Some(paths))) = path.await
-                && let Some(file) = paths.into_iter().next()
+                && let Some(path) = paths.into_iter().next()
             {
-                let _ = view.update(cx, |this, cx| {
-                    if this.epoch == epoch && this.pending.is_none() {
-                        this.attachments.insert(this.session.clone(), file);
-                        cx.notify();
+                let file = cx
+                    .background_spawn(async move { pictures::Attached::read(path) })
+                    .await;
+                let _ = view.update_in(cx, |this, w, cx| {
+                    if this.epoch == epoch {
+                        this.add_file(file, w, cx);
                     }
                 });
             }
         })
         .detach();
+    }
+    /// Take a file along with the next message. What was sent just now must
+    /// not change any more.
+    fn add_file(&mut self, file: pictures::Attached, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.slash.routing() {
+            self.error = format!("正在发送上一条内容，没有添加「{}」", file.name());
+        } else {
+            self.detach(&self.session.clone(), w, cx);
+            self.attachments.insert(self.session.clone(), file);
+        }
+        cx.notify();
     }
     fn pick_folder(&self, cx: &mut Context<Self>) {
         let path = cx.prompt_for_paths(PathPromptOptions {
@@ -406,14 +549,22 @@ impl Desktop {
     fn panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.renaming = false;
         self.detail = None;
+        self.full = None;
         self.confirm = None;
+        self.close_form();
         self.panel = panel;
         match panel {
             Panel::Tasks => self.call("schedule/list", json!({"request":{}})),
             Panel::Modes => self.call("agentPresets/list", json!({})),
             Panel::Permissions => self.call("permissionPresets/catalog", json!({})),
-            Panel::Plugins => self.call("pluginManager/listPlugins", json!({})),
-            Panel::Settings => self.call("settings/describe", json!({})),
+            Panel::Plugins => {
+                self.bundles.open = None;
+                self.load_bundles();
+            }
+            Panel::Settings => {
+                self.call("settings/describe", json!({}));
+                self.call("pluginManager/listPlugins", json!({}));
+            }
             Panel::Models => {
                 self.call("models/catalog", json!({}));
                 self.call("credentials/describe", json!({"refs":["DEEPSEEK_API_KEY"]}));
@@ -438,6 +589,8 @@ impl Desktop {
             self.session.clone(),
             self.composer.read(cx).value().to_string(),
         );
+        self.cards.switch(&self.session, &id);
+        self.desk.leave();
         self.session = id;
         self.selected_row = self
             .sessions
@@ -460,6 +613,9 @@ impl Desktop {
         self.failed_options.clear();
         self.error.clear();
         self.timeline = Timeline::default();
+        self.opened.clear();
+        self.ledger.reset();
+        self.full = None;
         self.wheel.clear();
         self.visible_text = Default::default();
         self.list.reset(0);
@@ -472,7 +628,12 @@ impl Desktop {
         self.new_model = None;
         self.permission.clear();
         self.mode.clear();
-        self.inspector = false;
+        self.slash.reset();
+        self.planning = false;
+        self.projections.clear();
+        self.inspector &= self.terminal && !self.session.is_empty();
+        self.sync_shells(cx);
+        self.sync_ask(w, cx);
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Job::Follow(self.epoch, self.session.clone()));
         }
@@ -496,7 +657,7 @@ impl Desktop {
         }
         cx.notify();
     }
-    fn send(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.blocked() || self.panel != Panel::Chat {
             return;
         }
@@ -532,12 +693,15 @@ impl Desktop {
                 self.offline("无法创建会话".into());
             }
         } else {
-            self.prompt(text);
+            self.submit(text, w, cx);
         }
         cx.notify();
     }
     fn prompt(&mut self, text: String) {
-        let file = self.attachments.get(&self.session).cloned();
+        let file = self
+            .attachments
+            .get(&self.session)
+            .map(|file| file.path.clone());
         let request_id = self.outbox.request(&self.session, &text, file.as_deref());
         if !self.jobs.as_ref().is_some_and(|tx| {
             tx.send(Job::Prompt(
@@ -585,11 +749,17 @@ impl Desktop {
                 {
                     self.select(id, w, cx);
                 }
+                let page = self.form.as_ref().map(|form| (self.panel, form.ns.clone()));
                 if !first && !self.session.is_empty() {
                     self.select(self.session.clone(), w, cx);
                 } else if !first && self.panel != Panel::Chat {
                     self.panel(self.panel, cx);
                 }
+                if let Some((panel, ns)) = page {
+                    self.panel(panel, cx);
+                    self.open_form(&ns, w, cx);
+                }
+                self.pictures_connected();
                 self.refresh();
                 self.call("models/catalog", json!({}));
                 self.call("agentPresets/list", json!({}));
@@ -614,9 +784,10 @@ impl Desktop {
                 if client != self.client {
                     return false;
                 }
-                if self.approvals.finish(&event, result.is_ok())
-                    && let Err(e) = result
-                {
+                let error = result.err().map(|e| e.to_string());
+                if !self.approvals.finish(&event, error.is_none()) {
+                    self.ask_answered(&event, error, w, cx);
+                } else if let Some(e) = error {
                     self.error = format!("授权提交失败，请重试 · {e}");
                 }
             }
@@ -664,6 +835,16 @@ impl Desktop {
                         }
                     }
                     event => {
+                        if matches!(
+                            event,
+                            "commands/change" | "agent-preset/selected" | "plugin-manager/changed"
+                        ) {
+                            self.commands_changed(cx);
+                        }
+                        if event == "plugin-manager/changed" {
+                            self.plugins_changed(cx);
+                            self.read_projections();
+                        }
                         for &method in delivery::refresh_for(event) {
                             match method {
                                 "session/list" => self.refresh(),
@@ -673,10 +854,11 @@ impl Desktop {
                                 "schedule/list" if self.panel == Panel::Tasks => {
                                     self.call(method, json!({"request":{}}))
                                 }
-                                "settings/describe" if self.panel == Panel::Settings => {
-                                    self.call(method, json!({}))
-                                }
-                                "pluginManager/listPlugins" if self.panel == Panel::Plugins => {
+                                "settings/describe"
+                                | "pluginManager/listPlugins"
+                                | "pluginManager/listBundles"
+                                    if matches!(self.panel, Panel::Settings | Panel::Plugins) =>
+                                {
                                     self.call(method, json!({}))
                                 }
                                 "models/catalog" | "permissionPresets/catalog" => {
@@ -688,11 +870,23 @@ impl Desktop {
                         return false;
                     }
                 },
-                "ready" => self.client = s(&v["clientId"]).into(),
+                "ready" => {
+                    self.client = s(&v["clientId"]).into();
+                    self.sync_shells(cx);
+                }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
+                "waterfall" if v["event"] == "user-questions/request" => {
+                    match ask::Ask::request(&v) {
+                        Some(ask) => self.add_ask(ask, w, cx),
+                        None => self.answer(&v, None),
+                    }
+                }
                 "waterfall" => self.answer(&v, None),
                 "cancel" => {
-                    self.approvals.finish(s(&v["eventId"]), true);
+                    let event = s(&v["eventId"]);
+                    if !self.approvals.finish(event, true) {
+                        self.close_ask(event, false, w, cx);
+                    }
                 }
                 _ => (),
             },
@@ -704,9 +898,25 @@ impl Desktop {
                             | "session/cancel"
                             | "permissionPresets/set"
                             | "agentPresets/select"
+                            | "commands/list"
+                            | "skills/list"
                     )
                 {
                     return false;
+                }
+                if method == "commands/list" {
+                    self.commands_loaded(result, w, cx);
+                    return true;
+                }
+                if method == "skills/list" {
+                    self.skills_loaded(result);
+                    return true;
+                }
+                if method.starts_with("pluginManager/") {
+                    let result = result.as_ref().map(Value::clone).map_err(|e| e.to_string());
+                    if self.bundle_reply("", method, &result, cx) {
+                        return true;
+                    }
                 }
                 if harness::setting(method) {
                     self.option_pending = None;
@@ -809,12 +1019,12 @@ impl Desktop {
                         self.composer
                             .update(cx, |input, cx| input.set_value(draft, w, cx));
                         if let Some(text) = text {
-                            self.prompt(text);
+                            self.submit(text, w, cx);
                         }
                     }
                     "session/prompt" => {
                         self.outbox.complete(&self.session);
-                        self.attachments.remove(&self.session);
+                        self.detach(&self.session.clone(), w, cx);
                         if let Some(submitted) = self.pending.take()
                             && self.composer.read(cx).value().as_ref() == submitted
                         {
@@ -846,7 +1056,8 @@ impl Desktop {
                         self.plugins = data.as_array().cloned().unwrap_or_default()
                     }
                     "settings/describe" => {
-                        self.settings = data["namespaces"].as_array().cloned().unwrap_or_default()
+                        self.settings = data["namespaces"].as_array().cloned().unwrap_or_default();
+                        self.form_refreshed(w, cx);
                     }
                     _ => (),
                 }
@@ -857,29 +1068,41 @@ impl Desktop {
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
                 self.timeline = timeline;
+                self.ledger.stale();
                 self.dirty_tail = None;
                 self.wheel.clear();
                 self.visible_text = Default::default();
                 self.list.reset(self.timeline.rows.len());
                 self.list.set_follow_mode(FollowMode::Tail);
+                let seq = model["asOf"].as_u64().unwrap_or_default();
+                self.projected(seq, &model, w, cx);
             }
             Update::Older(n, page) if n == self.epoch => {
                 self.flush_tail();
                 self.loading_page = false;
                 match page {
                     Ok(p) => {
-                        let count = p.rows.len();
                         self.wheel.clear();
-                        self.timeline.prepend(p);
+                        let change = self.timeline.prepend(p);
                         self.list.pause_following_tail();
-                        self.list.splice(0..0, count);
+                        for index in change.removed {
+                            self.list.splice(index..index + 1, 0);
+                        }
+                        self.list.splice(0..0, change.added);
                     }
                     Err(e) => self.error = e.to_string(),
                 }
             }
             Update::State(n, v) if n == self.epoch => {
                 let running = v["running"] == true;
-                let queue = v["queue"].as_array().map_or(0, Vec::len);
+                // Notices for the model also wait there.
+                let message = |item: &&Value| item["placement"] != "context";
+                let queue = v["queue"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(message)
+                    .count();
                 if (running, queue) == (self.running, self.queue) {
                     return false;
                 }
@@ -887,15 +1110,17 @@ impl Desktop {
                 self.queue = queue;
             }
             Update::Delta(n, f) if n == self.epoch => {
-                let start = match s(&f["type"]) {
-                    "chunk" => self.timeline.delta(&f["chunk"]),
-                    "start" | "end" => self.timeline.finish(),
-                    _ => None,
-                };
-                let Some(start) = start else { return false };
-                self.invalidate_tail(start);
+                match s(&f["type"]) {
+                    // Laid out once per batch in flush_tail().
+                    "chunk" => return self.timeline.delta(&f["chunk"]),
+                    "start" | "end" => match self.timeline.finish() {
+                        Some(start) => self.invalidate_tail(start),
+                        None => return false,
+                    },
+                    _ => return false,
+                }
             }
-            Update::Event(n, seq, kind, rows, meta) if n == self.epoch => {
+            Update::Event(n, seq, kind, batch, meta) if n == self.epoch => {
                 if self.timeline.last.is_some_and(|last| seq <= last) {
                     return false;
                 }
@@ -919,20 +1144,118 @@ impl Desktop {
                     }
                     _ => false,
                 };
-                let start = self.timeline.live_start();
-                let removed = matches!(
+                if matches!(
                     kind.as_str(),
                     "assistant/message" | "assistant/attempt" | "turn/end"
-                ) && self.timeline.finish().is_some();
-                if !removed && rows.is_empty() {
-                    return metadata_changed;
+                ) && !batch.replacement
+                    && let Some(start) = self.timeline.finish()
+                {
+                    self.invalidate_tail(start);
                 }
-                self.timeline.commit(rows);
-                self.invalidate_tail(start);
+                if let Some(start) = self.timeline.commit(batch) {
+                    self.invalidate_tail(start);
+                } else if !metadata_changed && self.dirty_tail.is_none() {
+                    return self.panel == Panel::Trace;
+                }
             }
+            Update::Projections(n, seq, values) if n == self.epoch => {
+                self.projected(seq, &values, w, cx);
+            }
+            Update::Watched(key, Some(value)) => self.ask_frame(&key, &value),
+            Update::Watched(key, None) => self.ask_unwatched(&key, cx),
+            Update::Long(subject, method, result) => match method {
+                "commands/execute" => self.command_done(&subject, result, w, cx),
+                "session.export" => self.archive_saved(result),
+                "session/projections" if subject == self.session => {
+                    if let Ok(values) = result {
+                        let seq = values["asOf"].as_u64().unwrap_or_default();
+                        self.projected(seq, &values, w, cx);
+                    }
+                }
+                "settings/mutate" => self.form_saved(&subject, result, w, cx),
+                "userQuestions/answer" => self.late_answered(&subject, result, w, cx),
+                "userQuestions/holdTimeout" => self.hold_replied(&subject, result),
+                _ if method.starts_with("pluginManager/") => {
+                    let result = result.map_err(|e| e.to_string());
+                    self.bundle_reply(&subject, method, &result, cx);
+                }
+                _ => self.card_reply(&subject, method, result, cx),
+            },
+            Update::Picture(id, result) => self.picture_loaded(id, result),
             _ => return false,
         }
         true
+    }
+    /// Session state that plugins publish beside the conversation.
+    /// `seq` is the record that the values belong to. The snapshot and later
+    /// changes come from two streams, so that an older value can arrive last.
+    fn projected(&mut self, seq: u64, values: &Value, w: &mut Window, cx: &mut Context<Self>) {
+        for key in harness::PROJECTIONS {
+            // A missing key has not changed. Null means the plugin is gone.
+            let Some(value) = values.get(key) else {
+                continue;
+            };
+            let known = self.projections.entry(key).or_default();
+            if seq < *known {
+                continue;
+            }
+            *known = seq;
+            match key {
+                "userQuestions" => self.continued_questions(value, w, cx),
+                "actionCards" => self.cards_changed(value),
+                // A pending change takes effect with the next step.
+                _ => self.planning = (value["active"] == true) != (value["pending"] == true),
+            }
+        }
+    }
+    /// The Harness does not say when a plugin takes its state away.
+    fn read_projections(&self) {
+        if !self.session.is_empty() {
+            let args = json!({"request":{"sessionId":self.session}});
+            self.start(self.session.clone(), "session/projections", args, None);
+        }
+    }
+    /// Told by each frame, which alone knows what fits into the window.
+    fn terminal_seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        if self.terminal_seen != seen {
+            self.terminal_seen = seen;
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| this.sync_shells(cx));
+            });
+        }
+    }
+    /// Connect the terminal panel only while it is on screen.
+    fn sync_shells(&mut self, cx: &mut Context<Self>) {
+        let open = self.terminal_seen && !self.client.is_empty();
+        let (url, session) = if open {
+            (self.url.clone(), self.session.clone())
+        } else {
+            Default::default()
+        };
+        self.shells
+            .update(cx, |shells, cx| shells.follow(&url, &session, cx));
+    }
+    fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The panel stands beside a conversation.
+        if self.session.is_empty() || self.demo || !matches!(self.panel, Panel::Chat | Panel::Trace)
+        {
+            return;
+        }
+        let show = !(self.inspector && self.terminal);
+        self.inspector = show;
+        self.terminal = show;
+        if show && w.viewport_size().width < px(1000.) {
+            self.sidebar = false;
+        }
+        self.shells.update(cx, |shells, _| shells.wanted = show);
+        if show {
+            let focus = self.shells.read(cx).focus.clone();
+            w.focus(&focus, cx);
+        } else {
+            self.composer.update(cx, |input, cx| input.focus(w, cx));
+        }
+        cx.notify();
     }
     fn resync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.reconnect {
@@ -950,6 +1273,9 @@ impl Desktop {
     }
     // Each stream batch invalidates just one suffix of the measured list.
     fn flush_tail(&mut self) {
+        if let Some(start) = self.timeline.settle() {
+            self.invalidate_tail(start);
+        }
         if let Some(start) = self.dirty_tail.take() {
             let end = self.list.item_count();
             let start = start.min(end);
@@ -961,10 +1287,12 @@ impl Desktop {
 fn main() {
     let host = Host::default();
     let owned = host.clone();
+    highlight::warm_up();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            shells::bind_keys(cx);
             Theme::change(ThemeMode::Light, None, cx);
             let shutdown = owned.clone();
             cx.on_app_quit(move |_| {
@@ -988,7 +1316,8 @@ fn main() {
                 },
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
-                    let desktop = cx.new(|cx| Desktop::new(owned, w, cx));
+                    let args: Vec<_> = std::env::args().skip(1).collect();
+                    let desktop = cx.new(|cx| Desktop::new(owned, &args, w, cx));
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )

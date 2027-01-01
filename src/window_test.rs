@@ -1,0 +1,1613 @@
+//! What the window does with clicks, keys and late replies. The test plays the
+//! Harness, so that every order of events can be produced.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::{
+    Desktop,
+    ask::Wait,
+    harness::{Job, Update},
+    pictures::Attached,
+    screens::{Stage, record},
+    timeline::Batch,
+    trace::Entry,
+};
+use gpui::{Context, Window};
+use serde_json::{Value, json};
+use std::sync::mpsc::Receiver;
+
+/// Requests since the last call, as method and arguments.
+fn requests(jobs: &Receiver<Job>) -> Vec<(&'static str, Value)> {
+    jobs.try_iter()
+        .filter_map(|job| match job {
+            Job::Call(method, _, args) | Job::Long(_, method, args, _) => Some((method, args)),
+            _ => None,
+        })
+        .collect()
+}
+fn approval(event: &str, command: &str) -> Update {
+    Update::Interaction(
+        json!({"type":"waterfall","event":"approval/request","eventId":event,
+        "agentId":"test","request":{"toolName":"bash","reason":command}}),
+    )
+}
+
+/// Enter only counts for the card that the user selected.
+#[test]
+fn the_next_approval_has_to_be_selected_again() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(approval("a", "ls"));
+    stage.key("enter");
+    assert!(requests(&jobs).is_empty(), "nothing was selected");
+    stage.click("approval");
+    stage.key("enter");
+    let sent = requests(&jobs);
+    assert_eq!(
+        (sent[0].0, &sent[0].1["eventId"]),
+        ("$events/result", &json!("a"))
+    );
+    stage.tell(Update::Answered(
+        "window".into(),
+        "a".into(),
+        Ok(Value::Null),
+    ));
+    stage.tell(approval("b", "rm -r build"));
+    stage.key("enter");
+    stage.key("escape");
+    assert!(
+        requests(&jobs).is_empty(),
+        "the next request was answered unseen"
+    );
+    stage.click("approval");
+    stage.key("escape");
+    assert_eq!(requests(&jobs)[0].1["outcome"]["value"], "rejected");
+}
+
+/// A tool call, and the approval that it waits for.
+fn guarded(stage: &mut Stage, name: &str, args: Value) {
+    let call = json!({"turn":90,"step":1,"callId":"call","name":name,"arguments":args.to_string()});
+    stage.tell(record(900_001, "tool/call", call));
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"approval/request","eventId":"a",
+        "agentId":"test","request":{"callId":"call","toolName":name}}),
+    ));
+}
+
+/// Nothing is allowed that could not be read before.
+#[test]
+fn a_request_can_be_read_to_its_end() {
+    let wide = format!("echo {}; rm -rf ~/important", "a".repeat(2100));
+    let tall = format!("{}rm -rf ~/important", "echo\n".repeat(260));
+    for command in [wide, tall] {
+        let (mut stage, _jobs) = Stage::alone();
+        guarded(&mut stage, "bash", json!({"command":command}));
+        assert!(
+            stage.shows("request-cut"),
+            "the card hides that something is missing"
+        );
+        stage.click("full-request");
+        let text = stage.act(|app, _, _| app.detail.as_ref().unwrap().text.clone());
+        assert!(text.contains(&command));
+    }
+    // Two files can get the same change, so the card names the file.
+    let (mut stage, _jobs) = Stage::alone();
+    let path = format!("/work/{}/main.rs", "deep/".repeat(50));
+    guarded(
+        &mut stage,
+        "edit",
+        json!({"file_path":path,"old_string":"a","new_string":"b"}),
+    );
+    assert!(!stage.shows("request-cut"));
+    let verb = stage.act(|app, _, _| app.timeline.calls.get("call").unwrap().verb().1.to_owned());
+    assert!(stage.shows(&format!("text {verb} · {path}")));
+    stage.click("full-request");
+    let text = stage.act(|app, _, _| app.detail.as_ref().unwrap().text.clone());
+    assert!(text.contains(&path) && text.contains("new_string"));
+}
+
+/// A question that the session waits for. The first choice is preselected.
+fn question(event: &str, call: &str, text: &str) -> Update {
+    Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":event,
+        "agentId":"test","request":{"questions":choices(text),"wait":{"callId":call,"timed":true}}}),
+    )
+}
+fn choices(text: &str) -> Value {
+    json!([{"id":"q","question":text,"options":[{"label":"yes (Recommended)"},{"label":"no"}]}])
+}
+/// Questions that a session went on without, by call.
+fn continued(rows: &[(&str, &str)]) -> Value {
+    let row = |(call, text): &(&str, &str)| json!({"state":"continued","callId":call,"questions":choices(text)});
+    json!({"active":rows.iter().map(row).collect::<Vec<_>>()})
+}
+/// Text and state of the question on screen.
+fn asked(stage: &mut Stage) -> Option<(String, bool)> {
+    stage.act(|app, _, _| {
+        let ask = &app.desk.asks[app.ask_index()?];
+        Some((ask.question().text.clone(), ask.busy))
+    })
+}
+fn answers(jobs: &Receiver<Job>) -> Vec<Value> {
+    let sent = requests(jobs).into_iter();
+    sent.filter(|(method, _)| matches!(*method, "$events/result" | "userQuestions/answer"))
+        .map(|(_, args)| args)
+        .collect()
+}
+
+/// What the session waits for comes first. The rest stays within reach.
+#[test]
+fn the_blocking_question_is_shown_before_older_ones() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(question("e", "new", "blocking"));
+    let older = json!({"userQuestions":continued(&[("old", "older")])});
+    stage.tell(Update::Projections(0, 0, older));
+    let shown = |stage: &mut Stage| asked(stage).unwrap().0;
+    assert_eq!(shown(&mut stage), "blocking");
+    stage.click("fold-ask");
+    assert_eq!(shown(&mut stage), "older");
+    stage.click("fold-ask");
+    assert!(!stage.shows("submit-answer"), "both are folded");
+    stage.click("unfold-old");
+    assert_eq!(shown(&mut stage), "older");
+    stage.click("unfold-new");
+    assert_eq!(shown(&mut stage), "blocking");
+    // A card does not change while the user is at it.
+    stage.click("unfold-old");
+    stage.click("choice-1");
+    stage.tell(question("f", "newest", "also blocking"));
+    assert_eq!(shown(&mut stage), "older");
+    stage.click("fold-ask");
+    assert_eq!(shown(&mut stage), "also blocking");
+}
+
+/// Enter that was meant for one question does not answer the next.
+#[test]
+fn the_next_question_has_to_be_selected_again() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(question("a", "1", "first"));
+    stage.tell(question("b", "2", "second"));
+    let first = asked(&mut stage).unwrap().0;
+    stage.click("answer-text");
+    stage.key("enter");
+    let sent = answers(&jobs);
+    assert_eq!(sent.len(), 1);
+    let event = sent[0]["eventId"].as_str().unwrap().to_owned();
+    stage.tell(Update::Answered("window".into(), event, Ok(Value::Null)));
+    assert_ne!(asked(&mut stage).unwrap().0, first);
+    stage.key("enter");
+    assert!(answers(&jobs).is_empty(), "it was answered unseen");
+    stage.click("answer-text");
+    stage.key("enter");
+    assert_eq!(answers(&jobs).len(), 1);
+}
+
+/// Calls are only unique within a session.
+#[test]
+fn questions_of_two_sessions_stay_apart() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(question("e", "call", "of this session"));
+    stage.click("choice-1");
+    let row = continued(&[("call", "of the other")]);
+    stage.act(|app, w, cx| {
+        app.session = "other".into();
+        app.continued_questions(&row, w, cx);
+    });
+    let count = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks.len());
+    assert_eq!(count(&mut stage), 2);
+    let selected = stage.act(|app, _, _| app.desk.asks[1].draft().selected.clone());
+    assert_eq!(selected, [0], "it took over the draft");
+    // Now both sessions went on.
+    stage.act(|app, w, cx| {
+        app.session = "test".into();
+        app.continued_questions(&row, w, cx);
+    });
+    assert_eq!(count(&mut stage), 2);
+    assert!(stage.act(|app, _, _| app.desk.asks.iter().all(|ask| ask.event.is_none())));
+}
+
+/// The reply to a late answer belongs to the question that was answered.
+#[test]
+fn late_answers_are_told_apart() {
+    for failed in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        let rows = continued(&[("1", "first"), ("2", "second")]);
+        stage.tell(Update::Projections(0, 0, json!({"userQuestions":rows})));
+        // The newest comes first.
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            stage.click("submit-answer");
+            ids.extend(jobs.try_iter().filter_map(|job| match job {
+                Job::Long(id, "userQuestions/answer", ..) => Some(id),
+                _ => None,
+            }));
+            stage.click("fold-ask");
+        }
+        let reply = if failed {
+            Err(anyhow::anyhow!("timeout"))
+        } else {
+            Ok(json!(true))
+        };
+        stage.tell(Update::Long(ids[0].clone(), "userQuestions/answer", reply));
+        let left = stage.act(|app, _, _| {
+            let asks = app.desk.asks.iter();
+            asks.map(|ask| (ask.call.clone(), ask.busy))
+                .collect::<Vec<_>>()
+        });
+        let mut expected = vec![("1".to_owned(), true)];
+        if failed {
+            expected.push(("2".into(), false));
+        }
+        assert_eq!(left, expected);
+    }
+}
+
+/// A question can end without the answer that the user is writing: another
+/// client was faster, or the plugin is gone. The text goes to the composer.
+#[test]
+fn text_for_a_question_that_ended_is_kept() {
+    let typed = |stage: &mut Stage| {
+        stage.click("answer-text");
+        stage.write("typed");
+    };
+    let left = |stage: &mut Stage| {
+        stage.act(|app, _, cx| {
+            let text = app.composer.read(cx).value().to_string();
+            (app.desk.asks.len() + app.desk.lost.len(), text)
+        })
+    };
+    let kept = || (0, "?\ntyped".to_owned());
+    let active = |rows: Value| Update::Projections(0, 9, json!({"userQuestions":rows}));
+    let gone = || active(Value::Null);
+    let mut stage = Stage::alone().0;
+    stage.tell(active(continued(&[("call", "?")])));
+    typed(&mut stage);
+    stage.tell(gone());
+    assert_eq!(left(&mut stage), kept());
+    // This answer is on its way, and its reply tells what became of it.
+    for (reply, expected) in [
+        (Ok(json!(true)), (0, String::new())),
+        (Ok(json!(false)), kept()),
+        (Err(anyhow::anyhow!("closed")), kept()),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.tell(active(continued(&[("call", "?")])));
+        typed(&mut stage);
+        stage.click("submit-answer");
+        let id = jobs.try_iter().find_map(|job| match job {
+            Job::Long(id, "userQuestions/answer", ..) => Some(id),
+            _ => None,
+        });
+        stage.tell(gone());
+        stage.tell(Update::Long(id.unwrap(), "userQuestions/answer", reply));
+        assert_eq!(left(&mut stage), expected);
+    }
+    // The Harness tells everyone but the client whose answer it took. Its
+    // reply to an answer that is too late looks the same, and comes in any
+    // order.
+    let cancel = || Update::Interaction(json!({"type":"cancel","eventId":"e"}));
+    let reply = || Update::Answered("window".into(), "e".into(), Ok(Value::Null));
+    let waiting = json!({"active":[{"state":"open","callId":"call"}]});
+    for listed in [false, true] {
+        for (news, expected) in [
+            (vec![reply()], (0, String::new())),
+            (vec![cancel(), reply()], kept()),
+            (vec![reply(), cancel()], kept()),
+        ] {
+            let (mut stage, _jobs) = Stage::alone();
+            if listed {
+                stage.tell(active(waiting.clone()));
+            }
+            stage.tell(question("e", "call", "?"));
+            typed(&mut stage);
+            stage.click("submit-answer");
+            news.into_iter().for_each(|news| stage.tell(news));
+            if listed {
+                stage.tell(gone());
+            }
+            assert_eq!(left(&mut stage), expected);
+        }
+    }
+    // The clock of another client can end the wait as well. Then the session
+    // goes on, and the question comes back with everything that was chosen.
+    let went_on = || active(continued(&[("call", "?")]));
+    for (news, lasts) in [
+        ([cancel(), went_on()], true),
+        ([went_on(), cancel()], true),
+        ([cancel(), gone()], false),
+        ([gone(), cancel()], false),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(active(waiting.clone()));
+        stage.tell(question("e", "call", "?"));
+        typed(&mut stage);
+        news.into_iter().for_each(|news| stage.tell(news));
+        if lasts {
+            assert_eq!(left(&mut stage), (1, String::new()));
+            let draft = |app: &Desktop| app.desk.asks[0].draft().custom.clone();
+            assert_eq!(stage.act(|app, _, _| draft(app)), "typed");
+        } else {
+            assert_eq!(left(&mut stage), kept());
+        }
+    }
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(active(waiting.clone()));
+    stage.tell(question("e", "call", "?"));
+    stage.click("choice-1");
+    stage.tell(cancel());
+    stage.tell(went_on());
+    let chosen = stage.act(|app, _, _| app.desk.asks[0].draft().selected.clone());
+    assert_eq!(chosen, [1], "the recommended choice took its place");
+    // What happened while the connection was lost is known from the list.
+    for (rows, expected) in [
+        (Value::Null, kept()),
+        (waiting, (1, String::new())),
+        (continued(&[("call", "?")]), (1, String::new())),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":choices("?"),"timeout":{"id":"t"},
+                "wait":{"callId":"call","timed":false}}}),
+        ));
+        typed(&mut stage);
+        stage.act(|app, _, _| {
+            let jobs = app.jobs.take();
+            app.offline("测试".into());
+            (app.jobs, app.client) = (jobs, "window".into());
+        });
+        let went_on = rows["active"][0]["state"] == "continued";
+        stage.tell(active(rows));
+        assert_eq!(left(&mut stage), expected);
+        if went_on {
+            let draft = |app: &Desktop| app.desk.asks[0].draft().custom.clone();
+            assert_eq!(stage.act(|app, _, _| draft(app)), "typed");
+        }
+    }
+}
+
+/// An answer can be started before the Harness says how long it waits.
+#[test]
+fn an_early_start_stops_the_clock() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(question("e", "call", "?"));
+    stage.click("choice-1");
+    let frame = || Some(json!({"remainingMs":300}));
+    stage.tell(Update::Watched("ask:e".into(), frame()));
+    let waits = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks[0].wait.clone());
+    assert_eq!(waits(&mut stage), Wait::Held);
+    // A new connection asks again. The user is still at it.
+    stage.act(|app, _, _| {
+        let jobs = app.jobs.take();
+        app.offline("测试".into());
+        (app.jobs, app.client) = (jobs, "window".into());
+    });
+    stage.tell(question("f", "call", "?"));
+    stage.tell(Update::Watched("ask:f".into(), frame()));
+    assert_eq!(waits(&mut stage), Wait::Held);
+    // The Harness has to be told about a deadline of its own.
+    requests(&jobs);
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+        "agentId":"test","request":{"questions":choices("?"),"timeout":{"id":"t"}}}),
+    ));
+    stage.click("choice-1");
+    assert!(requests(&jobs).is_empty(), "there is no deadline yet");
+    stage.tell(Update::Watched("ask:e".into(), frame()));
+    assert_eq!(requests(&jobs)[0].0, "userQuestions/holdTimeout");
+}
+
+/// Two calls can ask the same. A draft returns to the one it was written for.
+#[test]
+fn a_draft_returns_to_its_own_question() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(question("e", "answered", "?"));
+    stage.click("choice-1");
+    stage.act(|app, _, _| {
+        let jobs = app.jobs.take();
+        app.offline("测试".into());
+        (app.jobs, app.client) = (jobs, "window".into());
+    });
+    stage.tell(question("f", "other", "?"));
+    stage.tell(question("g", "answered", "?"));
+    let drafts = stage.act(|app, _, _| {
+        let asks = app.desk.asks.iter();
+        asks.map(|ask| (ask.call.clone(), ask.draft().selected.clone(), ask.engaged))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        drafts,
+        [
+            ("other".into(), vec![0], false),
+            ("answered".into(), vec![1], true)
+        ]
+    );
+    drop(jobs);
+}
+
+/// Without a call, only the deadline tells two questions apart. Without that
+/// as well, a draft is better lost than given to the wrong one.
+#[test]
+fn a_draft_is_not_given_to_a_question_that_looks_the_same() {
+    let ask = |event: &str, timeout: Option<&str>| {
+        let timeout = timeout.map(|id| json!({"id":id}));
+        Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":event,
+            "agentId":"test","request":{"questions":choices("?"),"timeout":timeout}}),
+        )
+    };
+    let restored = |before: &[Option<&str>], after: Option<&str>| {
+        let (mut stage, _jobs) = Stage::alone();
+        for (i, timeout) in before.iter().enumerate() {
+            stage.tell(ask(&format!("old-{i}"), *timeout));
+            stage.act(|app, _, _| app.desk.asks[i].engage());
+        }
+        stage.act(|app, _, _| {
+            let jobs = app.jobs.take();
+            app.offline("测试".into());
+            (app.jobs, app.client) = (jobs, "window".into());
+        });
+        stage.tell(ask("new", after));
+        stage.act(|app, _, _| app.desk.asks[0].engaged)
+    };
+    assert!(restored(&[Some("a")], Some("a")));
+    assert!(!restored(&[Some("a")], Some("b")));
+    assert!(restored(&[None], None));
+    assert!(!restored(&[None, None], None), "it could be either");
+}
+
+/// The news about a deadline can break off before the question is settled.
+#[test]
+fn a_lost_deadline_is_asked_for_again() {
+    let (mut stage, jobs) = Stage::alone();
+    let watches = |jobs: &Receiver<Job>| {
+        let watches = jobs
+            .try_iter()
+            .filter(|job| matches!(job, Job::Watch(key, ..) if key == "ask:e"));
+        watches.count()
+    };
+    stage.tell(question("e", "call", "?"));
+    assert_eq!(watches(&jobs), 1);
+    let left = |millis: u64| Some(json!({"remainingMs":millis}));
+    stage.tell(Update::Watched("ask:e".into(), left(60_000)));
+    stage.tell(Update::Watched("ask:e".into(), None));
+    let wait = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks[0].wait.clone());
+    assert_eq!(
+        wait(&mut stage),
+        Wait::None,
+        "nobody knows the time any more"
+    );
+    stage.pump(100);
+    assert_eq!(watches(&jobs), 1);
+    stage.tell(Update::Watched("ask:e".into(), left(60_000)));
+    assert!(matches!(wait(&mut stage), Wait::Continue(_)));
+}
+
+/// The Harness enforces some deadlines itself, until it agrees to wait.
+#[test]
+fn a_deadline_of_the_harness_stops_when_it_agrees() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+        "agentId":"test","request":{"questions":choices("?"),"timeout":{"id":"t"}}}),
+    ));
+    let left = Some(json!({"remainingMs":60_000}));
+    stage.tell(Update::Watched("ask:e".into(), left));
+    let holds = |jobs: &Receiver<Job>| {
+        let sent = requests(jobs).into_iter();
+        sent.filter(|(method, _)| *method == "userQuestions/holdTimeout")
+            .count()
+    };
+    let ticks = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks[0].wait != Wait::Held);
+    let reply = |stage: &mut Stage, result| {
+        stage.tell(Update::Long(
+            "ask:e".into(),
+            "userQuestions/holdTimeout",
+            result,
+        ));
+    };
+    stage.click("choice-1");
+    stage.click("choice-0");
+    assert_eq!(holds(&jobs), 1);
+    for refused in [Ok(json!(false)), Err(anyhow::anyhow!("timeout"))] {
+        reply(&mut stage, refused);
+        assert!(ticks(&mut stage), "the card promised to wait");
+        stage.click("choice-1");
+        assert_eq!(holds(&jobs), 1);
+    }
+    reply(&mut stage, Ok(json!(true)));
+    assert!(!ticks(&mut stage));
+    // The Harness ends the news when nothing can change any more.
+    stage.tell(Update::Watched("ask:e".into(), None));
+    assert!(!ticks(&mut stage));
+}
+
+/// A plan is shown in full, whatever its code blocks are called.
+#[test]
+fn a_plan_hides_no_block() {
+    let height = |language: &str| {
+        let (mut stage, _jobs) = Stage::alone();
+        let plan = format!("步骤\n\n```{language}\nrm -r data\n```\n");
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e","agentId":"test",
+            "request":{"questions":[{"id":"q","question":"?","detail":plan,
+                "intent":{"kind":"plan-review","approve":"ok"},"options":[{"label":"ok"}]}],
+                "wait":{"callId":"c"}}}),
+        ));
+        stage.size("plan-body").height
+    };
+    assert_eq!(height("action-card"), height("json"));
+}
+
+fn plugins(stage: &mut Stage, reply: (&str, &'static str, Value)) {
+    let (subject, method, value) = reply;
+    stage.tell(Update::Long(subject.into(), method, Ok(value)));
+}
+/// The plugins page, with one package that can be installed from the list.
+fn open_plugins(stage: &mut Stage) {
+    stage.act(|app, _, cx| app.panel(crate::Panel::Plugins, cx));
+    let list = json!([{"name":"other","official":true,"availability":"missing",
+        "installTarget":{"spec":"other@2"}},{"name":"one","installed":true,"enabled":true}]);
+    stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
+}
+
+/// What is installed is what was checked and shown.
+#[test]
+fn the_plugin_on_the_card_is_the_one_that_is_installed() {
+    let (mut stage, jobs) = Stage::alone();
+    let installs = |stage: &mut Stage, button: &str| {
+        requests(&jobs);
+        stage.click(button);
+        let sent = requests(&jobs).into_iter();
+        sent.filter(|(method, _)| *method == "pluginManager/installBundle")
+            .map(|(_, args)| {
+                (
+                    args["spec"].clone(),
+                    args["options"]["approvedBuilds"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write("mine");
+    stage.click("inspect-spec");
+    requests(&jobs);
+    // The list stays on screen while the package is checked.
+    stage.click("get-other");
+    assert!(requests(&jobs).is_empty());
+    let found = json!({"status":"ready","name":"mine","version":"1","bundle":{}});
+    plugins(&mut stage, ("mine", "pluginManager/inspect", found));
+    let retyped = |stage: &mut Stage| {
+        stage.act(|app, w, cx| {
+            let spec = app.bundles.spec.clone();
+            spec.update(cx, |input, cx| input.set_value("changed", w, cx));
+        });
+    };
+    retyped(&mut stage);
+    let sent = installs(&mut stage, "install-bundle");
+    assert_eq!(sent, [(json!("mine"), Value::Null)]);
+    let blocked = json!({"application":"failed","stage":"install","target":"mine",
+        "packageResult":{"kind":"build-blocked"},"pendingBuilds":["dep"]});
+    plugins(&mut stage, ("mine", "pluginManager/installBundle", blocked));
+    retyped(&mut stage);
+    let sent = installs(&mut stage, "approve-builds");
+    assert_eq!(sent, [(json!("mine"), json!(["dep"]))]);
+}
+
+/// Without a connection nothing starts, so nothing may wait for a reply.
+#[test]
+fn plugins_can_be_checked_again_after_a_lost_connection() {
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write("mine");
+    let jobs = stage.act(|app, _, _| app.jobs.take());
+    stage.click("inspect-spec");
+    assert!(!stage.act(|app, _, _| app.bundles.is_busy()));
+    stage.act(|app, _, _| app.jobs = jobs);
+    stage.click("inspect-spec");
+    assert!(stage.act(|app, _, _| app.bundles.is_busy()));
+}
+
+/// A question that was already on screen does not start a second change.
+#[test]
+fn plugins_change_one_at_a_time() {
+    let (mut stage, jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("switch-one");
+    assert!(stage.shows("confirm-bundle"));
+    stage.click("get-other");
+    assert!(!stage.shows("confirm-bundle"));
+    requests(&jobs);
+    stage.act(|app, _, cx| app.change_bundle(cx));
+    assert!(requests(&jobs).is_empty());
+    let found = json!({"status":"ready","name":"other","bundle":{}});
+    plugins(&mut stage, ("other@2", "pluginManager/inspect", found));
+    stage.click("confirm-bundle");
+    assert_eq!(requests(&jobs)[0].0, "pluginManager/setBundleEnabled");
+    // Two clicks can arrive before the button is gone.
+    let (mut stage, jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    requests(&jobs);
+    stage.act(|app, _, cx| {
+        app.install("mine".into(), Vec::new(), cx);
+        app.install("mine".into(), Vec::new(), cx);
+    });
+    let sent = requests(&jobs);
+    assert_eq!(sent.len(), 1);
+    stage.click("stop-install");
+    let id = &sent[0].1["options"]["requestId"];
+    assert_eq!(&requests(&jobs)[0].1["requestId"], id);
+}
+
+/// Documentation that arrives late does not describe the next package, nor
+/// the next version of the same one.
+#[test]
+fn documentation_belongs_to_the_open_page() {
+    let (mut stage, jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    let shown = |stage: &mut Stage| stage.act(|app, _, _| app.bundles.documentation());
+    let read = "pluginManager/readBundleDetail";
+    let text = |code: &str| json!({"markdown":format!("```\n{code}\n```")});
+    let ids = ["first", "second", "second"].map(|name| {
+        stage.act(|app, _, cx| app.open_bundle(name, cx));
+        let sent = jobs.try_iter().find_map(|job| match job {
+            Job::Long(id, "pluginManager/readBundleDetail", ..) => Some(id),
+            _ => None,
+        });
+        sent.unwrap()
+    });
+    plugins(&mut stage, (&ids[0], read, text("of the first")));
+    plugins(&mut stage, (&ids[1], read, text("of version 1")));
+    assert_eq!(shown(&mut stage), None);
+    // It can contain long code, which is colored in the background.
+    stage.slow();
+    let reply = Ok(text("of version 2"));
+    stage.hear(Update::Long(ids[2].clone(), read, reply));
+    let now = |stage: &mut Stage| stage.poke(|app, _, _| app.bundles.documentation());
+    assert_eq!(now(&mut stage), None);
+    assert_eq!(shown(&mut stage), None);
+    assert_eq!(shown(&mut stage).unwrap(), "of version 2");
+    plugins(&mut stage, (&ids[1], read, text("of version 1")));
+    assert_eq!(shown(&mut stage).unwrap(), "of version 2");
+}
+
+/// A terminal is only connected while it can be seen.
+#[test]
+fn terminals_follow_what_is_on_screen() {
+    let (mut stage, _jobs) = Stage::alone();
+    let linked = |stage: &mut Stage| {
+        stage.shows("");
+        stage.act(|app, _, cx| app.shells.read(cx).linked())
+    };
+    let open = |stage: &mut Stage, panel| stage.act(|app, _, cx| app.panel(panel, cx));
+    stage.act(|app, _, _| app.url = "http://127.0.0.1:1/?token=a".into());
+    open(&mut stage, crate::Panel::Settings);
+    stage.act(|app, w, cx| app.toggle_terminal(w, cx));
+    assert!(!linked(&mut stage), "a shell would start unseen");
+    open(&mut stage, crate::Panel::Chat);
+    stage.act(|app, w, cx| app.toggle_terminal(w, cx));
+    assert!(linked(&mut stage));
+    open(&mut stage, crate::Panel::Plugins);
+    assert!(!linked(&mut stage), "nobody reads its output");
+    open(&mut stage, crate::Panel::Trace);
+    assert!(linked(&mut stage));
+    stage.act(|app, _, cx| app.open_detail("title".into(), "text".into(), cx));
+    assert!(!linked(&mut stage));
+    // A narrow window has no room for it beside the sidebar.
+    let (mut stage, _jobs) = Stage::sized(800., 700.);
+    stage.act(|app, w, cx| {
+        app.url = "http://127.0.0.1:1/?token=a".into();
+        app.toggle_terminal(w, cx);
+    });
+    assert!(linked(&mut stage));
+    stage.act(|app, _, cx| {
+        app.sidebar = true;
+        cx.notify();
+    });
+    assert!(!linked(&mut stage));
+}
+
+/// The trace lists a call that is opened from the conversation, whatever was
+/// hidden there before.
+#[test]
+fn a_call_opened_in_the_trace_is_listed() {
+    let (mut stage, _jobs) = Stage::alone();
+    let call = stage.act(|app, _, _| {
+        let trace = &app.timeline.trace;
+        let mut calls = trace.records.iter().rev();
+        calls.find_map(|record| record.call.clone()).unwrap()
+    });
+    let listed = |stage: &mut Stage| {
+        let call = call.clone();
+        stage.act(move |app, _, _| {
+            let index = app.timeline.trace.records.iter();
+            let index = index
+                .enumerate()
+                .find(|(_, record)| record.call.as_ref() == Some(&call));
+            let index = index.unwrap().0;
+            let mut entries = app.ledger.entries.iter();
+            entries.any(|entry| matches!(entry, Entry::Record { index: i, .. } if *i == index))
+        })
+    };
+    let hide: [fn(&mut Desktop, &mut Window, &mut Context<Desktop>); 4] = [
+        |app, _, _| app.ledger.filter.hide_calls = true,
+        |app, _, _| app.ledger.filter.hide_nested = true,
+        |app, _, _| {
+            let turns = app.timeline.turns.keys().copied();
+            app.ledger.filter.folded = turns.collect();
+        },
+        |app, w, cx| {
+            let query = app.ledger.query.clone();
+            query.update(cx, |input, cx| input.set_value("no such text", w, cx));
+            app.ledger.filter.query = "no such text".into();
+        },
+    ];
+    for (i, hide) in hide.into_iter().enumerate() {
+        stage.act(|app, w, cx| {
+            app.panel(crate::Panel::Trace, cx);
+            hide(app, w, cx);
+        });
+        stage.shows("");
+        assert!(i == 1 || !listed(&mut stage), "{i}: it should be hidden");
+        let open = call.clone();
+        stage.act(|app, w, cx| {
+            app.panel(crate::Panel::Chat, cx);
+            app.show_in_trace(&open, w, cx);
+        });
+        assert!(listed(&mut stage), "{i}");
+        let query = stage.act(|app, _, cx| app.ledger.query.read(cx).value().to_string());
+        let filter = stage.act(|app, _, _| app.ledger.filter.query.clone());
+        assert_eq!(query, filter, "the field shows another search");
+    }
+}
+
+/// A line of any length can be read to its end somewhere.
+#[test]
+fn long_lines_open_as_text() {
+    let (mut stage, _jobs) = Stage::alone();
+    let output = format!("{}end", "x".repeat(9000));
+    let call = json!({"turn":90,"step":1,"callId":"long","name":"bash","arguments":"{\"command\":\"cat a\"}"});
+    let result = json!({"turn":90,"step":1,"message":{"toolCallId":"long",
+        "content":[{"type":"text","text":output}]}});
+    stage.tell(record(900_001, "tool/call", call));
+    stage.tell(record(900_002, "tool/result", result));
+    stage.act(|app, _, cx| {
+        app.toggle_call(&"long".into(), cx);
+        app.list.scroll_to_end();
+    });
+    let read = |stage: &mut Stage, button: &str| {
+        stage.click(button);
+        let text = stage.act(|app, _, _| app.detail.as_ref().unwrap().text.clone());
+        assert!(text.contains("cat a") && text.ends_with("xend"));
+    };
+    read(&mut stage, "all-long");
+    stage.act(|app, w, cx| app.show_in_trace(&"long".into(), w, cx));
+    read(&mut stage, "whole-record");
+}
+
+/// The text of a message can be copied, whatever follows it.
+#[test]
+fn a_message_with_a_picture_can_be_copied() {
+    let picture = json!({"type":"image","attachment":{"attachmentId":"a","width":9,"height":9}});
+    let send = |stage: &mut Stage, content: Value| {
+        let message = json!({"content":content,"source":{"kind":"user"}});
+        stage.tell(record(900_001, "user/message", message));
+        stage.act(|app, _, _| app.list.scroll_to_end());
+    };
+    let (mut stage, _jobs) = Stage::alone();
+    send(&mut stage, json!([{"type":"text","text":"看图"}, picture]));
+    stage.click("copy-message");
+    let copied = stage.act(|_, _, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied, "看图");
+    let (mut stage, _jobs) = Stage::alone();
+    send(&mut stage, json!([picture]));
+    assert!(!stage.shows("copy-message"), "there is no text");
+}
+
+/// The overview shows every record, so each of them can be opened.
+#[test]
+fn a_hidden_record_is_listed_from_the_overview() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.act(|app, _, cx| {
+        app.panel(crate::Panel::Trace, cx);
+        let turns = app.timeline.turns.keys().copied();
+        app.ledger.filter.folded = turns.collect();
+    });
+    assert!(!stage.shows("trace-record"));
+    stage.click("trace-overview");
+    assert!(stage.shows("trace-record"));
+    let folded = stage.act(|app, _, _| (app.ledger.filter.folded.len(), app.timeline.turns.len()));
+    assert_eq!(folded.0 + 1, folded.1, "the others stay as they are");
+}
+
+/// Settings of one plugin, as the Harness describes them.
+fn settings(revision: u64, value: Value) -> Value {
+    json!({"ns":"demo","revision":revision,"writable":true,"enabled":null,
+    "value":value,"base":{},"user":value,
+    "secrets":[{"path":["servers","a","token"],"set":true}],
+    "schema":{"uid":1,"refs":{
+        "1":{"type":"object","dict":{"size":2,"tags":3,"prompt":5,"servers":6}},
+        "2":{"type":"number","meta":{}},"3":{"type":"array","inner":4},
+        "4":{"type":"string","meta":{}},"5":{"type":"string","meta":{}},
+        "6":{"type":"dict","inner":7},
+        "7":{"type":"object","dict":{"url":4,"token":8}},
+        "8":{"type":"string","meta":{"role":"secret"}}
+    }}})
+}
+fn first() -> Value {
+    json!({"size":1,"tags":["a"],"prompt":"一\n二","servers":{"a":{"url":"x"}}})
+}
+fn open_settings(stage: &mut Stage, view: Value) {
+    stage.act(|app, w, cx| {
+        app.panel(crate::Panel::Settings, cx);
+        app.settings = vec![view];
+        app.open_form("demo", w, cx);
+    });
+}
+fn describe(stage: &mut Stage, view: Value) {
+    let all = json!({"namespaces":[view]});
+    stage.tell(Update::Response("settings/describe", 0, Ok(all)));
+}
+/// Replace the text of a field, as a user would.
+fn retype(stage: &mut Stage, field: &str, text: &str) {
+    stage.click(field);
+    stage.key(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    stage.write(text);
+}
+fn saved(jobs: &Receiver<Job>) -> Option<Value> {
+    let sent = requests(jobs).into_iter();
+    sent.rev()
+        .find_map(|(method, args)| (method == "settings/mutate").then_some(args))
+}
+fn save_failed(stage: &mut Stage, why: &'static str) {
+    let refused = Err(anyhow::anyhow!("settings/mutate · {why}"));
+    stage.tell(Update::Long("demo".into(), "settings/mutate", refused));
+}
+/// Text on screen in a field.
+fn shown(stage: &mut Stage, field: &str) -> String {
+    stage.act(|app, _, cx| app.form.as_ref().unwrap().typed_text(field, cx))
+}
+
+/// A list changed elsewhere is shown before it can be edited again.
+#[test]
+fn a_conflict_shows_the_latest_value_of_every_field() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    stage.click("save-form");
+    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 4);
+    save_failed(&mut stage, "revision conflict");
+    let mut latest = first();
+    latest["tags"] = json!(["a", "b"]);
+    describe(&mut stage, settings(5, latest));
+    assert_eq!(shown(&mut stage, "tags"), json!(["a", "b"]).pretty());
+    assert_eq!(shown(&mut stage, "size"), "2", "the edit is kept");
+}
+
+/// What cannot be merged is shown, before a save replaces it.
+#[test]
+fn a_change_made_elsewhere_is_shown_before_it_is_replaced() {
+    let mut old = first();
+    old["servers"] = json!({"a":{"url":"x","args":["one","two"]},"b":{"url":"x"}});
+    let args = "/servers/a/args";
+    for (field, place, mine, theirs, note) in [
+        ("size", "/size", json!(2), json!(3), "改为 3"),
+        ("prompt", "/prompt", json!("我"), json!("他"), "改为 他"),
+        (
+            "tags",
+            "/tags",
+            json!(["mine"]),
+            json!(["a", "b"]),
+            r#"改为 ["a","b"]"#,
+        ),
+        (
+            "servers",
+            args,
+            json!(["mine", "two"]),
+            json!(["one", "b"]),
+            r#"把 a.args 改为 ["one","b"]"#,
+        ),
+        (
+            "servers",
+            args,
+            json!(["mine"]),
+            Value::Null,
+            "删除了 a.args",
+        ),
+        (
+            "servers",
+            "/servers/b",
+            Value::Null,
+            json!({"url":"y"}),
+            r#"把 b 改为 {"url":"y"}"#,
+        ),
+    ] {
+        let with = |value: &Value| {
+            let mut all = old.clone();
+            if value.is_null() {
+                let (map, key) = place.rsplit_once('/').unwrap();
+                let map = all.pointer_mut(map).unwrap().as_object_mut().unwrap();
+                map.remove(key);
+            } else {
+                *all.pointer_mut(place).unwrap() = value.clone();
+            }
+            all
+        };
+        let text = |all: &Value| match &all[field] {
+            Value::String(text) => text.clone(),
+            value => value.to_string(),
+        };
+        let (mut stage, jobs) = Stage::alone();
+        open_settings(&mut stage, settings(4, old.clone()));
+        retype(&mut stage, &format!("field-{field}"), &text(&with(&mine)));
+        stage.click("save-form");
+        save_failed(&mut stage, "revision conflict");
+        let note = format!("text 别处{note}");
+        assert!(!stage.shows(&note));
+        describe(&mut stage, settings(5, with(&theirs)));
+        assert!(stage.shows(&note), "{note}");
+        // It stays while both differ, also after another change elsewhere.
+        let mut later = with(&theirs);
+        later["size"] = json!(if field == "size" { 3 } else { 9 });
+        stage.act(|app, _, _| app.form.as_mut().unwrap().disconnected());
+        describe(&mut stage, settings(6, later.clone()));
+        assert!(stage.shows(&note), "{note}");
+        saved(&jobs);
+        retype(&mut stage, &format!("field-{field}"), &text(&later));
+        assert!(!stage.shows(&note), "both are the same now");
+        // From here on, an edit is a new one.
+        retype(&mut stage, &format!("field-{field}"), &text(&with(&mine)));
+        assert!(!stage.shows(&note));
+    }
+}
+
+/// A change that was made after a save can be known before its reply comes.
+#[test]
+fn the_reply_to_a_save_does_not_bring_back_older_settings() {
+    let (mut stage, jobs) = Stage::alone();
+    let with = |size: u64| {
+        let mut all = first();
+        all["size"] = json!(size);
+        all
+    };
+    let message = |app: &Desktop| app.form.as_ref().unwrap().message.clone();
+    let save = |stage: &mut Stage, size: &str| {
+        retype(stage, "field-size", size);
+        stage.click("save-form");
+        assert!(saved(&jobs).is_some());
+    };
+    let replied = |stage: &mut Stage, view: Value| {
+        stage.tell(Update::Long("demo".into(), "settings/mutate", Ok(view)));
+    };
+    open_settings(&mut stage, settings(4, first()));
+    save(&mut stage, "2");
+    describe(&mut stage, settings(6, with(3)));
+    replied(&mut stage, settings(5, with(2)));
+    assert_eq!(shown(&mut stage, "size"), "3");
+    let text = stage.act(|app, _, _| message(app));
+    assert!(text.contains("别处"), "{text}");
+    save(&mut stage, "4");
+    replied(&mut stage, settings(7, with(4)));
+    assert_eq!(shown(&mut stage, "size"), "4");
+    assert_eq!(stage.act(|app, _, _| message(app)), "已保存");
+}
+
+/// Each place is settled on its own, and a long value is not shown in full.
+#[test]
+fn a_change_made_elsewhere_can_be_taken_over() {
+    let (mut stage, _jobs) = Stage::alone();
+    let servers = |a: &str, b: &str| json!({"a":{"url":a},"b":{"url":b}});
+    let with = |servers: Value| {
+        let mut all = first();
+        all["servers"] = servers;
+        all
+    };
+    open_settings(&mut stage, settings(4, with(servers("x", "x"))));
+    let mine = servers("mine", "mine").to_string();
+    retype(&mut stage, "field-servers", &mine);
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    let long = "他".repeat(900);
+    describe(&mut stage, settings(5, with(servers("theirs", &long))));
+    let notes = |stage: &mut Stage| {
+        let (a, b) = ("text 别处把 a.url 改为 theirs", "text 别处把 b.url 改为 ");
+        (
+            stage.shows(a),
+            stage.shows(&format!("{b}{}…", "他".repeat(666))),
+        )
+    };
+    assert_eq!(notes(&mut stage), (true, true));
+    let both = servers("theirs", "mine").to_string();
+    retype(&mut stage, "field-servers", &both);
+    assert_eq!(notes(&mut stage), (false, true));
+    // What is not complete yet settles nothing.
+    retype(&mut stage, "field-servers", "{");
+    assert_eq!(notes(&mut stage), (true, true));
+}
+
+/// Spaces cannot be seen in the field of a secret, and must not delete it.
+#[test]
+fn an_empty_secret_stays_as_it_is() {
+    let (mut stage, jobs) = Stage::alone();
+    let mut view = settings(4, json!({}));
+    view["secrets"] = json!([{"path":["key"],"set":true}]);
+    view["user"] = json!({"key":null});
+    view["schema"] = json!({"uid":1,"refs":{
+        "1":{"type":"object","dict":{"key":2}},"2":{"type":"string","meta":{"role":"secret"}}
+    }});
+    open_settings(&mut stage, view);
+    retype(&mut stage, "field-key", "  ");
+    stage.click("save-form");
+    assert_eq!(saved(&jobs), None);
+    retype(&mut stage, "field-key", " new ");
+    stage.click("save-form");
+    let set = json!([{"op":"set","path":["key"],"value":"new"}]);
+    assert_eq!(saved(&jobs).unwrap()["ops"], set);
+}
+
+/// Going back to the default can undo a change as well.
+#[test]
+fn a_default_does_not_silently_undo_a_change() {
+    let (mut stage, _jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    stage.click("reset-size");
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    let mut latest = first();
+    latest["size"] = json!(3);
+    describe(&mut stage, settings(5, latest));
+    assert!(stage.shows("text 别处改为 3"));
+}
+
+/// Two clients that edit different entries of a map both keep their change.
+#[test]
+fn edits_from_both_sides_are_merged() {
+    let (mut stage, jobs) = Stage::alone();
+    let mut value = first();
+    value["servers"] = json!({"a":{"url":"x"},"b":{"url":"x"},"c":{"url":"x"}});
+    open_settings(&mut stage, settings(4, value.clone()));
+    let mine = json!({"a":{"url":"mine"},"b":{"url":"x"},"c":{"url":"x"}});
+    retype(&mut stage, "field-servers", &mine.to_string());
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    value["servers"] = json!({"a":{"url":"x"},"b":{"url":"theirs"},"d":{"url":"theirs"}});
+    describe(&mut stage, settings(5, value));
+    let both = json!({"a":{"url":"mine"},"b":{"url":"theirs"},"d":{"url":"theirs"}});
+    assert_eq!(shown(&mut stage, "servers"), both.pretty());
+    saved(&jobs);
+    stage.click("save-form");
+    let sent = saved(&jobs).unwrap();
+    assert_eq!(sent["expectedRevision"], 5);
+    assert_eq!(
+        sent["ops"],
+        json!([{"op":"set","path":["servers","a","url"],"value":"mine"}])
+    );
+}
+
+/// Two clients can also add the same entry, each with other fields.
+#[test]
+fn an_entry_added_on_both_sides_is_merged() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    let mine = json!({"a":{"url":"x"},"new":{"url":"mine"}});
+    retype(&mut stage, "field-servers", &mine.to_string());
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    let mut value = first();
+    value["servers"]["new"] = json!({"about":"theirs"});
+    describe(&mut stage, settings(5, value));
+    saved(&jobs);
+    stage.click("save-form");
+    assert_eq!(
+        saved(&jobs).unwrap()["ops"],
+        json!([{"op":"set","path":["servers","new","url"],"value":"mine"}])
+    );
+}
+
+/// The latest values can arrive while a map is only half written. What it
+/// lacks then was not removed by the user.
+#[test]
+fn a_half_written_map_does_not_undo_changes_elsewhere() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    stage.click("save-form");
+    save_failed(&mut stage, "revision conflict");
+    let written = json!({"a":{"url":"x"},"mine":{"url":"y"}}).to_string();
+    retype(
+        &mut stage,
+        "field-servers",
+        written.strip_suffix('}').unwrap(),
+    );
+    let mut value = first();
+    value["servers"]["theirs"] = json!({"url":"z"});
+    describe(&mut stage, settings(5, value.clone()));
+    stage.write("}");
+    saved(&jobs);
+    stage.click("save-form");
+    // The Harness refuses the old revision, and the edits are merged.
+    assert_eq!(saved(&jobs).unwrap()["expectedRevision"], 4);
+    save_failed(&mut stage, "revision conflict");
+    describe(&mut stage, settings(5, value));
+    saved(&jobs);
+    stage.click("save-form");
+    let sent = saved(&jobs).unwrap();
+    assert_eq!(sent["expectedRevision"], 5);
+    assert_eq!(
+        sent["ops"],
+        json!([
+            {"op":"set","path":["servers","mine"],"value":{"url":"y"}},
+            {"op":"set","path":["size"],"value":2},
+        ])
+    );
+}
+
+/// What is typed while a save runs is neither lost nor called saved.
+#[test]
+fn a_form_is_locked_while_it_is_saved() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    stage.click("save-form");
+    assert!(saved(&jobs).is_some());
+    for field in ["size", "prompt", "servers"] {
+        let before = shown(&mut stage, field);
+        retype(&mut stage, &format!("field-{field}"), "7");
+        assert_eq!(
+            shown(&mut stage, field),
+            before,
+            "this edit would vanish with the reply"
+        );
+    }
+}
+
+/// Leaving a page does not throw away what was typed there.
+#[test]
+fn unsaved_settings_wait_until_the_page_is_opened_again() {
+    let (mut stage, jobs) = Stage::alone();
+    let reopen = |stage: &mut Stage| {
+        stage.act(|app, w, cx| {
+            app.panel(crate::Panel::Settings, cx);
+            app.open_form("demo", w, cx);
+        });
+    };
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    stage.act(|app, _, cx| app.panel(crate::Panel::Chat, cx));
+    reopen(&mut stage);
+    assert_eq!(shown(&mut stage, "size"), "2");
+    // A save can also fail after the page was left.
+    stage.click("save-form");
+    assert!(saved(&jobs).is_some());
+    stage.click("back-to-settings");
+    save_failed(&mut stage, "size is too small");
+    let error = stage.act(|app, _, _| app.error.clone());
+    assert!(error.contains("没有保存") && error.contains("too small"));
+    reopen(&mut stage);
+    assert_eq!(shown(&mut stage, "size"), "2");
+    stage.click("save-form");
+    assert!(saved(&jobs).is_some(), "the page is stuck in saving");
+    // And it can succeed, without a word about it on another page.
+    stage.click("back-to-settings");
+    let mut value = first();
+    value["size"] = json!(2);
+    let reply = Update::Long("demo".into(), "settings/mutate", Ok(settings(5, value)));
+    stage.tell(reply);
+    reopen(&mut stage);
+    assert_eq!(shown(&mut stage, "size"), "2");
+    stage.click("save-form");
+    assert!(saved(&jobs).is_none(), "nothing is left to save");
+}
+
+/// A new connection reads everything again, except what the user wrote.
+#[test]
+fn unsaved_settings_survive_a_reconnect() {
+    let (mut stage, _jobs) = Stage::alone();
+    stage.act(|app, _, _| app.url = "http://127.0.0.1:1/?token=a".into());
+    open_settings(&mut stage, settings(4, first()));
+    retype(&mut stage, "field-size", "2");
+    stage.click("save-form");
+    let (jobs, requests) = std::sync::mpsc::channel();
+    stage.act(|app, _, _| app.offline("测试".into()));
+    stage.click("save-form");
+    let message = |stage: &mut Stage| {
+        let form = stage.act(|app, _, _| app.form.as_ref().unwrap().message.clone());
+        form.to_string()
+    };
+    assert!(message(&mut stage).contains("未连接"), "it cannot be saved");
+    stage.act(|app, _, _| app.jobs = Some(jobs));
+    stage.tell(Update::Ready("http://127.0.0.1:1/?token=b".into()));
+    stage.act(|app, _, _| app.client = "window".into());
+    describe(&mut stage, settings(4, first()));
+    assert!(stage.shows("save-form"), "the page was closed");
+    assert!(message(&mut stage).contains("没有保存"));
+    stage.click("save-form");
+    let sent = saved(&requests).expect("the save is stuck, or the edit is gone");
+    assert_eq!(sent["ops"][0]["value"], 2);
+    // The Harness did save, but the connection was lost before it could say
+    // so. Only settings from the new connection can tell.
+    let jobs = stage.act(|app, _, _| {
+        let jobs = app.jobs.clone();
+        app.offline("测试".into());
+        jobs
+    });
+    stage.act(|app, _, _| app.jobs = jobs);
+    stage.tell(Update::Ready("http://127.0.0.1:1/?token=c".into()));
+    assert!(message(&mut stage).contains("不确定"));
+    let mut value = first();
+    value["size"] = json!(2);
+    describe(&mut stage, settings(5, value));
+    assert_eq!(message(&mut stage), "已保存");
+}
+
+/// The client never sees a secret, so it must not write around one.
+#[test]
+fn only_changed_parts_of_a_map_are_sent() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    let edited = json!({"a":{"url":"y"},"b":{"url":"z"}});
+    retype(&mut stage, "field-servers", &edited.to_string());
+    stage.click("save-form");
+    assert_eq!(
+        saved(&jobs).unwrap()["ops"],
+        json!([
+            {"op":"set","path":["servers","a","url"],"value":"y"},
+            {"op":"set","path":["servers","b"],"value":{"url":"z"}},
+        ])
+    );
+}
+
+/// A prompt keeps its lines.
+#[test]
+fn text_with_lines_keeps_them() {
+    let (mut stage, jobs) = Stage::alone();
+    open_settings(&mut stage, settings(4, first()));
+    stage.click("field-prompt");
+    stage.key(if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-end"
+    });
+    stage.write("!");
+    stage.click("save-form");
+    let sent = saved(&jobs).unwrap();
+    assert_eq!(sent["ops"][0]["value"], "一\n二!");
+    // Also those at its ends, which are on screen as well.
+    let (mut stage, jobs) = Stage::alone();
+    let mut value = first();
+    value["prompt"] = json!("  first\nsecond\n\n");
+    open_settings(&mut stage, settings(4, value));
+    stage.click("field-prompt");
+    stage.key(if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-end"
+    });
+    stage.write("!");
+    stage.click("save-form");
+    let sent = saved(&jobs).unwrap();
+    assert_eq!(sent["ops"][0]["value"], "  first\nsecond\n\n!");
+}
+
+/// A reply settles the command that it answers, whatever else was sent or
+/// attached in the meantime.
+#[test]
+fn a_command_only_uses_up_what_was_sent_with_it() {
+    let (mut stage, jobs) = Stage::alone();
+    let list = json!([{"name":"compact"},{"name":"plan","input":{"attachments":true}}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(list)));
+    let send = |stage: &mut Stage, text: &'static str| {
+        stage.act(|app, w, cx| {
+            app.composer
+                .update(cx, |input, cx| input.set_value(text, w, cx));
+            app.send(w, cx);
+        });
+        let sent = jobs.try_iter().find_map(|job| match job {
+            Job::Long(id, "commands/execute", ..) => Some(id),
+            _ => None,
+        });
+        sent.expect("the command was not sent")
+    };
+    let attach = |stage: &mut Stage, name: &str| {
+        stage.act(|app, _, _| {
+            let file = Attached::read(name.into());
+            app.attachments.insert(app.session.clone(), file);
+        });
+    };
+    let state = |stage: &mut Stage| {
+        stage.act(|app, _, cx| {
+            let file = app.attachments.get(&app.session);
+            (
+                app.composer.read(cx).value().to_string(),
+                file.map(|file| file.path.display().to_string()),
+                app.blocked(),
+            )
+        })
+    };
+    let done = |stage: &mut Stage, id: &str, result| {
+        stage.tell(Update::Long(id.into(), "commands/execute", result));
+    };
+    let success = || Ok(json!({"result":{"kind":"success"}}));
+    // Compacting takes minutes and leaves the composer free.
+    let compact = send(&mut stage, "/compact");
+    attach(&mut stage, "a.txt");
+    let plan = send(&mut stage, "/plan first");
+    let pending = ("/plan first".to_owned(), Some("a.txt".to_owned()), true);
+    assert_eq!(state(&mut stage), pending);
+    done(&mut stage, &compact, success());
+    assert_eq!(state(&mut stage), pending, "another command ended");
+    done(&mut stage, &plan, Err(anyhow::anyhow!("timeout")));
+    assert_eq!(state(&mut stage), (pending.0, pending.1, false));
+    // Also a file that was chosen a second time is another attachment.
+    for (text, name) in [("/plan second", "b.txt"), ("/plan third", "b.txt")] {
+        let plan = send(&mut stage, text);
+        attach(&mut stage, name);
+        done(&mut stage, &plan, success());
+        assert_eq!(
+            state(&mut stage),
+            (String::new(), Some("b.txt".into()), false),
+            "this file was not sent"
+        );
+    }
+}
+
+/// A plugin can add a command while the list is read. Its line must not
+/// reach the model, and nothing may be added to what was sent.
+#[test]
+fn a_line_waits_for_the_current_commands() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.act(|app, w, cx| {
+        app.composer
+            .update(cx, |input, cx| input.set_value("/new x", w, cx));
+        app.send(w, cx);
+    });
+    let reads = |jobs: &Receiver<Job>| {
+        let sent = requests(jobs).into_iter();
+        sent.filter(|(method, _)| *method == "commands/list")
+            .count()
+    };
+    assert_eq!(reads(&jobs), 1);
+    stage.act(|app, w, cx| {
+        app.add_file(Attached::read("late.txt".into()), w, cx);
+        assert!(app.attachments.is_empty() && !app.error.is_empty());
+    });
+    let changed = json!({"type":"emit","event":"commands/change","args":[]});
+    stage.tell(Update::Interaction(changed));
+    let before = json!([{"name":"compact"}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(before)));
+    assert_eq!(reads(&jobs), 1, "the list is out of date");
+    let now = json!([{"name":"new","input":{}}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(now)));
+    let sent = requests(&jobs);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].0, &sent[0].1["line"]),
+        ("commands/execute", &json!("/new x"))
+    );
+}
+
+/// The user can go on with the next message while a line waits.
+#[test]
+fn what_is_typed_after_a_waiting_line_stays() {
+    let (mut stage, jobs) = Stage::alone();
+    let write = |stage: &mut Stage, text: &'static str| {
+        stage.act(|app, w, cx| {
+            app.composer
+                .update(cx, |input, cx| input.set_value(text, w, cx));
+        });
+    };
+    let draft = |stage: &mut Stage| stage.act(|app, _, cx| app.composer.read(cx).value());
+    for next in ["", "next", "/com"] {
+        write(&mut stage, "/compact");
+        stage.act(|app, w, cx| app.send(w, cx));
+        if !next.is_empty() {
+            write(&mut stage, next);
+        }
+        requests(&jobs);
+        let list = json!([{"name":"compact"}]);
+        stage.tell(Update::Response("commands/list", 0, Ok(list)));
+        assert_eq!(requests(&jobs)[0].1["line"], "/compact");
+        assert_eq!(draft(&mut stage), next);
+        stage.act(|app, _, cx| app.commands_changed(cx));
+    }
+    // If it cannot be sent, it is at least named.
+    write(&mut stage, "/compact");
+    stage.act(|app, w, cx| app.send(w, cx));
+    write(&mut stage, "next");
+    let failed = Err(anyhow::anyhow!("closed"));
+    stage.tell(Update::Response("commands/list", 0, failed));
+    assert!(stage.act(|app, _, _| app.error.contains("「/compact」")));
+    assert_eq!(draft(&mut stage), "next");
+    // A name that is picked from the menu leaves nothing behind.
+    write(&mut stage, "/com");
+    let list = json!([{"name":"compact"}]);
+    stage.tell(Update::Response("commands/list", 0, Ok(list)));
+    stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+    requests(&jobs);
+    stage.key("enter");
+    assert_eq!(requests(&jobs)[0].1["line"], "/compact");
+    assert_eq!(draft(&mut stage), "");
+}
+
+/// Leaving plan mode puts a notice for the model into the queue.
+#[test]
+fn only_messages_are_counted_as_queued() {
+    let (mut stage, _jobs) = Stage::alone();
+    let queue = json!([{"placement":"context"},{"placement":"queued"},{"placement":"steering"}]);
+    stage.tell(Update::State(0, json!({"running":true,"queue":queue})));
+    assert_eq!(stage.act(|app, _, _| app.queue), 2);
+}
+
+/// The snapshot and later changes come from two streams, in any order.
+#[test]
+fn plugin_state_only_moves_forward() {
+    let (mut stage, _jobs) = Stage::alone();
+    let state = |stage: &mut Stage| stage.act(|app, _, _| (app.planning, app.desk.asks.len()));
+    let snapshot = |stage: &mut Stage, seq: u64, plan: bool| {
+        let model = json!({"asOf":seq,"plan":{"active":plan},"actionCards":null,
+            "userQuestions":continued(&[("a", "?")])});
+        stage.tell(Update::Snapshot(0, Default::default(), model));
+    };
+    let on = json!({"plan":{"active":true}});
+    stage.tell(Update::Projections(0, 11, on));
+    snapshot(&mut stage, 10, false);
+    assert_eq!(
+        state(&mut stage),
+        (true, 1),
+        "what did not change is still read"
+    );
+    snapshot(&mut stage, 12, false);
+    assert_eq!(state(&mut stage), (false, 1));
+    // Null means that the plugin is gone, a missing key means no change.
+    stage.tell(Update::Projections(0, 13, json!({"plan":{"active":true}})));
+    assert_eq!(state(&mut stage), (true, 1));
+    let gone = json!({"plan":null,"userQuestions":null});
+    stage.tell(Update::Projections(0, 14, gone));
+    assert_eq!(state(&mut stage), (false, 0));
+}
+
+/// Another session counts its records from the start.
+#[test]
+fn plugin_state_starts_over_with_a_session() {
+    let (mut stage, _jobs) = Stage::alone();
+    let on = || json!({"plan":{"active":true}});
+    stage.tell(Update::Projections(0, 900, on()));
+    let epoch = stage.act(|app, w, cx| {
+        app.select("other".into(), w, cx);
+        assert!(!app.planning);
+        app.epoch
+    });
+    stage.tell(Update::Projections(epoch, 3, on()));
+    assert!(stage.act(|app, _, _| app.planning));
+}
+
+/// The Harness does not say that a plugin took its state away.
+#[test]
+fn plugin_state_is_read_again_after_a_change() {
+    let (mut stage, jobs) = Stage::alone();
+    let state = json!({"plan":{"active":true},"userQuestions":continued(&[("a", "?")])});
+    stage.tell(Update::Projections(0, 9, state));
+    let changed = json!({"type":"emit","event":"plugin-manager/changed","args":[]});
+    stage.tell(Update::Interaction(changed));
+    let read = jobs.try_iter().find_map(|job| match job {
+        Job::Long(id, "session/projections", args, _) => Some((id, args)),
+        _ => None,
+    });
+    let (id, args) = read.unwrap();
+    assert_eq!(args["request"]["sessionId"], "test");
+    let left = || Ok(json!({"asOf":9,"plan":null,"actionCards":null,"userQuestions":null}));
+    let state = |stage: &mut Stage| stage.act(|app, _, _| (app.planning, app.desk.asks.len()));
+    stage.tell(Update::Long("other".into(), "session/projections", left()));
+    assert_eq!(
+        state(&mut stage),
+        (true, 1),
+        "it was read for another session"
+    );
+    stage.tell(Update::Long(id, "session/projections", left()));
+    assert_eq!(state(&mut stage), (false, 0));
+}
+
+/// Compaction can rewrite an old reply while a new one arrives.
+#[test]
+fn a_replacement_leaves_the_current_reply_alone() {
+    let (mut stage, _jobs) = Stage::alone();
+    let chunk = json!({"type":"chunk","chunk":{"type":"text-delta","text":"正在写"}});
+    stage.tell(Update::Delta(0, chunk));
+    let shown = |stage: &mut Stage| {
+        stage.act(|app, _, _| app.timeline.rows.iter().any(|row| row.body == "正在写"))
+    };
+    assert!(shown(&mut stage));
+    let kind = "assistant/message";
+    let old = json!({"turn":1,"message":{"content":[{"type":"text","text":"旧"}]}});
+    let mut event = json!({"seq":900_001,"time":1,"type":kind,"data":old});
+    event["surfaceOp"] = json!({"op":"replace","startSeq":5,"endSeq":5});
+    let update = |event: &Value| {
+        let seq = event["seq"].as_u64().unwrap();
+        Update::Event(0, seq, kind.into(), Batch::read(event), Value::Null)
+    };
+    stage.tell(update(&event));
+    assert!(shown(&mut stage));
+    event["seq"] = json!(900_002);
+    event.as_object_mut().unwrap().remove("surfaceOp");
+    stage.tell(update(&event));
+    assert!(!shown(&mut stage), "this is the reply itself");
+}
+
+/// The page of a call shows the schema that it was made with, as soon as the
+/// history has it.
+#[test]
+fn the_schema_page_follows_the_history() {
+    let (mut stage, _jobs) = Stage::alone();
+    let header = |seq: u64, version: &str| {
+        let tools = json!([{"name":"bash","about":version}]);
+        json!({"event":{"seq":seq,"type":"request/header","data":{"header":{"tools":tools}}}})
+    };
+    let call = json!({"turn":90,"step":1,"callId":"a","name":"bash","arguments":"{}"});
+    stage.tell(record(900_001, "tool/call", call));
+    stage.act(|app, w, cx| app.show_in_trace(&"a".into(), w, cx));
+    stage.click("tab-schema");
+    let shown = |stage: &mut Stage| {
+        stage.shows("");
+        stage.act(|app, _, _| app.ledger.inspected())
+    };
+    assert!(shown(&mut stage).contains("不可用"));
+    // An older page with the definition, and then a newer definition.
+    let older = json!({"records":[header(0, "old")]});
+    let older = crate::timeline::Page::read(&older);
+    stage.tell(Update::Older(0, Ok(older)));
+    assert!(shown(&mut stage).contains("old"));
+    let newer = &header(900_002, "new")["event"];
+    let batch = Batch::read(newer);
+    stage.tell(Update::Event(
+        0,
+        900_002,
+        "request/header".into(),
+        batch,
+        Value::Null,
+    ));
+    assert!(shown(&mut stage).contains("old"));
+}
+
+/// The next message must not run in a mode that was just switched off.
+#[test]
+fn leaving_plan_mode_comes_before_the_next_message() {
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Projections(0, 0, json!({"plan":{"active":true}})));
+    stage.click("plan-mode");
+    let off = jobs.try_iter().find_map(|job| match job {
+        Job::Long(id, "commands/execute", args, _) => Some((id, args["line"].clone())),
+        _ => None,
+    });
+    let (id, line) = off.unwrap();
+    assert_eq!(line, "/plan off");
+    let blocked = |stage: &mut Stage| stage.act(|app, _, _| app.blocked());
+    assert!(blocked(&mut stage));
+    let done = Ok(json!({"result":{"kind":"success"}}));
+    stage.tell(Update::Long(id, "commands/execute", done));
+    assert!(!blocked(&mut stage));
+}
+
+trait Pretty {
+    fn pretty(&self) -> String;
+}
+impl Pretty for Value {
+    fn pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap()
+    }
+}
+
+/// Many tools draw a progress symbol over itself, in color.
+#[test]
+fn progress_symbols_before_chinese_text_can_be_drawn() {
+    let (mut stage, _jobs) = Stage::alone();
+    let drawn = ["⠋", "⠙", "✔"].map(|symbol| format!("\u{1b}[32m{symbol}\u{1b}[39m"));
+    let output = drawn.join("\u{8}") + " 安装完成";
+    stage.call("bash", json!({}), Some(&output));
+    stage.act(|app, _, cx| app.reveal_call(&"c".into(), cx));
+    stage.act(|app, _, _| app.list.scroll_to_end());
+    assert!(stage.shows("call-body"));
+}

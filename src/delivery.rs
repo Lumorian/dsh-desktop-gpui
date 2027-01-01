@@ -83,7 +83,9 @@ pub fn refresh_for(event: &str) -> &'static [&'static str] {
         }
         "plugin-manager/changed"
         | "plugin-manager/install-state"
-        | "plugin-manager/update-state" => &["pluginManager/listPlugins"],
+        | "plugin-manager/update-state" => {
+            &["pluginManager/listPlugins", "pluginManager/listBundles"]
+        }
         "settings/document-updated" => &["settings/describe"],
         "schedule/changed" => &["schedule/list"],
         _ => &[],

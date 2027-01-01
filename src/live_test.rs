@@ -98,9 +98,9 @@ fn live_harness() {
                 Update::Delta(_, frame) => {
                     streamed |= frame["chunk"]["type"] == "text-delta";
                 }
-                Update::Event(_, _, kind, rows, _) => {
+                Update::Event(_, _, kind, batch, _) => {
                     if kind == "assistant/message" {
-                        committed = rows.iter().any(|r| r.body == "pong 中文");
+                        committed = batch.rows.iter().any(|r| r.body == "pong 中文");
                         break;
                     }
                     if kind == "turn/end" {
@@ -119,7 +119,7 @@ fn live_harness() {
                 )
                 .unwrap(),
         );
-        assert_eq!(page.rows.last().unwrap().body, "pong 中文");
+        assert_eq!(page.rows.back().unwrap().body, "pong 中文");
         let older_request = json!({
             "address":address(s(&id)),"maxMessages":PAGE,"beforeSeq":page.before.unwrap()
         });
@@ -129,6 +129,10 @@ fn live_harness() {
         );
         assert_eq!(older.rows.len(), 1);
         assert_eq!(older.rows[0].body, "ping");
+        assert!(
+            older.trace.records.len() > 1,
+            "context missing in the trace"
+        );
         switch.stop();
         drop(rx);
         assert!(
@@ -276,7 +280,10 @@ fn live_harness() {
         if large {
             assert!(timeline.before.is_some());
         } else {
-            assert!(timeline.rows.len() <= PAGE);
+            // Headings of turns come on top of the messages.
+            let heading = |r: &&crate::timeline::Row| r.role == crate::timeline::Role::Turn;
+            let messages = timeline.rows.iter().filter(|r| !heading(r)).count();
+            assert!(messages <= PAGE, "{messages}");
         }
         // Do this immediately after the first snapshot, before any prompt,
         // on a session that was persisted by a different process.
@@ -367,13 +374,14 @@ fn live_harness() {
         while !(accepted && received) {
             match recv() {
                 Update::Response("session/prompt", 2, Ok(_)) => accepted = true,
-                Update::Event(2, _, kind, rows, _) if kind == "user/message" => {
-                    attached |= rows
+                Update::Event(2, _, kind, batch, _) if kind == "user/message" => {
+                    attached |= batch
+                        .rows
                         .iter()
                         .any(|r| r.label == "附件" && r.body == "attachment.txt");
                 }
-                Update::Event(2, _, kind, rows, _) if kind == "assistant/message" => {
-                    assert_eq!(rows[0].body, "pong 中文");
+                Update::Event(2, _, kind, batch, _) if kind == "assistant/message" => {
+                    assert_eq!(batch.rows[0].body, "pong 中文");
                     received = true
                 }
                 Update::Event(2, _, kind, _, _) if kind == "turn/end" && !received => {
