@@ -118,13 +118,26 @@ impl Sheet {
     }
     /// Arguments and results are JSON more often than not.
     pub fn json_or_text(text: &str) -> Self {
-        match serde_json::from_str::<Value>(text) {
-            Ok(value) if value.is_object() || value.is_array() => Self {
-                copy: text.into(),
+        match parsed(text) {
+            Some(value) => Self {
+                copy: quiet(text.into()),
                 ..Self::json(&value)
             },
-            _ => Self::terminal(text),
+            None => Self::terminal(text),
         }
+    }
+    /// Why a call failed. Some tools only say it beside their output.
+    pub fn failure(call: &Call) -> Self {
+        let text = if call.output.trim().is_empty() {
+            call.error.as_str()
+        } else {
+            &call.output
+        };
+        let mut sheet = Self::terminal(text);
+        for line in &mut sheet.lines {
+            line.tint = Tint::Error;
+        }
+        sheet
     }
     pub fn diff(old: &str, new: &str, language: &str) -> Self {
         let mut sheet = Self::default();
@@ -182,16 +195,20 @@ impl Sheet {
         sheet.copy = new.into();
         sheet
     }
-    /// Command output with its SGR colors. Other control sequences are dropped.
+    /// Command output with its SGR colors. Other control sequences are dropped,
+    /// also from the copy.
     pub fn terminal(text: &str) -> Self {
         let mut pen = Ink::default();
-        let lines = text
-            .split_inclusive('\n')
-            .map(|line| terminal_line(line, &mut pen))
-            .collect();
+        let mut copy = String::with_capacity(text.len());
+        let lines = text.split_inclusive('\n').map(|line| {
+            let (text, inks) = redrawn(line, &mut pen);
+            copy.push_str(&text);
+            copy.extend(line.ends_with('\n').then_some('\n'));
+            terminal_line(&text, inks)
+        });
         Self {
-            lines,
-            copy: plain_text(text).into(),
+            lines: lines.collect(),
+            copy: copy.into(),
             ..Self::default()
         }
     }
@@ -306,20 +323,23 @@ fn escape(rest: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn plain_text(text: &str) -> String {
-    if !text.contains('\u{1b}') {
-        return text.into();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('\u{1b}') {
-        out.push_str(&rest[..at]);
-        rest = escape(&rest[at..]).1;
-    }
-    out + rest
+fn parsed(text: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    (value.is_object() || value.is_array()).then_some(value)
 }
 
-fn terminal_line(line: &str, pen: &mut Ink) -> Line {
+/// Without the characters that are not seen, but could control a terminal.
+fn quiet(text: Arc<str>) -> Arc<str> {
+    let control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if text.contains(control) {
+        text.replace(control, "").into()
+    } else {
+        text
+    }
+}
+
+/// What the terminal leaves of a line, and its colors.
+fn redrawn(line: &str, pen: &mut Ink) -> (String, Vec<(Range<usize>, Ink)>) {
     let line = line.trim_end_matches(['\n', '\r']);
     // Progress bars redraw one line. Only the last state is left on screen.
     let mut rest = line.rsplit('\r').next().unwrap_or(line);
@@ -330,7 +350,6 @@ fn terminal_line(line: &str, pen: &mut Ink) -> Line {
         let mut start = text.len();
         for c in rest[..end].chars() {
             match c {
-                '\t' => text.push_str("    "),
                 '\u{8}' => {
                     text.pop();
                     // Its color goes as well. What comes next has its own.
@@ -343,7 +362,7 @@ fn terminal_line(line: &str, pen: &mut Ink) -> Line {
                         inks.pop();
                     }
                 }
-                c if !c.is_control() => text.push(c),
+                c if c == '\t' || !c.is_control() => text.push(c),
                 _ => (),
             }
         }
@@ -359,11 +378,22 @@ fn terminal_line(line: &str, pen: &mut Ink) -> Line {
             rest = next;
         }
     }
-    let mut row = Line::new(&text, Tint::Plain);
+    (text, inks)
+}
+
+fn terminal_line(text: &str, mut inks: Vec<(Range<usize>, Ink)>) -> Line {
+    let mut row = Line::new(text, Tint::Plain);
     let end = row.text.len();
+    // Tabs are drawn wider, which moves the colors behind them.
+    let (mut at, mut wider) = (0, 0);
+    let mut moved = |to: usize| {
+        wider += text[at..to].matches('\t').count() * 3;
+        at = to;
+        to + wider
+    };
     // Only the start of a long line is drawn.
     inks.retain_mut(|(range, _)| {
-        range.end = range.end.min(end);
+        *range = moved(range.start)..moved(range.end).min(end);
         range.start < range.end
             && row.text.is_char_boundary(range.start)
             && row.text.is_char_boundary(range.end)
@@ -392,11 +422,29 @@ pub fn whole(call: &Call) -> String {
     let more = call.meta.as_ref().map(|meta| arguments(&meta.to_string()));
     let parts = [
         arguments(&call.raw),
-        plain_text(&call.output),
+        output_of(call).to_string(),
         more.unwrap_or_default(),
     ];
     let parts = parts.into_iter().filter(|part| !part.is_empty());
     parts.collect::<Vec<_>>().join("\n")
+}
+
+/// The output of a call as it is shown.
+fn output_of(call: &Call) -> Arc<str> {
+    let meta = call.meta.as_deref().unwrap_or(&Value::Null);
+    // Lines of files and JSON are not redrawn.
+    let listed = match call.name.as_str() {
+        "read" => meta["lines"].is_array(),
+        "grep" => meta["files"].is_array(),
+        "write" | "edit" | "str_replace_editor" => !diffs(meta).is_empty(),
+        _ => false,
+    };
+    match call.name.as_str() {
+        "bash" | "pwsh" | "run_code" | "cua_run_code" => Sheet::terminal(&call.output).copy,
+        _ if call.status == crate::calls::Status::Failed => Sheet::failure(call).copy,
+        _ if listed || parsed(&call.output).is_some() => quiet(call.output.clone()),
+        _ => Sheet::terminal(&call.output).copy,
+    }
 }
 
 /// Everything one call has to show, in the order dsh web shows it.
@@ -421,12 +469,7 @@ pub fn of_call(call: &Call) -> Sheet {
         _ if failed => {
             sheet.extend(Sheet::json_or_text(&call.raw));
             sheet.title("错误");
-            let text = if call.output.trim().is_empty() {
-                call.error.as_str()
-            } else {
-                &call.output
-            };
-            sheet.extend(Sheet::plain(text, Tint::Error));
+            sheet.extend(Sheet::failure(call));
         }
         "read" if meta["lines"].is_array() => {
             let lines = meta["lines"].as_array().unwrap();
@@ -535,9 +578,8 @@ pub fn of_call(call: &Call) -> Sheet {
 pub fn copy_of(call: &Call) -> Arc<str> {
     let args: Value = serde_json::from_str(&call.raw).unwrap_or_default();
     let meta = call.meta.as_deref().unwrap_or(&Value::Null);
-    match call.name.as_str() {
-        "bash" | "pwsh" | "run_code" | "cua_run_code" => plain_text(&call.output).into(),
-        _ if call.status == crate::calls::Status::Failed => call.output.clone(),
+    quiet(match call.name.as_str() {
+        _ if call.status == crate::calls::Status::Failed => output_of(call),
         "read" if meta["lines"].is_array() => {
             let lines = meta["lines"].as_array().into_iter().flatten();
             let lines: Vec<_> = lines.map(|line| s(&line["text"])).collect();
@@ -550,8 +592,8 @@ pub fn copy_of(call: &Call) -> Arc<str> {
         "todo_write" if args["todos"].is_array() => call.raw.clone(),
         "ask_user_question" => questions(&args, &call.output).copy,
         "exit_plan_mode" => s(&args["plan"]).into(),
-        _ => call.output.clone(),
-    }
+        _ => output_of(call),
+    })
 }
 
 fn diffs(meta: &Value) -> &[Value] {
@@ -653,7 +695,7 @@ mod tests {
         let red = &sheet.lines[0].inks[1];
         assert!(red.1.bold && red.1.color == Some(0xff0000) && red.0 == (3..6));
         assert_eq!(sheet.lines[2].inks[0].1.back, Some(0x010203));
-        assert_eq!(sheet.copy.as_ref(), "ok 坏\n10%\r100%\nx");
+        assert_eq!(sheet.copy.as_ref(), "ok 坏\n100%\nx");
         for broken in [
             "\u{1b}",
             "\u{1b}[",
@@ -757,9 +799,108 @@ mod tests {
     #[test]
     fn long_lines_are_cut_only_on_screen() {
         let log = "长".repeat(5000);
-        let sheet = Sheet::terminal(&log);
+        let sheet = Sheet::terminal(&format!("\u{1b}[31m{log}"));
         assert!(sheet.lines[0].text.len() < WIDTH + 8);
+        assert!(sheet.lines[0].inks.len() == 1 && sheet.lines[0].cut);
+        valid(&sheet);
         assert_eq!(sheet.copy.as_ref(), log);
+    }
+    #[test]
+    fn a_color_stays_on_its_text_behind_tabs() {
+        let sheet = Sheet::terminal("\ta\u{1b}[31mb\tc\u{1b}[0m\t\u{1b}[32md");
+        let line = &sheet.lines[0];
+        let colored = line.inks.iter().map(|(range, _)| &line.text[range.clone()]);
+        assert_eq!(colored.collect::<Vec<_>>(), ["b    c", "d"]);
+    }
+    /// Pasted into a terminal, a carriage return is the enter key. What was
+    /// drawn over would be a surprise as well.
+    #[test]
+    fn a_copy_is_what_is_shown() {
+        let call = |name: &str, args: &str, output: &str| {
+            let mut call = Call::new("a", name, args, 1, 1);
+            call.output = output.into();
+            call
+        };
+        for (output, left) in [
+            ("first\rsecond", "second"),
+            ("10%\r100%\r\nab\u{8}c\td\r\n", "100%\nac\td\n"),
+            ("a\t\u{8}b\u{8}\u{8}c", "c"),
+            ("\u{1b}[31ma\u{7}\0\u{1b}[0mb\u{7f}\u{9b}", "ab"),
+            ("\u{1b}[1\nmore", "\nmore"),
+        ] {
+            let lines = left.trim_end_matches('\n').replace('\t', "    ");
+            let sheet = Sheet::terminal(output);
+            assert_eq!(
+                (text(&sheet).join("\n"), &*sheet.copy),
+                (lines.clone(), left)
+            );
+            for (name, failed) in [("bash", false), ("bash", true), ("x", true), ("x", false)] {
+                let mut call = call(name, "{}", output);
+                if failed {
+                    call.status = crate::calls::Status::Failed;
+                }
+                let sheet = of_call(&call);
+                assert!(text(&sheet).join("\n").ends_with(&lines), "{name} {failed}");
+                assert_eq!(&*sheet.copy, left, "{name} {failed}");
+                assert!(whole(&call).ends_with(left), "{name} {failed}");
+            }
+        }
+        // In JSON it is only a space, but a shell does not know that.
+        let list = "[1,\r2]\r\n";
+        assert_eq!(&*of_call(&call("bash", "{}", list)).copy, "2]\n");
+        assert_eq!(&*of_call(&call("x", "{}", list)).copy, "[1,2]\n");
+        assert_eq!(&*Sheet::json_or_text(list).copy, "[1,2]\n");
+        // Elsewhere, both parts of such a line are shown.
+        let mut read = call("read", "{}", "1  first\rsecond");
+        read.meta = Some(Arc::new(
+            json!({"lines":[{"number":1,"text":"first\rsecond"}]}),
+        ));
+        let mut grep = call("grep", "{}", "a.rs\nfirst\rsecond");
+        let found = json!({"files":[{"path":"a.rs","matches":[{"line":"first\rsecond"}]}]});
+        grep.meta = Some(Arc::new(found));
+        let write = json!({"content":"first\rsecond"}).to_string();
+        let mut edit = call("edit", "{}", "2  first\rsecond");
+        let diff = json!({"path":"a.rs","oldText":"","newText":"first\rsecond"});
+        edit.meta = Some(Arc::new(json!({"diffs":[diff]})));
+        assert!(whole(&edit).contains("2  firstsecond"));
+        // Only the reader and the search report such lines. What others do with
+        // these names is not known, and their output is shown as it is drawn.
+        for name in ["lines", "files", "diffs"] {
+            let mut call = call("status", "{}", "10%\r100%");
+            call.meta = Some(Arc::new(json!({name:[]})));
+            let sheet = of_call(&call);
+            assert_eq!(text(&sheet).last(), Some(&"100%"), "{name}");
+            assert_eq!(&*sheet.copy, "100%", "{name}");
+            assert!(whole(&call).starts_with("100%\n"), "{name}");
+        }
+        for (call, left) in [
+            (read, "firstsecond"),
+            (grep, "a.rs\nfirstsecond"),
+            (call("write", &write, ""), "firstsecond"),
+            (
+                call("x", "{}", "{\"a\":1,\r\"b\":2}\r\n"),
+                "{\"a\":1,\"b\":2}\n",
+            ),
+        ] {
+            assert_eq!(&*of_call(&call).copy, left, "{}", call.name);
+            if call.name != "write" {
+                assert!(whole(&call).contains(left), "{}", call.name);
+            }
+        }
+    }
+    /// Some tools only say beside their output why they failed.
+    #[test]
+    fn the_reason_of_a_failure_can_be_copied() {
+        let mut call = Call::new("a", "write", r#"{"content":"text"}"#, 1, 1);
+        call.status = crate::calls::Status::Failed;
+        call.error = "no such file\r\n".into();
+        let sheet = of_call(&call);
+        let last = sheet.lines.last().unwrap();
+        assert_eq!(
+            (last.text.as_ref(), last.tint),
+            ("no such file", Tint::Error)
+        );
+        assert_eq!(&*sheet.copy, "no such file\n");
     }
     /// Titles and links end in two ways. Neither takes what follows with it.
     #[test]
@@ -769,8 +910,8 @@ mod tests {
         let title = "\u{1b}]0;title\u{7}";
         let output = format!("{link}link{end} one{title}\n{title}two\n\u{1b}]0;open\nthree");
         let text = "link one\ntwo\n\nthree";
-        assert_eq!(plain_text(&output), text);
         let sheet = Sheet::terminal(&output);
+        assert_eq!(sheet.copy.as_ref(), text);
         let lines: Vec<_> = sheet.lines.iter().map(|line| line.text.as_ref()).collect();
         assert_eq!(lines.join("\n"), text);
     }

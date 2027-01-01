@@ -676,9 +676,7 @@ impl Desktop {
         let build = move || match (&source, tab) {
             (Some(call), Tab::Summary) => sheet::of_call(call),
             (Some(call), Tab::Input) => Sheet::json_or_text(&call.raw),
-            (Some(call), Tab::Output) if call.status == Status::Failed => {
-                Sheet::plain(&call.output, Tint::Error)
-            }
+            (Some(call), Tab::Output) if call.status == Status::Failed => Sheet::failure(call),
             (Some(call), Tab::Output) => Sheet::json_or_text(&call.output),
             (Some(_), Tab::Schema) => match &shape {
                 Some(schema) => Sheet::json_or_text(schema),
@@ -788,9 +786,14 @@ impl Desktop {
                                 }))
                         }))
                         .when(!waiting, |x| {
-                            x.child(button("copy-record", "copy", "").on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                            }))
+                            x.child(
+                                button("copy-record", "copy", "")
+                                    .mark("copy-record")
+                                    .on_click(move |_, _, cx| {
+                                        let text = ClipboardItem::new_string(copy.to_string());
+                                        cx.write_to_clipboard(text);
+                                    }),
+                            )
                         })
                         .child(button("close-record", "close", "").on_click(cx.listener(
                             |this, _, _, cx| {

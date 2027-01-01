@@ -821,6 +821,24 @@ fn long_lines_open_as_text() {
     read(&mut stage, "whole-record");
 }
 
+/// What a progress bar drew over is not copied, also when the call failed.
+#[test]
+fn an_output_is_copied_as_it_is_shown() {
+    for failed in [false, true] {
+        let (mut stage, _jobs) = Stage::alone();
+        let call = json!({"turn":90,"step":1,"callId":"a","name":"x","arguments":"{}"});
+        let result = json!({"turn":90,"step":1,"message":{"toolCallId":"a","isError":failed,
+            "content":[{"type":"text","text":"first\rsecond"}]}});
+        stage.tell(record(900_001, "tool/call", call));
+        stage.tell(record(900_002, "tool/result", result));
+        stage.act(|app, w, cx| app.show_in_trace(&"a".into(), w, cx));
+        stage.click("tab-output");
+        stage.click("copy-record");
+        let copied = stage.act(|_, _, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        assert_eq!(copied, "second", "failed: {failed}");
+    }
+}
+
 /// The text of a message can be copied, whatever follows it.
 #[test]
 fn a_message_with_a_picture_can_be_copied() {
