@@ -765,6 +765,58 @@ fn a_deadline_of_the_harness_stops_when_it_agrees() {
     assert!(!ticks(&mut stage));
 }
 
+/// A question with its own card.
+fn decision(question: Value) -> Update {
+    Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+        "agentId":"test","request":{"questions":[question]}}),
+    )
+}
+/// The answer to it.
+fn decided(label: &str) -> Value {
+    let value = json!({"answers":[{"id":"q","selected":[label]}]});
+    json!({"clientId":"window","eventId":"e","outcome":{"kind":"result","value":value}})
+}
+
+/// Each button sends what it says, and only once.
+#[test]
+fn a_button_sends_the_decision_that_it_names() {
+    let sends = |question: &Value, buttons: &[&str]| {
+        let (mut stage, jobs) = Stage::alone();
+        stage.tell(decision(question.clone()));
+        for button in buttons.iter().chain(buttons.last()) {
+            stage.click(&format!("text {button}"));
+        }
+        let mut sent = requests(&jobs);
+        assert_eq!(sent.len(), 1, "{buttons:?}");
+        assert_eq!(sent[0].0, "$events/result");
+        sent.remove(0).1
+    };
+    let plan = json!({"id":"q","question":"?","detail":"步骤",
+        "intent":{"kind":"plan-review","approve":"run"},"options":[{"label":"run"}]});
+    assert_eq!(sends(&plan, &["同意执行"]), decided("run"));
+    let refused = &sends(&plan, &["要求修改"])["outcome"];
+    assert_eq!(
+        (&refused["kind"], &refused["error"]["code"]),
+        (&json!("rejected"), &json!("ASK_CANCELLED"))
+    );
+    for (app, remember) in [("app", "记住对此应用的选择"), ("", "记住我的选择")] {
+        let mut consent = json!({"id":"q","question":"?","intent":{"kind":"approval",
+            "approve":"yes","reject":"no","subject":{"name":app},
+            "remember":{"approve":"always","reject":"never"}}});
+        for (button, once, kept) in [("允许", "yes", "always"), ("拒绝", "no", "never")] {
+            assert_eq!(sends(&consent, &[button]), decided(once));
+            assert_eq!(sends(&consent, &[remember, button]), decided(kept));
+            let back = [remember, remember, button];
+            assert_eq!(sends(&consent, &back), decided(once));
+        }
+        consent["intent"]["remember"] = Value::Null;
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(decision(consent));
+        assert!(stage.shows("text 允许") && !stage.shows(&format!("text {remember}")));
+    }
+}
+
 /// A plan is shown in full, whatever its code blocks are called.
 #[test]
 fn a_plan_hides_no_block() {

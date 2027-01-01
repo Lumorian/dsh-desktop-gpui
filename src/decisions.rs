@@ -124,7 +124,7 @@ fn dark(id: &'static str, label: &str, enabled: bool) -> Stateful<Div> {
         .when(enabled, |x| {
             x.cursor_pointer().hover(|x| x.bg(rgb(0x30343a)))
         })
-        .child(label.to_owned())
+        .child(text(label.to_owned()))
 }
 fn light(id: &'static str, label: &str) -> Stateful<Div> {
     row()
@@ -137,7 +137,7 @@ fn light(id: &'static str, label: &str) -> Stateful<Div> {
         .border_color(rgb(LINE_COLOR))
         .cursor_pointer()
         .hover(|x| x.bg(rgb(PAPER)))
-        .child(label.to_owned())
+        .child(text(label.to_owned()))
 }
 
 impl Desktop {
@@ -1030,11 +1030,11 @@ impl Desktop {
                                 .id("remember")
                                 .cursor_pointer()
                                 .child(icon(if checked { "square-check" } else { "square" }))
-                                .child(if subject.is_empty() {
-                                    "记住我的选择"
+                                .child(text(if subject.is_empty() {
+                                    "记住我的选择".into()
                                 } else {
-                                    "记住对此应用的选择"
-                                })
+                                    "记住对此应用的选择".into()
+                                }))
                                 .on_click(on_ask(ask, cx, |this, at, _, _| {
                                     this.engage_ask(at);
                                     let ask = &mut this.desk.asks[at];
