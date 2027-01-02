@@ -741,7 +741,15 @@ impl Shells {
         self.wheel -= lines;
         if lines != 0. {
             let (column, row, _) = self.cell(event.position);
-            self.pass(cx, |screen| screen.wheel(lines as i32, column, row));
+            let meant = self.meant();
+            self.pass(cx, |screen| {
+                if meant {
+                    return screen.wheel(lines as i32, column, row);
+                }
+                // A program only gets something from who turned to it.
+                screen.scroll(lines as i32);
+                Vec::new()
+            });
         }
         cx.stop_propagation();
     }
@@ -1690,6 +1698,23 @@ mod tests {
                 shells.limits = Some(Limits::read(&Value::Null));
             });
         }
+        fn shown(&mut self) -> String {
+            self.act(|shells, _, _| shells.screen_text())
+        }
+        /// Turn the wheel by one line, over whatever is there. Returns what the
+        /// program gets.
+        fn wheel(&mut self) -> String {
+            let wheel = PlatformInput::Scroll(ScrollEvent {
+                position: self.stage.place("terminal-screen").center(),
+                delta: ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            });
+            (self.given)();
+            self.stage.early([wheel], |_, _, _| {});
+            let sent = (self.given)().into_iter();
+            let data = |(_, item): (_, Value)| item["data"].as_str().map(str::to_owned);
+            sent.filter_map(data).collect()
+        }
         /// The user types on, without a click.
         fn goes_on(&mut self) -> String {
             self.stage.key("up");
@@ -2354,6 +2379,7 @@ mod tests {
             let mut desk = desk();
             desk.listed(&["a", "b"]);
             desk.attached("b");
+            desk.stage.click("terminal-b");
             let wheel = PlatformInput::Scroll(ScrollEvent {
                 position: desk.stage.place("terminal-screen").center(),
                 delta: ScrollDelta::Lines(point(0., 1.)),
@@ -2376,6 +2402,32 @@ mod tests {
             let sent = (desk.given)().into_iter();
             let sent = sent.filter(|(_, item)| item["data"] == UP).count();
             assert_eq!(sent, usize::from(!replaced));
+        }
+        // Nor does it move anything in one that is there by itself. Only what
+        // is on screen goes up, and what the program has shown before is there.
+        let lines: Vec<_> = (0..200).map(|line| format!("line {line}")).collect();
+        let lines = lines.join("\r\n");
+        for (screen, selected) in [
+            (format!("{lines}\u{1b}[?1049h\u{1b}[?1007h"), UP),
+            (format!("{lines}\u{1b}[?1000h\u{1b}[?1006h"), "\u{1b}[<64;"),
+            (lines, ""),
+        ] {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.attached("b");
+            desk.stage.click("terminal-b");
+            desk.listed(&["a"]);
+            let info = json!({"id":"a","state":"running"});
+            desk.frame(json!({"type":"snapshot","writable":true,"info":info,"screen":screen}));
+            let before = desk.shown();
+            assert_eq!(desk.wheel(), "", "nobody turned to it");
+            // A full-screen program has nothing that could be shown instead.
+            let moved = desk.shown() != before;
+            assert_eq!(moved, selected != UP, "{selected}");
+            desk.stage.click("terminal-a");
+            let sent = desk.wheel();
+            assert!(sent.starts_with(selected), "{sent}");
+            assert_eq!(sent.is_empty(), selected.is_empty());
         }
         let mut desk = desk();
         // Who writes a message is not disturbed.
