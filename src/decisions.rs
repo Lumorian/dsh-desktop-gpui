@@ -428,7 +428,10 @@ impl Desktop {
         // front of this news or after it.
         if answered {
             let done = at.map(|at| self.take_ask(at));
-            self.desk.answered.extend(done);
+            // One that ended by the clock holds nothing that the user did, and
+            // must not take the place of one that does.
+            let used = |ask: &Ask| ask.engaged || !ask.leftover().is_empty();
+            self.desk.answered.extend(done.filter(used));
             let extra = self.desk.answered.len().saturating_sub(KEPT);
             self.desk.answered.drain(..extra);
         } else {
@@ -1529,7 +1532,6 @@ fn strip(label: &'static str, busy: bool) -> Div {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
-    use super::KEPT;
     use crate::{
         calls::{Call, Status},
         harness::{Job, Update},
@@ -1689,28 +1691,6 @@ mod tests {
         blocked(&mut stage, "unread-call");
         stage.key("escape");
         assert_eq!(sent(&jobs), ["rejected"]);
-    }
-    /// The news that an answer came too late can itself come late. Only many
-    /// other answers push out what was typed.
-    #[test]
-    fn an_answer_is_kept_however_late_the_news() {
-        for (others, left) in [(KEPT - 1, "first\ntyped"), (KEPT, "")] {
-            let (mut stage, _jobs) = Stage::alone();
-            let others = (0..others).map(|i| i.to_string());
-            for event in ["first".to_owned()].into_iter().chain(others) {
-                stage.tell(Update::Interaction(
-                    json!({"type":"waterfall","event":"user-questions/request","eventId":event,
-                    "agentId":"test","request":{"questions":[{"id":"q","question":event}],
-                        "wait":{"callId":event}}}),
-                ));
-                stage.act(|app, _, _| app.desk.asks[0].write("typed"));
-                stage.tell(Update::Answered("window".into(), event, Ok(Value::Null)));
-            }
-            let ended = json!({"type":"cancel","eventId":"first"});
-            stage.tell(Update::Interaction(ended));
-            let text = stage.act(|app, _, cx| app.composer.read(cx).value().to_string());
-            assert_eq!(text, left);
-        }
     }
     /// A result can be long. It is read when it is new, and not with all the
     /// other news.

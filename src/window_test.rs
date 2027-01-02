@@ -979,6 +979,43 @@ fn each_answer_can_be_too_late() {
     }
 }
 
+/// The news that an answer came too late can itself come late. Only many
+/// other answers push out what was typed. Those that the clock sent do not.
+#[test]
+fn an_answer_is_kept_however_late_the_news() {
+    for (others, left) in [(31, "first\ntyped"), (32, "")] {
+        let (mut stage, jobs) = Stage::alone();
+        let mut asks = |event: &str, used: bool| {
+            stage.tell(question(event, event, event));
+            if event == "first" {
+                stage.click("answer-text");
+                stage.write("typed");
+            }
+            if used {
+                stage.click("submit-answer");
+            } else {
+                let over = json!({"remainingMs":0});
+                stage.tell(Update::Watched(format!("ask:{event}"), Some(over)));
+                stage.cx.advance_clock(Duration::from_millis(500));
+                stage.cx.run_until_parked();
+            }
+            let sent = answers(&jobs).remove(0);
+            assert_eq!(sent["outcome"]["kind"] == "result", used);
+            stage.tell(taken(event));
+        };
+        asks("first", true);
+        for i in 0..32 {
+            asks(&format!("late-{i}"), false);
+        }
+        for i in 0..others {
+            asks(&i.to_string(), true);
+        }
+        let over = json!({"type":"cancel","eventId":"first"});
+        stage.tell(Update::Interaction(over));
+        assert_eq!(composed(&mut stage).0, left, "{others}");
+    }
+}
+
 /// An answer can be started before the Harness says how long it waits.
 #[test]
 fn an_early_start_stops_the_clock() {
