@@ -4,7 +4,7 @@
 use crate::{
     calls::Call,
     highlight::{self, Painter},
-    timeline::s,
+    timeline::{parse, s},
 };
 use gpui::SharedString;
 use serde_json::Value;
@@ -337,7 +337,7 @@ fn escape(rest: &str) -> (Option<&str>, &str) {
 }
 
 fn parsed(text: &str) -> Option<Value> {
-    let value: Value = serde_json::from_str(text).ok()?;
+    let value = parse(text).ok()?;
     (value.is_object() || value.is_array()).then_some(value)
 }
 
@@ -469,7 +469,7 @@ fn reveal(value: &mut Value) {
 /// The complete arguments of a call, for reading. Escaped line breaks would
 /// hide what a script does.
 pub fn arguments(raw: &str) -> String {
-    let Ok(Value::Object(fields)) = serde_json::from_str(raw) else {
+    let Ok(Value::Object(fields)) = parse(raw) else {
         return visible(raw).into();
     };
     let fields = fields.iter().map(|(name, value)| match value {
@@ -513,7 +513,7 @@ fn output_of(call: &Call) -> Arc<str> {
 
 /// Everything one call has to show, in the order dsh web shows it.
 pub fn of_call(call: &Call) -> Sheet {
-    let mut args: Value = serde_json::from_str(&call.raw).unwrap_or_default();
+    let mut args = parse(&call.raw).unwrap_or_default();
     // Nobody can judge what they do not see. A diff cares for that by itself.
     if !matches!(call.name.as_str(), "edit" | "write") {
         reveal(&mut args);
@@ -644,7 +644,7 @@ pub fn of_call(call: &Call) -> Sheet {
 
 /// What the copy button of a call takes. Needs no colors, which are slow.
 pub fn copy_of(call: &Call) -> Arc<str> {
-    let args: Value = serde_json::from_str(&call.raw).unwrap_or_default();
+    let args = parse(&call.raw).unwrap_or_default();
     let meta = call.meta.as_deref().unwrap_or(&Value::Null);
     quiet(match call.name.as_str() {
         _ if call.status == crate::calls::Status::Failed => output_of(call),
@@ -680,7 +680,7 @@ fn code_language(code: &str) -> &'static str {
 
 /// Questions with the recorded answers. Also reads late replies.
 pub fn questions(args: &Value, output: &str) -> Sheet {
-    let answers: Value = serde_json::from_str(output).unwrap_or_default();
+    let answers = parse(output).unwrap_or_default();
     let mut sheet = Sheet::default();
     let mut copy = String::new();
     for question in args["questions"].as_array().into_iter().flatten() {
@@ -820,6 +820,29 @@ mod tests {
         let diff = json!({"path":"a.rs","oldText":odd,"newText":format!("{odd}\n{odd}")});
         call.meta = Some(Arc::new(json!({"diffs":[diff]})));
         assert!(clear(&text(&of_call(&call)).join("\n")));
+    }
+    /// A model can write half an emoji. The Harness takes that as it is.
+    #[test]
+    fn half_an_emoji_hides_no_arguments() {
+        let call = |name: &str, raw: &str| Call::new("a", name, raw, 1, 1);
+        let shell = call("bash", r#"{"command":"ls","description":"a\ud83c"}"#);
+        assert_eq!(shell.target, "a\u{fffd}");
+        assert_eq!(text(&of_call(&shell)), ["ls"]);
+        let raw = r#"{"content":"b\ud83c","file_path":"a.rs"}"#;
+        let write = call("write", raw);
+        let long = raw.replace("a.rs", &"a".repeat(300));
+        assert_eq!(call("write", &long).subject().len(), 300);
+        let sheet = of_call(&write);
+        assert_eq!(
+            (text(&sheet), &*sheet.copy),
+            (vec!["b\u{fffd}"], "b\u{fffd}")
+        );
+        assert_eq!(arguments(raw), "content: b\u{fffd}\nfile_path: a.rs\n");
+        let other = of_call(&call("other", raw));
+        assert!(text(&other).join("").contains("\"b\u{fffd}\""));
+        let asked = json!({"questions":[{"id":"q","question":"?"}]});
+        let answer = r#"{"answers":[{"id":"q","selected":["\ud83c"]}]}"#;
+        assert_eq!(text(&questions(&asked, answer)).last(), Some(&"\u{fffd}"));
     }
     /// The number of a hidden character can also stand in the text itself.
     #[test]

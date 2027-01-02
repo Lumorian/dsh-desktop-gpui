@@ -3,7 +3,7 @@
 use crate::{
     harness::{Api, Cancel, Socket, open},
     sheet::{Ink, palette},
-    timeline::s,
+    timeline::{parse, s},
 };
 use alacritty_terminal::{
     Term,
@@ -910,7 +910,7 @@ impl Link {
                     if !message.is_text() {
                         continue;
                     }
-                    let mut packet: Value = serde_json::from_str(message.to_text()?)?;
+                    let mut packet = parse(message.to_text()?)?;
                     let stream = s(&packet["streamId"]).to_owned();
                     let signal = match s(&packet["type"]) {
                         "item" => Signal::Item(stream, packet["value"].take()),

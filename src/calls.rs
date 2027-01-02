@@ -2,7 +2,7 @@
 //! settle it. Chat and the trace draw the same state.
 use crate::{
     sheet::visible,
-    timeline::{clip, s},
+    timeline::{clip, parse, s},
 };
 use serde_json::Value;
 use std::{
@@ -75,7 +75,7 @@ pub struct Call {
 }
 
 fn target(name: &str, raw: &str) -> String {
-    let Ok(args) = serde_json::from_str::<Value>(raw) else {
+    let Ok(args) = parse(raw) else {
         return String::new();
     };
     let keys: &[&str] = match name {
@@ -272,7 +272,7 @@ impl Call {
     /// The file a call works on, never shortened. Two files can get the same
     /// change.
     pub fn subject(&self) -> String {
-        let args: Value = serde_json::from_str(&self.raw).unwrap_or_default();
+        let args = parse(&self.raw).unwrap_or_default();
         let path = ["file_path", "path"].map(|key| s(&args[key]).to_owned());
         let path = path.into_iter().find(|path| !path.is_empty());
         path.unwrap_or_else(|| self.target.clone())

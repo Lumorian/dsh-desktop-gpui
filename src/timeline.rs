@@ -19,6 +19,37 @@ const OPEN_TEXT: usize = 16 * 1024;
 pub fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
+/// JSON that JavaScript or a model has written. A text that was cut can have
+/// half an emoji there, as the number of a character that does not exist.
+pub fn parse(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text).or_else(|e| match without_halves(text) {
+        Some(text) => serde_json::from_str(&text),
+        None => Err(e),
+    })
+}
+/// The same JSON with U+FFFD for each half, if there is one.
+fn without_halves(text: &str) -> Option<String> {
+    let unit = |at: usize| {
+        let digits = text.get(at..)?.strip_prefix("\\u")?.get(..4)?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let (mut whole, mut from, mut at) = (String::new(), 0, 0);
+    while let Some(next) = text.get(at..).and_then(|rest| rest.find('\\')) {
+        at += next;
+        at += match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => 12,
+            (Some(0xd800..=0xdfff), _) => {
+                whole += &text[from..at];
+                whole += "\\ufffd";
+                from = at + 6;
+                6
+            }
+            // What is escaped can be another backslash.
+            _ => 2,
+        };
+    }
+    (from > 0).then(|| whole + &text[from..])
+}
 /// The first line, cut to a size that is cheap to shape.
 pub fn clip(text: &str, bytes: usize) -> String {
     let line = text
@@ -358,7 +389,7 @@ impl Batch {
             "step/start" => batch.edge = Edge::Step,
             "user/message" if d["source"]["kind"] == "user-question-reply" => {
                 let text = text_blocks(&d["content"]);
-                let reply: Value = serde_json::from_str(&text).unwrap_or_default();
+                let reply = parse(&text).unwrap_or_default();
                 let sheet = sheet::questions(&reply, &text);
                 blocks(sheet.copy.trim(), Role::User, "你", &mut batch.rows);
             }
@@ -1009,6 +1040,30 @@ mod tests {
     }
     fn event(seq: u64, kind: &str, data: Value) -> Value {
         json!({"event":{"seq":seq,"time":seq * 100,"type":kind,"data":data}})
+    }
+    #[test]
+    fn half_an_emoji_can_be_read() {
+        for (text, read) in [
+            (r"a\ud83c", "a\u{fffd}"),
+            (r"\udf89a\uD83C\udf89", "\u{fffd}a🎉"),
+            (r"\ud83c\ud83c\udf89\n", "\u{fffd}🎉\n"),
+            (r"\ud83c\u0041", "\u{fffd}A"),
+            // Here the letters are meant.
+            (r"\\ud83c\ud83c\\", "\\ud83c\u{fffd}\\"),
+        ] {
+            assert_eq!(parse(&format!(r#"["{text}"]"#)).unwrap(), json!([read]));
+        }
+        for broken in [r#"["\ud83c"#, r#"["\ud8"]"#, r#"["\ud83c\é"]"#] {
+            assert!(parse(broken).is_err());
+        }
+        // A late reply is JSON inside of a message.
+        let reply = r#"{"questions":[{"id":"q","question":"\ud83c？"}],"answers":[{"id":"q","selected":["好"]}]}"#;
+        let reply = json!({"source":{"kind":"user-question-reply"},"content":[{"type":"text","text":reply}]});
+        let page = json!({"records":[event(1, "user/message", reply)]});
+        assert_eq!(
+            shape(&Page::read(&page)),
+            [(Role::User, "\u{fffd}？\n好".into())]
+        );
     }
     fn reply(seq: u64, turn: u64, content: Value) -> Value {
         event(

@@ -5,7 +5,7 @@ use crate::{
     pictures::{Attached, PIXELS, Preview},
     place::Place,
     slash,
-    timeline::{Batch, PAGE, Page, Timeline, s},
+    timeline::{Batch, PAGE, Page, Timeline, parse, s},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_channel::Sender;
@@ -268,9 +268,9 @@ impl Api {
             if body.len() > limit {
                 return Err(PageTooLarge.into());
             }
-            serde_json::from_slice(&body)?
+            parse(std::str::from_utf8(&body)?)?
         } else {
-            r.json()?
+            parse(&r.text()?)?
         };
         ensure!(
             response["rpcId"] == id && response["type"] == "server-response",
@@ -472,7 +472,7 @@ impl Api {
             if !msg.is_text() {
                 continue;
             }
-            let mut packet: Value = serde_json::from_str(msg.to_text()?)?;
+            let mut packet = parse(msg.to_text()?)?;
             if packet["type"] == "error" {
                 bail!("{}", s(&packet["error"]["message"]));
             }
@@ -550,7 +550,7 @@ impl Api {
             if !msg.is_text() {
                 continue;
             }
-            let mut packet: Value = serde_json::from_str(msg.to_text()?)?;
+            let mut packet = parse(msg.to_text()?)?;
             match s(&packet["type"]) {
                 "error" | "end" if epoch == 0 && packet["streamId"] == workspace_stream => {
                     if tx.send_blocking(Update::WorkspaceOffline).is_err() {
@@ -1236,6 +1236,59 @@ mod tests {
         assert_eq!((&model["asOf"], &model["plan"]), (&json!(19), &Value::Null));
         let at = |name: &str| order.iter().position(|open| open == name).unwrap();
         assert!(at("session/observeProjections") < at("session/follow"));
+    }
+    /// The Harness cuts some texts after a number of UTF-16 units, such as those
+    /// of its `turnOutline`, which every snapshot has. Half of an emoji is left
+    /// then, and `JSON.stringify` writes that down as its number.
+    #[test]
+    fn half_an_emoji_ends_no_connection() {
+        let brings = |ws: &mut Mux, stream: &str, value: &str| {
+            let item = format!(r#"{{"type":"item","streamId":"{stream}","value":{value}}}"#);
+            ws.send(Message::text(item)).unwrap();
+        };
+        let (url, mux) = gateway();
+        let (tx, updates) = async_channel::unbounded();
+        let start = url.clone();
+        let jobs = worker::start_at(move || Ok(start), tx);
+        let update = || soon(|| updates.try_recv().ok());
+        assert!(matches!(update(), Update::Ready(_)));
+        let mut events = mux();
+        brings(
+            &mut events,
+            "events",
+            r#"{"type":"waterfall","a":"\ud83c"}"#,
+        );
+        assert!(matches!(update(), Update::Interaction(v) if v["a"] == "\u{fffd}"));
+        jobs.send(Job::Follow(1, "session".into())).unwrap();
+        let mut history = mux();
+        let outline = r#"{"turnOutline":[{"turn":1,"prompt":"a\ud83c…"}]}"#;
+        let state = format!(r#"{{"asOfSeq":1,"values":{outline}}}"#);
+        let snapshot = format!(r#"{{"type":"snapshot","records":[],"projections":{state}}}"#);
+        brings(&mut history, "follow", &snapshot);
+        assert!(matches!(update(), Update::Snapshot(..)));
+        let watch = Job::Watch("key".into(), "userQuestions/attachWait", json!({}));
+        jobs.send(watch).unwrap();
+        let mut watched = mux();
+        brings(&mut watched, "watch", r#""\ud83c""#);
+        assert!(matches!(update(), Update::Watched(_, Some(v)) if v == "\u{fffd}"));
+        // The model can have given a terminal its name.
+        let (_link, signals) = Link::open(url, "session".into());
+        let signal = || soon(|| signals.try_recv().ok());
+        assert!(matches!(signal(), Signal::Reply(..)));
+        let mut terminals = mux();
+        brings(&mut terminals, "roster", r#"[{"title":"\ud83c"}]"#);
+        assert!(matches!(signal(), Signal::Item(_, v) if v[0]["title"] == "\u{fffd}"));
+        // The same for what is asked for, such as older messages.
+        let api = serve(|_, body, stream| {
+            let records = json!({"ok":true,"value":{"records":["HALF…"]}});
+            let reply = reply(&body, records).replace("HALF", r"\ud83c");
+            let text = reply.split_once("\r\n\r\n").unwrap().1;
+            let _ = stream.write_all((head(text.len()) + text).as_bytes());
+        });
+        for limit in [None, Some(1000)] {
+            let page = api.rpc_bounded("session/page", json!({}), limit).unwrap();
+            assert_eq!(page["records"][0], "\u{fffd}…");
+        }
     }
     /// The history comes over another connection. A request for the open session
     /// says up to where it has to be read. Any other one is there before the
