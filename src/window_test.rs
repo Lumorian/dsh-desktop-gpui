@@ -2309,7 +2309,8 @@ fn a_double_click_on_the_last_card_does_not_reach_the_composer() {
         ("plan-mode", "commands/execute"),
     ] {
         let (mut stage, jobs) = Stage::alone();
-        stage.act(|app, _, _| (app.running, app.planning) = (true, true));
+        planning(&mut stage, PLAN);
+        stage.act(|app, _, _| app.running = true);
         compose(&mut stage, "not finished");
         guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
         stage.click("allow");
@@ -4192,8 +4193,7 @@ fn a_button_leaves_the_composer_alone() {
             ("", None),
         ] {
             let (mut stage, jobs) = Stage::alone();
-            let planning = json!({"plan":{"active":true}});
-            stage.tell(Update::Projections(0, 11, planning));
+            planning(&mut stage, PLAN);
             compose(&mut stage, "/plan off");
             stage.act(|app, w, cx| app.add_file(Attached::read("a.txt".into()), w, cx));
             stage.click("plan-mode");
@@ -6047,11 +6047,158 @@ fn the_schema_page_follows_the_history() {
     assert!(shown(&mut stage).contains("old"));
 }
 
+const PLAN: &str = "@deepseek-ai/dsh-plan-mode";
+/// The session is in plan mode, and some plugin has the command of that name.
+fn planning(stage: &mut Stage, plugin: &str) {
+    stage.tell(Update::Projections(0, 11, json!({"plan":{"active":true}})));
+    stage.tell(Update::Response("commands/list", 0, Ok(plan(plugin))));
+}
+fn plan(plugin: &str) -> Value {
+    json!([{"name":"compact"},{"name":"plan","definitionId":plugin,"input":{}}])
+}
+
+/// A button runs a command as well, by a name that another plugin can have.
+#[test]
+fn only_the_plan_command_itself_leaves_plan_mode() {
+    let own = || Ok(plan(PLAN));
+    let other = "「/plan」现在是另一个插件的指令";
+    for (list, outcome) in [
+        (own(), ""),
+        (Ok(plan("other/plan")), other),
+        (Ok(json!([{"name":"plan"}])), other),
+        (Ok(json!([{"name":"compact"}])), "当前会话没有「/plan」指令"),
+        (Err(anyhow::anyhow!("timeout")), "timeout"),
+    ] {
+        for known in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            let blocked = |stage: &mut Stage| stage.act(|app, _, _| app.blocked());
+            stage.tell(Update::Projections(0, 11, json!({"plan":{"active":true}})));
+            if known {
+                // Once it changed, what was known before no longer counts.
+                stage.tell(Update::Response("commands/list", 0, own()));
+                commands_changed(&mut stage);
+            }
+            requests(&jobs);
+            stage.click("plan-mode");
+            stage.click("plan-mode");
+            // Nothing else is sent before it is clear what happens.
+            assert!(blocked(&mut stage));
+            let sent = requests(&jobs).into_iter().map(|(method, _)| method);
+            assert_eq!(sent.collect::<Vec<_>>(), ["commands/list", "skills/list"]);
+            let list = match &list {
+                Ok(list) => Ok(list.clone()),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            };
+            // One that changed meanwhile does not count either.
+            commands_changed(&mut stage);
+            stage.tell(Update::Response("commands/list", 0, own()));
+            assert!(executed(&jobs).is_empty());
+            stage.tell(Update::Response("commands/list", 0, list));
+            let sent = executed(&jobs);
+            let error = composed(&mut stage).2;
+            assert!(stage.shows("plan-mode"));
+            if outcome.is_empty() {
+                let [(id, session, line, file)] = &sent[..] else {
+                    panic!("{sent:?}");
+                };
+                assert_eq!((&**session, &**line, &**file), ("test", "/plan off", ""));
+                assert_eq!(error, "");
+                assert!(blocked(&mut stage));
+                end(
+                    &mut stage,
+                    id,
+                    Some(Ok(json!({"result":{"kind":"success"}}))),
+                );
+            } else {
+                assert_eq!(sent, []);
+                let told = error.contains(outcome) && error.contains("计划模式未关闭");
+                assert!(told, "{error}");
+                assert!(!blocked(&mut stage));
+                // Only what is said about the draft stays for the next try.
+                commands_changed(&mut stage);
+                for note in ["", "about the draft"] {
+                    if !note.is_empty() {
+                        stage.act(|app, _, _| {
+                            app.failed.note = note.into();
+                            app.error = note.into();
+                        });
+                    }
+                    stage.click("plan-mode");
+                    assert_eq!(composed(&mut stage).2, note);
+                }
+                stage.tell(Update::Response("commands/list", 0, own()));
+                let id = &executed(&jobs)[0].0;
+                end(
+                    &mut stage,
+                    id,
+                    Some(Ok(json!({"result":{"kind":"success"}}))),
+                );
+            }
+            assert!(!blocked(&mut stage));
+        }
+    }
+}
+
+/// What the button asks for is over with its session or its connection.
+#[test]
+fn a_plan_button_does_nothing_for_another_session() {
+    let on = || json!({"plan":{"active":true}});
+    for away in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.tell(Update::Projections(0, 11, on()));
+        stage.click("plan-mode");
+        let epoch = match away {
+            true => {
+                enter(&mut stage, "other");
+                stage.act(|app, _, _| app.epoch)
+            }
+            false => {
+                stage.tell(Update::Disconnected(0, "closed".into()));
+                0
+            }
+        };
+        // A file can be taken away again, and a draft brought back.
+        assert!(!stage.act(|app, _, _| app.sending()));
+        stage.tell(Update::Response("commands/list", epoch, Ok(plan(PLAN))));
+        assert_eq!(executed(&jobs), []);
+    }
+    // Without a connection, it does not wait for a list.
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(Update::Projections(0, 11, on()));
+    stage.act(|app, _, _| app.jobs = None);
+    stage.click("plan-mode");
+    assert_eq!(composed(&mut stage).2, "未连接 Harness，计划模式未关闭");
+    // The button was pressed for the session that was on screen then.
+    for held in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        planning(&mut stage, PLAN);
+        let at = stage.place("plan-mode").center();
+        let other = move |app: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>| {
+            app.select("other".into(), w, cx);
+            let (epoch, state) = (app.epoch, json!({"asOf":0,"plan":{"active":true}}));
+            app.apply(Update::Snapshot(epoch, Default::default(), state), w, cx);
+            let list = Update::Response("commands/list", epoch, Ok(plan(PLAN)));
+            app.apply(list, w, cx);
+        };
+        if held {
+            stage.press_at(at);
+            stage.act(other);
+            assert_eq!(stage.place("plan-mode").center(), at);
+            stage.release_at(at);
+        } else {
+            stage.early_click_at(at, other);
+        }
+        assert_eq!(executed(&jobs), []);
+        stage.click("plan-mode");
+        assert_eq!(executed(&jobs)[0].1, "other");
+    }
+}
+
 /// The next message must not run in a mode that was just switched off.
 #[test]
 fn leaving_plan_mode_comes_before_the_next_message() {
     let (mut stage, jobs) = Stage::alone();
-    stage.tell(Update::Projections(0, 0, json!({"plan":{"active":true}})));
+    planning(&mut stage, PLAN);
     stage.click("plan-mode");
     let off = jobs.try_iter().find_map(|job| match job {
         Job::Long(id, "commands/execute", args, _) => Some((id, args["line"].clone())),

@@ -322,6 +322,8 @@ pub struct Slash {
     pub closed: String,
     /// A line that is sent once it is known what has its name.
     waiting: Option<Draft>,
+    /// Plan mode is left once it is known what its command is.
+    leaving: bool,
     /// Commands that have not finished, by the id of their request.
     running: HashMap<String, Sent>,
     /// Every command that a session has had. A line that names one stays a
@@ -397,7 +399,7 @@ impl Slash {
         self.meant.as_ref().filter(named)
     }
     pub fn busy(&self, session: &str) -> bool {
-        self.routing() || self.held(session)
+        self.routing() || self.leaving || self.held(session)
     }
     /// A line was sent, but it is not certain yet where it goes.
     pub fn routing(&self) -> bool {
@@ -425,6 +427,7 @@ impl Desktop {
     /// Nothing gets an answer any more. What was sent stays in its session.
     pub fn commands_disconnected(&mut self, reason: &str, cx: &App) {
         let waiting = self.slash.waiting.take();
+        self.slash.leaving = false;
         let running = std::mem::take(&mut self.slash.running);
         if let Some(sent) = waiting {
             self.not_sent(sent, format!("{reason} · 指令未发送，已保留草稿"), cx);
@@ -475,10 +478,16 @@ impl Desktop {
                 let list = list.as_array().cloned().unwrap_or_default();
                 self.slash.listed(&self.session, list);
                 self.names_known(w, cx);
+                if std::mem::take(&mut self.slash.leaving) {
+                    self.leave_plan();
+                }
             }
             Err(e) => {
                 if let Some(sent) = self.slash.waiting.take() {
                     self.not_known(sent, "指令", &e, cx);
+                }
+                if std::mem::take(&mut self.slash.leaving) {
+                    self.error = format!("无法读取指令列表，计划模式未关闭，请重试 · {e}");
                 }
             }
         }
@@ -933,25 +942,53 @@ impl Desktop {
         Some(format!("/{name} {hint} · {about}"))
     }
     /// Plan mode is easy to forget, and changes what a message does.
-    pub fn plan_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub fn plan_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.session.is_empty() || !self.planning {
             return None;
         }
+        let session = self.session.clone();
         let chip = button("plan-mode", "list-todo", "计划")
+            .id(SharedString::from(format!("plan-mode {session}")))
             .mark("plan-mode")
             .text_size(px(13.))
             .gap_1()
             .bg(rgb(0xeef3ff))
             .text_color(rgb(BLUE))
             .child(icon("x").size(px(11.)).text_color(rgb(BLUE)))
-            .on_click(once(cx.listener(|this, _, _, cx| {
-                // Nothing is sent in between, as if it were typed.
-                if !this.execute("/plan off", None, true) {
-                    this.error = "未连接 Harness，计划模式未关闭".into();
+            .on_click(once(cx.listener(move |this, _, _, cx| {
+                // Another one can be open by now.
+                if this.session == session {
+                    // What was said about the last try, but not about the draft.
+                    if this.error != this.failed.note {
+                        this.error.clear();
+                    }
+                    this.leave_plan();
+                    cx.notify();
                 }
-                cx.notify();
             })));
-        Some(chip)
+        Some(chip.into_any_element())
+    }
+    /// A command does that, and another plugin can have its name. Nothing else
+    /// is sent in between, as if the user had written it.
+    fn leave_plan(&mut self) {
+        if self.slash.commands.now.is_none() && self.jobs.is_some() {
+            self.slash.leaving = true;
+            self.load_lists();
+            return;
+        }
+        let commands = self.slash.commands.now.as_deref().unwrap_or_default();
+        let plan = find(commands, "plan").map(|plan| known(plan).map(|at| KNOWN[at].0));
+        let own = plan == Some(Some("plan-mode"));
+        let problem = if own && self.execute("/plan off", None, true) {
+            return;
+        } else if own || self.jobs.is_none() {
+            "未连接 Harness"
+        } else if plan.is_some() {
+            "「/plan」现在是另一个插件的指令，没有执行"
+        } else {
+            "当前会话没有「/plan」指令"
+        };
+        self.error = format!("{problem}，计划模式未关闭");
     }
 }
 
