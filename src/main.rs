@@ -511,6 +511,14 @@ impl Desktop {
         }
         true
     }
+    fn can_auto_select_workspace(&self, cx: &App) -> bool {
+        workspace::can_auto_select(
+            &self.session,
+            self.pending.as_deref(),
+            self.composer.read(cx).text().len(),
+            &self.attachments,
+        )
+    }
     fn current(&self) -> Option<&Value> {
         self.sessions.get(self.selected_row?)
     }
@@ -657,7 +665,11 @@ impl Desktop {
             let workspace = match self.registry.session_workspace() {
                 Ok(Some(id)) => id,
                 Ok(None) => {
-                    self.pick_folder(cx);
+                    if self.registry.folders.is_empty() {
+                        self.pick_folder(cx);
+                    } else {
+                        self.panel(Panel::Workspaces, cx);
+                    }
                     return;
                 }
                 Err(message) => {
@@ -782,7 +794,9 @@ impl Desktop {
                 if !self.registry.ready && !matches!(s(&v["type"]), "baseline" | "replace") {
                     return false;
                 }
-                let archive_changed = self.registry.apply(v);
+                let archive_changed = self
+                    .registry
+                    .apply_with_selection(v, self.can_auto_select_workspace(cx));
                 // Subscribe before requesting the default. Otherwise a deletion
                 // between the RPC and the first baseline has no remove frame.
                 if self.registry.ready
@@ -898,10 +912,7 @@ impl Desktop {
                     self.resuming = false;
                 }
                 if method == "workspace/initializeDefault" {
-                    let can_select = self.session.is_empty()
-                        && self.pending.is_none()
-                        && self.composer.read(cx).text().len() == 0
-                        && !self.attachments.contains_key("");
+                    let can_select = self.can_auto_select_workspace(cx);
                     let folder = result
                         .as_ref()
                         .map_or(&Value::Null, |data| &data["workspace"]);

@@ -90,6 +90,12 @@ struct Rejection {
     message: String,
 }
 
+impl Rejection {
+    fn matches(&self, base: &DirectoryBase) -> bool {
+        self.workspace == base.workspace && self.environment == base.id()
+    }
+}
+
 struct DirectoryCheck {
     revision: u64,
     // Only keep the previous value for environments that actually change
@@ -104,12 +110,15 @@ enum Missing {
     Removed,
 }
 
-// There is one initializeDefault request at startup. Only track changes
-// while its response could still affect the first session's destination.
-#[derive(Default)]
-struct DefaultRequest {
-    removed: HashSet<String>,
-    user_selected: bool,
+// Both the RPC reply and the ordered stream can introduce the first folder.
+// Neither may assign a destination to text or an attachment already in progress.
+pub fn can_auto_select(
+    session: &str,
+    pending: Option<&str>,
+    text_len: usize,
+    attachments: &HashMap<String, std::path::PathBuf>,
+) -> bool {
+    session.is_empty() && pending.is_none() && text_len == 0 && !attachments.contains_key("")
 }
 
 #[derive(Default)]
@@ -118,7 +127,7 @@ pub struct Registry {
     pub ready: bool,
     environments: HashMap<String, Value>,
     saving: Option<Saving>,
-    rejection: Option<Rejection>,
+    rejections: Vec<Rejection>,
     // Confirmed by a receipt or a fresh read, ahead of the ordered stream.
     // Keep the last stream value separate until we see the matching echo.
     awaiting: HashMap<String, Value>,
@@ -135,7 +144,8 @@ pub struct Registry {
     missing: HashMap<String, Missing>,
     membership: HashMap<String, usize>,
     selected: String,
-    initializing: Option<DefaultRequest>,
+    user_selected: bool,
+    removed_during_init: Option<HashSet<String>>,
     pub collapsed: HashSet<String>,
     pub flat: bool,
     archived: HashSet<String>,
@@ -218,7 +228,8 @@ impl Registry {
     // errors and from the status of background directory checks.
     pub fn reject_closed_save(&mut self, message: String) {
         if let Some(save) = self.saving.take() {
-            self.rejection = Some(Rejection {
+            self.rejections.retain(|r| !r.matches(&save.base));
+            self.rejections.push(Rejection {
                 environment: save.base.id().to_owned(),
                 workspace: save.base.workspace,
                 message,
@@ -227,11 +238,11 @@ impl Registry {
     }
 
     pub fn rejection(&self) -> Option<&String> {
-        self.rejection.as_ref().map(|r| &r.message)
+        self.rejections.last().map(|r| &r.message)
     }
 
     pub fn dismiss_rejection(&mut self) {
-        self.rejection = None;
+        self.rejections.pop();
     }
 
     pub fn saving(&self) -> bool {
@@ -241,7 +252,7 @@ impl Registry {
     pub fn offline(&mut self) {
         self.ready = false;
         // A gap in follow also invalidates any default-workspace receipt.
-        self.initializing = None;
+        self.removed_during_init = None;
         self.revoke();
         // Preserve the last confirmed display until the next baseline, but
         // revoke even drafts whose resources are identical after reconnect.
@@ -266,11 +277,9 @@ impl Registry {
             return;
         };
         let id = save.base.id();
-        self.rejection.take_if(|r| {
-            r.workspace == save.base.workspace
-                && r.environment == id
-                && receipt["environmentId"] == id
-        });
+        if receipt["environmentId"] == id && receipt["resources"].is_array() {
+            self.rejections.retain(|r| !r.matches(&save.base));
+        }
         let Some(current) = self.environments.get(id) else {
             return;
         };
@@ -502,7 +511,11 @@ impl Registry {
         changed
     }
 
-    pub fn apply(&mut self, mut v: Value) -> bool {
+    pub fn apply(&mut self, v: Value) -> bool {
+        self.apply_with_selection(v, true)
+    }
+
+    pub fn apply_with_selection(&mut self, mut v: Value, can_select: bool) -> bool {
         let mut archive_changed = false;
         match s(&v["type"]) {
             "replace" | "baseline" => {
@@ -516,12 +529,12 @@ impl Registry {
                     self.missing.clear();
                     self.before_follow.clear();
                 }
-                if let Some(request) = &mut self.initializing {
+                if let Some(removed) = &mut self.removed_during_init {
                     let present: HashSet<_> = items.iter().map(|f| s(&f["workspaceId"])).collect();
                     for folder in &self.folders {
                         let id = s(&folder["workspaceId"]);
                         if !present.contains(id) {
-                            request.removed.insert(id.to_owned());
+                            removed.insert(id.to_owned());
                         }
                     }
                 }
@@ -569,8 +582,8 @@ impl Registry {
                 }
             }
             "remove" => {
-                if let Some(request) = &mut self.initializing {
-                    request.removed.insert(s(&v["workspaceId"]).to_owned());
+                if let Some(removed) = &mut self.removed_during_init {
+                    removed.insert(s(&v["workspaceId"]).to_owned());
                 }
                 self.folders.retain(|f| {
                     if f["workspaceId"] != v["workspaceId"] {
@@ -618,7 +631,7 @@ impl Registry {
         }
         // If the selected workspace disappears, the draft still belongs to
         // it. Never silently send the draft to the next workspace in order.
-        if self.selected.is_empty() {
+        if can_select && self.selected.is_empty() {
             self.selected = self
                 .folders
                 .first()
@@ -640,34 +653,31 @@ impl Registry {
         if self.available(id).is_none() {
             return false;
         }
-        if let Some(request) = &mut self.initializing {
-            request.user_selected = true;
-        }
+        // A picker response can precede even the first baseline and RPC.
+        self.user_selected = true;
         id.clone_into(&mut self.selected);
         true
     }
     pub fn begin_default(&mut self) {
-        self.initializing = Some(DefaultRequest::default());
+        self.removed_during_init = Some(HashSet::new());
     }
     pub fn finish_default(&mut self, folder: &Value, can_select: bool) {
-        let Some(request) = self.initializing.take() else {
+        let Some(removed) = self.removed_during_init.take() else {
             return;
         };
         let Some(id) = folder["workspaceId"].as_str() else {
             return;
         };
-        if request.removed.contains(id)
-            || self.unavailable(folder)
-            || self.session_workspace().is_err()
-        {
+        if removed.contains(id) || self.unavailable(folder) || self.session_workspace().is_err() {
             return;
         }
         // A newly created default may beat follow. Never replace a newer
         // stream projection (title, environment, session membership).
         if !self.folders.iter().any(|f| f["workspaceId"] == id) {
-            self.apply(json!({"type":"upsert","workspace":folder}));
+            self.apply_with_selection(json!({"type":"upsert","workspace":folder}), false);
         }
-        if can_select && !request.user_selected && self.select(id) {
+        if can_select && !self.user_selected && self.available(id).is_some() {
+            id.clone_into(&mut self.selected);
             self.collapsed.remove(id);
         }
     }
@@ -1058,6 +1068,74 @@ mod tests {
     }
 
     #[test]
+    fn picker_selection_before_the_first_baseline_survives_startup() {
+        let mut reg = Registry::default();
+        let state = both(&environment(&["A"], 1), &other(&["D"]));
+        // workspace/create completed before the first follow baseline.
+        reg.apply(json!({"type":"upsert","workspace":state["items"][1]}));
+        assert!(reg.select("y"));
+        reg.apply(json!({"type":"baseline","value":state}));
+        reg.begin_default();
+        reg.finish_default(&state["items"][0], true);
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+    }
+
+    #[test]
+    fn an_attachment_or_pending_send_alone_protects_the_destination() {
+        let state = both(&environment(&["A"], 1), &other(&["D"]));
+        let mut files = HashMap::from([("elsewhere".to_string(), "other.txt".into())]);
+        assert!(can_auto_select("", None, 0, &files));
+        for pending in [Some(""), None] {
+            if pending.is_none() {
+                files.insert(String::new(), "draft.txt".into());
+            }
+            let mut reg = Registry::default();
+            reg.apply(json!({"type":"baseline","value":state}));
+            reg.begin_default();
+            reg.finish_default(&state["items"][1], can_auto_select("", pending, 0, &files));
+            assert_eq!(reg.session_workspace(), Ok(Some("w")));
+        }
+    }
+
+    #[test]
+    fn unassigned_draft_waits_for_a_choice_in_either_arrival_order() {
+        let state = snapshot(&environment(&["A"], 1));
+        let files = HashMap::from([(String::new(), "draft.txt".into())]);
+        let can_select = can_auto_select("", None, 0, &files);
+        for reply_first in [false, true] {
+            let mut reg = Registry::default();
+            reg.apply(json!({"type":"baseline","value":{"items":[]}}));
+            reg.begin_default();
+            let folder = &state["items"][0];
+            for reply in [reply_first, !reply_first] {
+                if reply {
+                    reg.finish_default(folder, can_select);
+                } else {
+                    reg.apply_with_selection(json!({"type":"replace","value":state}), can_select);
+                }
+                assert_eq!(reg.folders.len(), 1);
+                assert_eq!(reg.session_workspace(), Ok(None));
+            }
+            assert!(reg.select("w"));
+            assert_eq!(reg.session_workspace(), Ok(Some("w")));
+        }
+    }
+
+    #[test]
+    fn a_default_created_and_deleted_in_a_gap_cannot_be_reinserted() {
+        let (mut reg, edit) = setup();
+        reg.begin_default();
+        reg.offline();
+        reg.apply(json!({"type":"baseline","value":snapshot(&edit.base.original)}));
+        reg.finish_default(
+            &json!({"workspaceId":"y","defaultEnvironmentId":"other"}),
+            true,
+        );
+        assert_eq!(reg.folders.len(), 1);
+        assert_eq!(reg.session_workspace(), Ok(Some("w")));
+    }
+
+    #[test]
     fn default_receipt_cannot_replace_membership_or_cross_a_subscription_gap() {
         for event in ["replace", "reconnect", "rename", "reselect"] {
             let mut reg = Registry::default();
@@ -1171,6 +1249,14 @@ mod tests {
             assert_eq!(reg.session_workspace(), Err(RESELECT));
             assert!(!reg.select("y"));
             assert!(reg.edit("w").is_some());
+            // A delayed environment update supersedes the read, but does
+            // not prove that Y still exists. Even a positive reply is stale.
+            reg.apply(json!({"type":"environment","environment":state["environments"][1]}));
+            assert!(!reg.select("y"));
+            assert_eq!(reg.session_workspace(), Err(RESELECT));
+            reg.finish_check(retry, Ok(state.clone())).unwrap();
+            assert_eq!(reg.session_workspace(), Err(RESELECT));
+            let retry = reg.start_check().unwrap();
             let latest = if deleted {
                 snapshot(x)
             } else {

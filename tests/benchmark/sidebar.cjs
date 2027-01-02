@@ -82,6 +82,7 @@ const server = http.createServer(async (req, res) => {
         reply({default:{provider:'test', model:'test'}});
     } else if (method === 'session/create') {
         report({create:payload.args.request.workspaceId});
+        if (scenario === 'cross-late-reject') return reject('Chat unavailable');
         reply({sessionId:'created'});
     } else if (method === 'session/prompt') {
         const {sessionId, content} = payload.args.request;
@@ -91,6 +92,9 @@ const server = http.createServer(async (req, res) => {
         barrier = false;
         report('applied');
         reply({});
+    } else if (method === 'workspace/initializeDefault' && scenario === 'default-failure') {
+        release = () => reject('Failed');
+        report('blocked');
     } else if (method === 'workspace/initializeDefault' && (scenario === 'queue' || scenario.startsWith('default'))) {
         const workspace = scenario === 'default-new' ? {...folder, sessionIds:[]} : folder;
         release = () => reply(scenario === 'queue' ? {} : {workspace});
@@ -104,14 +108,14 @@ const server = http.createServer(async (req, res) => {
             current = saved;
             reply({environment:saved}); // Deliberately withhold the follow echo.
         };
-        if (environmentId === 'other') {
+        if (scenario === 'cross-late-reject' && paths.length === 2) {
+            ack = () => reject(environmentId === 'other' ? 'Y requires three folders' : 'X cannot remove C');
+        } else if (environmentId === 'other') {
             if (scenario === 'cross-reject') return reject('Environment Y no longer exists');
             second = saved;
             reply({environment:saved});
         } else if (scenario === 'reject' && paths[0] === '/A') {
             reject('Choose another main directory');
-        } else if (scenario === 'cross-late-reject' && !ack) {
-            ack = () => reject('Choose another main directory');
         } else if (scenario === 'malformed' && current === initial) {
             current = saved;
             res.end(JSON.stringify({type:'server-response', rpcId, result:{value:{environment:saved}}}));

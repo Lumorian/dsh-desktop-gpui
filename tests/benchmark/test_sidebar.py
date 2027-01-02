@@ -334,27 +334,83 @@ class SidebarTests(unittest.TestCase):
             self.assertEqual(self.receive(), ['/B', '/A'])  # No snapshot needed.
             self.wait_for(self.edit_button_visible, 'Corrected edit was not saved')
 
+    def error_text(self):
+        # Include the reason after the common RPC name, but not the clear button.
+        if self.chat_error():
+            return self.w.get_image(300, 65, 720, 34, X.ZPixmap, 0xffffffff).data
+
+    def reject_after_close(self, row=0):
+        previous = self.error_text()
+        self.click(450, 403 if previous else 368)
+        self.reopen_directories(row)
+        self.click(814, 440)
+        self.click(816, 595)
+        self.assertEqual(self.receive(), ['/D', '/E'] if row else ['/A', '/B'])
+        self.click(840, 194)
+        self.wait_for_home()
+        self.send('ack')
+        self.wait_for(lambda: self.error_text() not in (None, previous), 'Late rejection not shown')
+        return self.error_text()
+
+    def retry_directories(self, row):
+        self.reopen_directories(row)
+        self.click(711, 389)
+        self.click(816, 595)
+        self.assertEqual(self.receive(), ['/E', '/D', '/F'] if row else ['/B', '/A', '/C'])
+        self.wait_for(self.edit_button_visible, 'Retry not confirmed')
+
     def test_late_rejection_clears_only_after_retrying_the_same_workspace(self):
         with self.desktop('cross-late-reject'):
-            self.remove_c()
-            self.click(840, 194)
-            self.wait_for_home()
-            self.send('ack')
-            self.wait_for(self.chat_error, 'Rejection lost after closing the editor')
+            first = self.reject_after_close()
+            self.reject_after_close(1)
             self.click(450, 403)
             self.wait_for(self.banner_height, 'Rejection missing from workspace list')
-            self.reopen_directories(1)
-            self.click(711, 389)
-            self.click(816, 595)
-            self.assertEqual(self.receive(), ['/E', '/D', '/F'])
-            self.wait_for(self.edit_button_visible, 'Y save not confirmed')
-            self.assertTrue(self.banner_height(), 'Saving Y dismissed the error for X')
-            self.reopen_directories()
-            self.click(711, 389)
-            self.click(816, 595)
-            self.assertEqual(self.receive(), ['/B', '/A', '/C'])
-            self.wait_for(self.edit_button_visible, 'X retry not confirmed')
+            self.retry_directories(1)
+            self.assertTrue(self.banner_height(), 'Retrying Y dismissed the error for X')
+            self.click(840, 194)
+            self.wait_for(lambda: self.error_text() == first, 'X error did not return after retrying Y')
+            self.click(450, 403)
+            self.retry_directories(0)
             self.assertFalse(self.banner_height(), 'Successful retry left a stale rejection')
+
+    def test_dismiss_only_the_visible_rejection(self):
+        with self.desktop('cross-late-reject'):
+            first = self.reject_after_close()
+            self.reject_after_close(1)
+            self.click(1164, 82)
+            self.wait_for(lambda: self.error_text() == first, 'Dismissed more than the Y rejection')
+            self.click(1164, 82)
+            self.wait_for(lambda: not self.chat_error(), 'Could not dismiss the X rejection')
+
+    def test_chat_error_and_late_rejection_clear_independently(self):
+        with self.desktop('cross-late-reject'):
+            self.type_draft()
+            rejection = self.reject_after_close()
+
+            def fail_send():
+                self.click(1070, 519)  # One-line banner above the composer.
+                self.assertEqual(self.receive(), {'create':'w'})
+                self.wait_for(lambda: self.error_text() not in (None, rejection), 'No chat error')
+                return self.error_text()
+
+            first = fail_send()
+            self.click(1164, 82)
+            self.wait_for(lambda: self.error_text() == rejection, 'Clearing chat also cleared X')
+            fail_send()
+            self.click(450, 403)
+            self.retry_directories(0)
+            self.click(840, 194)
+            self.wait_for(lambda: self.error_text() == first, 'Retrying X also cleared chat')
+            self.click(1164, 82)
+            self.wait_for(lambda: not self.chat_error(), 'Retry failed to clear hidden X rejection')
+
+    def test_failed_default_initialization_displays_error(self):
+        with self.desktop('default-failure'):
+            self.assertFalse(self.chat_error())
+            self.send('release')
+            self.wait_for(self.chat_error, 'Failed initialization did not show an error')
+            self.click(1164, 82)
+            self.wait_for(lambda: not self.chat_error(), 'Initialization error did not clear')
 
     def test_snapshot_precedes_the_first_workspace_update(self):
         with self.desktop('arrival'):
@@ -395,11 +451,13 @@ class SidebarTests(unittest.TestCase):
             self.remove_c()
             self.delayed_replace()
             self.wait_for(self.banner_height, 'Heartbeats prevented the 15 s timeout', timeout=21)
-            # The 15 s budget includes the delayed passive login. Require a
-            # Pong within two ping intervals of closure.
+            # Start at login and allow for scheduling jitter, but reject
+            # closing 11 s after the snapshot (13.6 s total) or restarting
+            # the 15 s budget after login (17.6 s total).
             timing = self.receive()
-            self.assertGreaterEqual(timing['closed'], 13000)
-            self.assertLess(timing['closed'], 21000)
+            self.assertGreaterEqual(timing['closed'], 14250)
+            self.assertLess(timing['closed'], 16500)
+            # Require a Pong within two ping intervals of closure.
             self.assertLessEqual(timing['closed'] - timing['lastPong'], 2000)
             self.assertFalse(self.edit_button_visible())
             self.change_workspace('disconnect')  # Fresh baseline replaces the failed check.
@@ -633,18 +691,33 @@ class SidebarTests(unittest.TestCase):
                     self.type_draft()
                 self.send_draft(target)
 
+    def hold_first_default(self):
+        self.send('refresh')  # UI round trip while the initial baseline is held.
+        self.assertEqual(self.receive(), 'listed', 'Default requested before initial baseline')
+        self.send('baseline')  # No workspaces or session history.
+        self.assertEqual(self.receive(), 'blocked')
+        self.wait_for(lambda: (bounds := self.text_mask(270, 28).getbbox()) and bounds[1] > 0,
+                      'Ungrouped header did not render')
+        return self.text_mask(270, 28)
+
     def test_first_default_waits_for_baseline_but_not_for_follow_echo(self):
         with self.desktop('default-new'):
-            self.send('refresh')  # UI round trip while the initial baseline is held.
-            self.assertEqual(self.receive(), 'listed', 'Default requested before initial baseline')
-            self.send('baseline')  # No workspaces or session history.
-            self.assertEqual(self.receive(), 'blocked')
-            self.wait_for(lambda: (bounds := self.text_mask(270, 28).getbbox()) and bounds[1] > 0,
-                          'Ungrouped header did not render')
-            empty = self.text_mask(270, 28)
+            empty = self.hold_first_default()
             self.send('release')  # No corresponding workspace follow frame yet.
             self.wait_for(lambda: self.text_mask(270, 28) != empty, 'Default workspace did not appear')
             self.type_draft()
+            self.send_draft('w')
+
+    def test_first_default_cannot_assign_an_existing_draft_even_after_echo(self):
+        with self.desktop('default-new'):
+            empty = self.hold_first_default()
+            self.type_draft()
+            self.send('release')
+            self.wait_for(lambda: self.text_mask(270, 28) != empty, 'Default workspace did not appear')
+            self.change_workspace('late')
+            self.click(1070, 484)
+            self.wait_for(self.edit_button_visible, 'Send did not ask for a destination')
+            self.click(450, 346)
             self.send_draft('w')
 
 
