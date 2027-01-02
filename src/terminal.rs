@@ -10,8 +10,11 @@ use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point, Side},
-    selection::{Selection, SelectionType},
-    term::{Config, Osc52, TermMode, cell::Flags},
+    selection::{Selection, SelectionRange, SelectionType},
+    term::{
+        Config, Osc52, TermMode,
+        cell::{Cell, Flags},
+    },
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use anyhow::{Result, bail};
@@ -482,10 +485,38 @@ impl Screen {
             selection.update(point, if right { Side::Right } else { Side::Left });
         }
     }
-    pub fn selected(&self) -> Option<String> {
-        self.term
-            .selection_to_string()
-            .filter(|text| !text.is_empty())
+    /// The text that is shown as selected. What a program hides must not come
+    /// along unseen.
+    pub fn selected(&mut self) -> Option<String> {
+        let selection = self.term.selection.as_ref()?;
+        let whole = selection.ty == SelectionType::Lines;
+        let SelectionRange { start, end, .. } = selection.to_range(&self.term)?;
+        let grid = self.term.grid_mut();
+        let (edge, mut hidden) = (grid.last_column(), Vec::new());
+        for line in (start.line.0..=end.line.0).map(Line) {
+            for column in (0..=edge.0).map(Column) {
+                let cell = &mut grid[line][column];
+                let mut blank = Cell::default();
+                // The last column stays free if the next character needs two. At
+                // the end, the library copies one from another line for that.
+                let free = (line, column) == (end.line, edge)
+                    && cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+                if cell.flags.contains(Flags::HIDDEN) {
+                    blank.flags = cell.flags & Flags::WRAPLINE;
+                } else if !free {
+                    continue;
+                }
+                hidden.push((line, column, std::mem::replace(cell, blank)));
+            }
+        }
+        let mut text = self.term.bounds_to_string(start, end);
+        for (line, column, cell) in hidden {
+            self.term.grid_mut()[line][column] = cell;
+        }
+        if whole {
+            text.push('\n');
+        }
+        Some(text).filter(|text| !text.is_empty())
     }
     pub fn cursor(&self) -> Option<Cursor> {
         let content = self.term.renderable_content();
@@ -517,9 +548,12 @@ impl Screen {
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let selected = content
-                .selection
-                .is_some_and(|range| range.contains(cell.point));
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            let selected = content.selection.is_some_and(|range| {
+                // One half is enough to copy a wide character.
+                let half = Point::new(cell.point.line, cell.point.column + 1);
+                range.contains(cell.point) || wide && range.contains(half)
+            });
             let mut fore = color(cell.fg, flags.contains(Flags::DIM));
             let mut back = color(cell.bg, false);
             if flags.contains(Flags::INVERSE) {
@@ -529,7 +563,8 @@ impl Screen {
                 );
             }
             if selected {
-                back = Some(SELECTION);
+                // A program can choose any color for its text, also this one.
+                (fore, back) = (None, Some(SELECTION));
             }
             let ink = Ink {
                 color: fore,
@@ -539,12 +574,15 @@ impl Screen {
                 underline: flags.intersects(Flags::ALL_UNDERLINES),
             };
             let strike = flags.contains(Flags::STRIKEOUT);
-            let wide = flags.contains(Flags::WIDE_CHAR);
-            let hidden = flags.contains(Flags::HIDDEN) || cell.c == '\t';
-            let c = if hidden { ' ' } else { cell.c };
+            let hidden = flags.contains(Flags::HIDDEN);
+            let c = if hidden || cell.c == '\t' {
+                ' '
+            } else {
+                cell.c
+            };
             let columns = if wide { 2 } else { 1 };
             let column = cell.point.column.0;
-            let marks = cell.zerowidth().unwrap_or_default();
+            let marks = cell.zerowidth().filter(|_| !hidden).unwrap_or_default();
             // Combining marks change the glyph count, so they stand alone.
             let joins = !wide && marks.is_empty() && c.is_ascii();
             match runs.last_mut() {
@@ -1322,6 +1360,85 @@ mod tests {
         assert_eq!(t.selected().unwrap(), "23");
         t.write("x".into());
         assert!(t.selected().is_none() && t.text().starts_with("line 27"));
+    }
+    /// Whoever copies something has seen it.
+    #[test]
+    fn only_what_is_shown_as_selected_is_copied() {
+        for (text, shown) in [
+            ("a\u{1b}[8mhidden\u{1b}[28mb", "a      b"),
+            ("a\u{1b}[8m中文\u{1b}[28mb", "a    b"),
+            ("a\u{1b}[8me\u{301}\u{1b}[28me\u{301}", "a e\u{301}"),
+            ("a\u{1b}[8mhidden\u{1b}[28m\r\nb", "a\nb"),
+            // It goes on in the next line.
+            (
+                "a\u{1b}[8m1234567890123456789\u{1b}[28mb",
+                "a                   b",
+            ),
+        ] {
+            let mut t = attached(text);
+            t.select(0, 0, false, 1);
+            t.extend(19, 3, true);
+            assert_eq!(t.selected().unwrap().trim_end(), shown);
+            // The whole line.
+            t.select(0, 0, false, 3);
+            let line = shown.split('\n').next().unwrap();
+            assert_eq!(t.selected().unwrap(), format!("{line}\n"));
+        }
+        // In the first lines, a wide character has no room in the last column.
+        let mut screen = snapshot(concat!(
+            "一二三四五六七\r\n",
+            "\u{1b}[8mx八e\u{301}\u{1b}[28me\u{301}y\r\n",
+            "\u{1b}[8m\t九\u{1b}[28m\r\nz\tz",
+        ));
+        screen["info"]["cols"] = json!(7);
+        screen["info"]["rows"] = json!(7);
+        let mut t = Screen::new(Info::default());
+        t.frame(&screen);
+        assert_eq!(t.size(), (7, 7));
+        // Each half of a cell can be the start or the end.
+        let all = || (0..7 * 7 * 2).map(|at| (at / 2 % 7, at / 14, at % 2 == 1));
+        let dark = |text: &str| text.split_whitespace().collect::<String>();
+        let whole = |t: &mut Screen| {
+            t.select(0, 0, false, 1);
+            t.extend(6, 6, true);
+            t.selected().unwrap()
+        };
+        let text = "一二三四五六七\n    e\u{301}y\n\t\nz\tz";
+        assert_eq!(whole(&mut t), text);
+        for (from, to) in all().flat_map(|from| all().map(move |to| (from, to))) {
+            t.select(from.0, from.1, from.2, 1);
+            t.extend(to.0, to.1, to.2);
+            let rows = t.rows();
+            let runs = rows.iter().flatten();
+            let shown = runs.filter(|run| run.ink.back == Some(SELECTION));
+            let shown: String = shown.map(|run| run.text.as_str()).collect();
+            let copied = t.selected().unwrap_or_default();
+            assert_eq!(dark(&copied), dark(&shown), "{from:?} to {to:?}");
+        }
+        // To copy something changes nothing.
+        assert_eq!(whole(&mut t), text);
+    }
+    /// A program can also hide its text by the color. Whoever selects it sees
+    /// what they copy.
+    #[test]
+    fn what_is_selected_can_be_read_in_any_color() {
+        let [r, g, b] = [16, 8, 0].map(|shift| (SELECTION >> shift) & 0xff);
+        let same = format!("2;{r};{g};{b}");
+        for color in [
+            format!("38;{same}"),
+            format!("38;{same};48;{same}"),
+            "7".into(),
+        ] {
+            let mut t = attached(&format!("a\u{1b}[{color}mtext\u{1b}[mb"));
+            t.select(0, 0, false, 1);
+            t.extend(5, 0, true);
+            let rows = t.rows();
+            let [run] = &rows[0][..] else {
+                panic!("{color}: {rows:?}");
+            };
+            assert_eq!((run.ink.color, run.ink.back), (None, Some(SELECTION)));
+            assert_eq!(t.selected().unwrap(), run.text);
+        }
     }
     #[test]
     fn wheel_reaches_full_screen_programs() {

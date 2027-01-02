@@ -658,7 +658,7 @@ impl Shells {
         cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.active.as_ref().and_then(Screen::selected) {
+        if let Some(text) = self.active.as_mut().and_then(Screen::selected) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
