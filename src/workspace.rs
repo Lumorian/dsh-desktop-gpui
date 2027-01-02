@@ -144,7 +144,7 @@ pub struct Registry {
     // The passive read may see a deletion before the main stream does.
     missing: HashMap<String, Missing>,
     membership: HashMap<String, usize>,
-    selected: String,
+    pub selected: String,
     user_selected: bool,
     selection_version: u64,
     removed_during_init: Option<HashSet<String>>,

@@ -1,7 +1,7 @@
 //! Reproducible, offline scroll workload using the real GPUI list.
 use super::*;
 use std::time::Instant;
-use timeline::{Role, Row};
+use timeline::Batch;
 pub struct Bench {
     stream: bool,
     last: Instant,
@@ -9,9 +9,51 @@ pub struct Bench {
     pub draws: usize,
 }
 
-pub fn setup(app: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>) -> bool {
-    let mut args = std::env::args().skip(1);
-    let mode = args.next().unwrap_or_default();
+/// Records of one turn: a question, a tool call and a formatted reply. They
+/// take the same path as those of a real session.
+fn turn(number: usize) -> Vec<Value> {
+    let question = format!("第 {number} 轮 · 检查分页加载后，滚动位置能否保持稳定。");
+    let reply = concat!(
+        "已加载更早的消息。**当前视口**会保留在原先阅读的位置。\n",
+        "新回复到达后，可以点击右上方的向下箭头回到 `最新消息`。\n\n",
+        "```rust\nlet end = list.item_count(); // measured\n```\n"
+    );
+    let text = |text: &str| json!([{"type":"text","text":text}]);
+    let call = format!("call-{number}");
+    [
+        ("turn/start", json!({})),
+        ("user/message", json!({"source":{"kind":"user"},"content":text(&question)})),
+        (
+            "tool/call",
+            json!({"callId":call,"name":"read","arguments":"{\"file_path\":\"/demo/src/timeline.rs\"}"}),
+        ),
+        (
+            "tool/result",
+            json!({"message":{"toolCallId":call,"content":text("Loaded 32 messages · 128 events")}}),
+        ),
+        (
+            "assistant/message",
+            json!({"message":{"id":format!("reply-{number}"),"content":text(reply)}}),
+        ),
+        ("turn/end", json!({"reason":{"kind":"completed"}})),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (kind, mut data))| {
+        data["turn"] = json!(number);
+        json!({"seq":number * 6 + i,"time":number * 6000 + i * 900,"type":kind,"data":data})
+    })
+    .collect()
+}
+
+pub fn setup(
+    app: &mut Desktop,
+    args: &[String],
+    w: &mut Window,
+    cx: &mut Context<Desktop>,
+) -> bool {
+    let mut args = args.iter();
+    let mode = args.next().cloned().unwrap_or_default();
     if !matches!(mode.as_str(), "--demo" | "--bench" | "--bench-stream") {
         return false;
     }
@@ -29,40 +71,15 @@ pub fn setup(app: &mut Desktop, w: &mut Window, cx: &mut Context<Desktop>) -> bo
         .push(json!({"sessionId":"test","title":"长会话滚动测试","cwd":"/demo/workspace"}));
     app.selected_row = Some(0);
     app.filter();
-    for i in 0..count {
-        let (role, label, body) = match i % 4 {
-            0 => (
-                Role::User,
-                "你",
-                format!(
-                    "第 {} 轮 · 检查分页加载后，滚动位置能否保持稳定。",
-                    i / 4 + 1
-                ),
-            ),
-            1 => (Role::Tool, "调用  /  read_file", "src/timeline.rs".into()),
-            2 => (
-                Role::Tool,
-                "工具结果",
-                "Loaded 32 messages · 128 events".into(),
-            ),
-            _ => (
-                Role::Assistant,
-                "DeepSeek",
-                concat!(
-                    "已加载更早的消息。当前视口会保留在原先阅读的位置。\n",
-                    "新回复到达后，可以点击右上方的向下箭头回到最新消息。"
-                )
-                .into(),
-            ),
-        };
-        app.timeline.rows.push_back(Row {
-            role,
-            label: label.into(),
-            body,
-            detail: None,
-        });
+    for number in 1.. {
+        if app.timeline.rows.len() >= count {
+            break;
+        }
+        for record in turn(number) {
+            app.timeline.commit(Batch::read(&record));
+        }
     }
-    app.list.reset(count);
+    app.list.reset(app.timeline.rows.len());
     app.list.scroll_to_end();
     if mode != "--demo" {
         let stream = mode == "--bench-stream";

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -65,5 +66,6 @@ with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("12
       name: dsh-desktop-test-probe
 """)
     profile = ["--release"] if env.get("DSH_TEST_RELEASE") else []
-    subprocess.run(["cargo", "test", *profile, "--locked", "--offline", "live_harness", "--", "--ignored", "--nocapture"],
+    flags = shlex.split(env.get("DSH_CARGO_FLAGS", ""))
+    subprocess.run(["cargo", "test", *profile, "--locked", "--offline", *flags, "live_harness", "--", "--ignored", "--nocapture"],
                    env=env, check=True, timeout=150)
