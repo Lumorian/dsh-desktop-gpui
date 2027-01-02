@@ -29,6 +29,8 @@ pub struct Bundles {
     adding: bool,
     /// What the Harness found, with the address that it was asked for.
     inspection: Option<(String, Value)>,
+    /// The typed address has a login, and the user is done with writing it.
+    hidden: bool,
     confirm: Option<(String, Change)>,
     /// What the Harness is working on. Package changes run one at a time.
     busy: Option<String>,
@@ -230,6 +232,7 @@ impl Bundles {
             spec,
             adding: false,
             inspection: None,
+            hidden: false,
             confirm: None,
             busy: None,
             request: String::new(),
@@ -341,6 +344,7 @@ impl Desktop {
             return;
         }
         self.bundles.inspection = None;
+        self.bundles.hidden = public_address(&spec) != spec;
         let args = json!({"spec":spec});
         self.bundle_job("正在检查…".into(), spec, "pluginManager/inspect", args);
         cx.notify();
@@ -617,6 +621,36 @@ impl Desktop {
                 }),
         )
     }
+    /// Where the user writes an address. One with a login is only there as long
+    /// as they write, or when they ask for it.
+    fn address_field(&self, busy: bool, cx: &mut Context<Self>) -> Div {
+        if !self.bundles.hidden {
+            let input = Input::new(&self.bundles.spec).disabled(busy);
+            return div().flex_1().mark("spec").child(input);
+        }
+        let address = public_address(self.bundles.spec.read(cx).value().trim());
+        let note = "登录信息已隐藏";
+        row()
+            .flex_1()
+            .min_w_0()
+            .pl_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(LINE_COLOR))
+            .child(fill().mark(format!("text {address}")).child(address))
+            .child(small(note).flex_shrink_0().mark(format!("text {note}")))
+            .when(!busy, |x| {
+                x.child(
+                    button("edit-spec", "pencil", "编辑")
+                        .mark("edit-spec")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.bundles.hidden = false;
+                            this.bundles.spec.update(cx, |input, cx| input.focus(w, cx));
+                            cx.notify();
+                        })),
+                )
+            })
+    }
     fn add_bundle(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.bundles.busy.is_some();
         let card = col()
@@ -632,11 +666,7 @@ impl Desktop {
             ))
             .child(
                 row()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.bundles.spec).disabled(busy)),
-                    )
+                    .child(self.address_field(busy, cx))
                     .child(
                         button("inspect-spec", "search", "检查")
                             .mark("inspect-spec")

@@ -2495,6 +2495,60 @@ fn the_version_on_the_card_is_the_one_that_is_installed() {
     }
 }
 
+/// Who can install a package may not be the only one who sees the screen. A
+/// login is there while the user writes it, and when they ask for it.
+#[test]
+fn a_checked_address_does_not_show_its_login() {
+    let secret = "git+https://me:secret@example.com/real";
+    let address = "git+https://example.com/real";
+    let found = json!({"status":"accepted","kind":"git","bundle":null,"registry":"r",
+        "host":"example.com"});
+    let refused = json!({"status":"refused","problem":"network"});
+    for reply in [
+        Ok(found.clone()),
+        Ok(refused),
+        Err(anyhow::anyhow!("timeout")),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        open_plugins(&mut stage);
+        stage.click("add-bundle");
+        stage.write(secret);
+        assert!(stage.shows("spec") && !stage.shows("edit-spec"));
+        // It is the same for a check that is started with Enter.
+        stage.key("enter");
+        let shown = format!("text {address}");
+        let hidden = |stage: &mut Stage| stage.shows(&shown) && !stage.shows("spec");
+        assert!(hidden(&mut stage) && !stage.shows("edit-spec"), "it runs");
+        stage.tell(Update::Long(secret.into(), "pluginManager/inspect", reply));
+        assert!(hidden(&mut stage));
+        // What is typed now has nowhere to go.
+        stage.write("x");
+        requests(&jobs);
+        stage.click("inspect-spec");
+        assert_eq!(requests(&jobs)[0].1, json!({"spec":secret}));
+        plugins(&mut stage, (secret, "pluginManager/inspect", found.clone()));
+        assert!(stage.shows("text 登录信息已隐藏"));
+        stage.act(|_, w, cx| w.blur(cx));
+        stage.click("edit-spec");
+        assert!(stage.shows("spec") && !stage.shows("edit-spec"));
+        // To look at it changes nothing. To write there does.
+        assert!(stage.shows("install-bundle"));
+        stage.write("2");
+        assert!(stage.shows("spec") && !stage.shows("install-bundle"));
+        stage.key("enter");
+        assert_eq!(requests(&jobs)[0].1, json!({"spec":format!("{secret}2")}));
+    }
+    // There is nothing to hide in the others.
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write(address);
+    stage.click("inspect-spec");
+    assert!(stage.shows("spec"));
+    plugins(&mut stage, (address, "pluginManager/inspect", found));
+    assert!(stage.shows("spec") && !stage.shows("edit-spec"));
+}
+
 /// An address can be written so that it seems to name another host.
 #[test]
 fn the_host_that_a_plugin_comes_from_is_shown() {
