@@ -51,7 +51,7 @@ struct Outcome {
 impl Outcome {
     /// Words for a finished change, from what the Harness reports.
     fn read(v: &Value) -> Self {
-        let target = s(&v["target"]);
+        let target = public_address(s(&v["target"]));
         let kind = s(&v["packageResult"]["kind"]);
         // The Harness names every package that is still undecided, also when
         // something else went wrong. Permission would not help then.
@@ -104,7 +104,7 @@ impl Outcome {
         };
         // No option keeps the Harness from asking the next one it knows.
         if let Some([_, .., used]) = v["registries"].as_array().map(Vec::as_slice) {
-            let used = used.as_str().unwrap_or("默认安装源");
+            let used = public_address(used.as_str().unwrap_or("默认安装源"));
             let end = if text.ends_with('。') { "" } else { "。" };
             text += &format!("{end}首选源不可用，已改用 {used}");
         }
@@ -128,14 +128,27 @@ impl Outcome {
 /// A text as it can be shown: its addresses without a secret. What counts as
 /// one is the same as for the Harness.
 fn public(text: &str) -> String {
+    without_login(text, char::is_whitespace)
+}
+/// The same for an address that stands alone. No space ends it.
+fn public_address(text: &str) -> String {
+    without_login(text, |_| false)
+}
+fn without_login(text: &str, ends: fn(char) -> bool) -> String {
     let (mut shown, mut rest) = (String::new(), text);
     while let Some(at) = rest.find("://") {
         let (scheme, address) = rest.split_at(at + 3);
         let before = scheme.to_ascii_lowercase();
         let web = before.ends_with("http://") || before.ends_with("https://");
-        let mut parts = address.split(|c: char| c == '/' || c.is_whitespace());
+        // For these, "\" is a "/", and a longer row of them is the same as two.
+        let slash = |c: char| c == '/' || (web && c == '\\');
+        let start = address.find(|c| !(web && slash(c)));
+        let (slashes, address) = address.split_at(start.unwrap_or(address.len()));
+        // A login comes before the host. An "@" after that is no part of it.
+        let mut parts = address.split(|c| slash(c) || matches!(c, '?' | '#') || ends(c));
         let host = parts.next().unwrap_or("");
         shown += scheme;
+        shown += slashes;
         rest = match host.rfind('@') {
             // The name alone can be a token here.
             Some(at) if web => &address[at + 1..],
@@ -187,7 +200,7 @@ fn identity(v: &Value) -> String {
     format!("包名 {} · 来源 {}", s(&v["name"]), source_of(v))
 }
 fn source_of(v: &Value) -> String {
-    public(match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
+    public_address(match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
         ("", _) if v["availability"] == "installation" => "随 DSH 提供",
         ("", "") => "未知",
         ("", target) => target,
@@ -655,14 +668,16 @@ impl Desktop {
         let version = match (s(&found["version"]), s(&found["registry"])) {
             ("", _) => String::new(),
             (version, registry) if found["kind"] == "registry" && !registry.is_empty() => {
-                format!("v{version} · 首选源 {}", public(registry))
+                format!("v{version} · 首选源 {}", public_address(registry))
             }
             (version, _) => format!("v{version}"),
         };
         let title = match s(&found["name"]) {
-            "" => public(spec),
+            "" => public_address(spec),
             name => name.to_owned(),
         };
+        // An address can look as if it named another one.
+        let host = found["host"].as_str().map(|host| format!("下载自 {host}"));
         let target = target(spec, found);
         // The same for a package that was checked again.
         let asked = SharedString::from(target.to_string());
@@ -676,6 +691,7 @@ impl Desktop {
                             row()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .mark(format!("text {title}"))
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(title),
@@ -684,6 +700,7 @@ impl Desktop {
                                     x.child(small(version.clone()).mark(format!("text {version}")))
                                 }),
                         )
+                        .children(host.map(|text| whole(text.clone()).mark(format!("text {text}"))))
                         .child(small(s(&found["description"]).to_owned()))
                         .when(found["bundle"].is_null(), |x| {
                             x.child(small("下载后才能确认它是不是插件。"))
@@ -978,7 +995,7 @@ fn entry(
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, group};
+    use super::{Outcome, group, source_of};
     use serde_json::json;
     #[test]
     fn outcomes_explain_what_happened() {
@@ -1062,6 +1079,13 @@ mod tests {
             ),
             ("SSH://me:@a.example/x", "SSH://me@a.example/x"),
             ("ftp://:secret@a.example/x", "ftp://@a.example/x"),
+            ("ssh://me:p\\ss@a.example/x", "ssh://me@a.example/x"),
+            // More slashes change nothing for these.
+            (
+                "git+https:///me:secret@a.example/x/y",
+                "git+https:///a.example/x/y",
+            ),
+            ("https:///\\me:secret@a.example/x", "https:///\\a.example/x"),
         ] {
             assert_eq!(Outcome::failure(address.into()).text, told);
         }
@@ -1073,8 +1097,34 @@ mod tests {
             "git+ssh://git@a.example:22/x",
             "ssh://a.example:22/@x:y",
             "http://a.example/@x/y",
+            "ssh:///me:x@a.example/y",
+            // The host is already named here, and "@" is part of the rest.
+            "git+https://a.example#topic@b.example/v2",
+            "git+ssh://a.example#topic@b.example/v2",
+            "git+https://a.example?topic@b.example/v2",
+            "git://a.example?topic@b.example/v2",
+            "https://a.example\\@b.example/v2",
         ] {
             assert_eq!(Outcome::failure(address.into()).text, address);
+        }
+    }
+    /// A space ends an address in a text, but not one that stands alone.
+    #[test]
+    fn a_login_with_a_space_is_not_shown() {
+        for (address, told) in [
+            ("https://me:p ss@a.example/x", "https://a.example/x"),
+            (
+                "https://b.example\u{3000}@a.example/x",
+                "https://a.example/x",
+            ),
+            ("ssh://me:p ss@a.example/x", "ssh://me@a.example/x"),
+        ] {
+            let item = json!({"name":"x","source":address});
+            assert_eq!(source_of(&item), told);
+            let done = json!({"application":"applied","stage":"install","target":address,
+                "registries":["a", address]});
+            let told = format!("已安装 {told}。首选源不可用，已改用 {told}");
+            assert_eq!(Outcome::read(&done).text, told);
         }
     }
     #[test]

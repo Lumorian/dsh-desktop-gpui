@@ -2493,6 +2493,47 @@ fn the_version_on_the_card_is_the_one_that_is_installed() {
     }
 }
 
+/// An address can be written so that it seems to name another host.
+#[test]
+fn the_host_that_a_plugin_comes_from_is_shown() {
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    for (typed, kind, host, shown) in [
+        (
+            "git+https://source.example#topic@branch/v2",
+            "git",
+            json!("source.example"),
+            "git+https://source.example#topic@branch/v2",
+        ),
+        (
+            "https://me:p ss@source.example:8443/x.tgz",
+            "tarball",
+            json!("source.example:8443"),
+            "https://source.example:8443/x.tgz",
+        ),
+        ("github:a/real", "git", json!("github.com"), "github:a/real"),
+        ("/real.tgz", "tarball", Value::Null, "/real.tgz"),
+    ] {
+        let found =
+            json!({"status":"accepted","kind":kind,"bundle":null,"registry":"r","host":host});
+        plugins(&mut stage, (typed, "pluginManager/inspect", found));
+        assert!(stage.shows(&format!("text {shown}")), "{typed}");
+        let told = format!("text 下载自 {}", host.as_str().unwrap_or(""));
+        assert_eq!(stage.shows(&told), host.is_string(), "{typed}");
+    }
+    // However long it is, all of it is there.
+    let typed = format!("git+https://source.example/{}#v2", "long/".repeat(80));
+    let found = json!({"status":"accepted","kind":"git","bundle":null,"registry":"r",
+        "host":"source.example"});
+    plugins(&mut stage, (&typed, "pluginManager/inspect", found));
+    let (title, button) = (
+        stage.place(&format!("text {typed}")),
+        stage.place("install-bundle"),
+    );
+    assert!(title.right() <= button.left(), "{title:?} {button:?}");
+}
+
 /// What pnpm says about a registry can name who reads it.
 #[test]
 fn a_refusal_shows_no_login() {
