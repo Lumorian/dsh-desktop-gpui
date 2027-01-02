@@ -242,6 +242,10 @@ impl Desktop {
                                     i.set_value("", w, cx)
                                 }
                             });
+                            // Programmatic set_value suppresses InputEvent::Change.
+                            if !this.searching {
+                                this.search_sessions(false, cx);
+                            }
                             cx.notify();
                         },
                     )))

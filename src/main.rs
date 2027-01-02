@@ -296,7 +296,12 @@ impl Desktop {
         self.client.clear();
         self.approvals = Default::default();
         self.reconnect = true;
+        if !self.results.query.is_empty() {
+            self.results.more = false;
+            self.results.note = "已断开，显示上次搜索结果";
+        }
         self.workspace_ready = false;
+        self.registry.invalidate_save();
         self.saving_directories = false;
         self.directory_edit = None;
         self.loaded = false;
@@ -355,12 +360,22 @@ impl Desktop {
     fn filter(&mut self) {
         self.filtered = self.registry.entries(&self.sessions, &self.results);
     }
+    fn refresh_sidebar(&mut self, changed: bool, cx: &App) {
+        if changed && !self.results.query.is_empty() {
+            self.search_sessions(false, cx);
+        } else {
+            self.filter();
+        }
+    }
     fn search_sessions(&mut self, more: bool, cx: &App) {
+        if more && !self.results.more {
+            return;
+        }
         let request = self.results.start(&self.search.read(cx).value(), more);
         self.filter();
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Job::Search(self.results.revision, request));
-        } else {
+        } else if !self.results.query.is_empty() {
             self.results.note = "仅搜索标题、目录和 ID";
         }
     }
@@ -448,11 +463,18 @@ impl Desktop {
         if self.saving_directories || !self.workspace_ready {
             return;
         }
-        match edit.request(&self.registry) {
-            Ok(args) => {
+        match self.registry.prepare_save(edit) {
+            Ok(write) => {
                 self.error.clear();
-                self.saving_directories = true;
-                self.call("workspace/updateEnvironment", args);
+                if self
+                    .jobs
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(Job::Directories(write)).is_ok())
+                {
+                    self.saving_directories = true;
+                } else {
+                    self.offline("无法提交工作区目录".into());
+                }
             }
             Err(e) => self.error = e.to_string(),
         }
@@ -695,7 +717,14 @@ impl Desktop {
                     self.call("workspace/initializeDefault", json!({}));
                 }
             }
-            Update::WorkspaceOffline => self.workspace_ready = false,
+            Update::WorkspaceOffline => {
+                self.workspace_ready = false;
+                self.registry.invalidate_save();
+            }
+            Update::WorkspaceBarrier(ready) => {
+                let _ = ready.send(());
+                return false;
+            }
             Update::Search(revision, result) => {
                 if !self.results.apply(revision, result) {
                     return false;
@@ -710,8 +739,8 @@ impl Desktop {
                 if !self.workspace_ready {
                     return false;
                 }
-                self.registry.apply(v);
-                self.filter();
+                let archive_changed = self.registry.apply(v);
+                self.refresh_sidebar(archive_changed, cx);
             }
             Update::Answered(client, event, result) => {
                 if client != self.client {
@@ -817,9 +846,12 @@ impl Desktop {
                 }
                 if method == "workspace/updateEnvironment" {
                     self.saving_directories = false;
-                    if result.is_ok() {
-                        // The ordered workspace stream owns the saved list.
+                    if let Ok(data) = &result {
+                        self.registry.finish_save(&data["environment"]);
                         self.directory_edit = None;
+                        self.filter();
+                    } else {
+                        self.registry.invalidate_save();
                     }
                 }
                 if harness::setting(method) {
@@ -853,18 +885,20 @@ impl Desktop {
                 };
                 match method {
                     "session/list" => {
-                        self.sessions = data["items"]
+                        let sessions: Vec<_> = data["items"]
                             .as_array()
                             .into_iter()
                             .flatten()
                             .filter(|v| v["origin"] != "subagent")
                             .cloned()
                             .collect();
+                        let titles_changed = self.results.needs_refresh(&self.sessions, &sessions);
+                        self.sessions = sessions;
                         self.selected_row = self
                             .sessions
                             .iter()
                             .position(|v| v["sessionId"] == self.session);
-                        self.filter();
+                        self.refresh_sidebar(titles_changed, cx);
                     }
                     "session/rename" => self.refresh(),
                     "session/resumeQueue" if data["accepted"] != true => {

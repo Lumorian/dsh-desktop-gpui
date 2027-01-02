@@ -22,7 +22,7 @@ DSH Desktop 使用 [GPUI](https://github.com/zed-industries/gpui) 绘制原生�
 
 已在 Linux x86_64 验证。Windows 和 macOS 配有原生 CI 构建，尚待实机验证。macOS 使用本地签名，未公证。Linux 需有图形驱动、Wayland 或 X11、XCB、XKB、libatomic、libstdc++ 和中文字体。首次自动创建默认工作区需要系统提供 xdg-user-dir 和文档目录，若不可用可直接选择文件夹。各类开发工具及插件自己的额外依赖仍需用户的系统提供。
 
-1. 首次打开时，Harness 会初始化用户配置。可用首页的文件夹菜单选择工作区，或用侧栏的文件夹加号新建工作区。在工作区列表中点击「目录」可添加、移除目录或指定新会话的主目录。保存会更新共享工作区，移除目录会保留磁盘文件。
+1. 首次打开时，Harness 会初始化用户配置。可用首页的文件夹菜单选择工作区，或用侧栏的文件夹加号新建工作区。在工作区列表中点击「目录」可添加、移除目录或指定新会话的主目录。保存会更新共享工作区，移除目录会保留磁盘文件。若保存前或排队期间收到目录变更，客户端会拦截旧请求。请取消编辑并重新打开目录列表。
 2. 如已有模型配置，直接选择模型。新用户可点击输入框右下角的模型名，在「模型」中填写 DeepSeek API Key 并保存。凭据写入 Harness 的共享凭据存储。使用第三方服务商和账号登录可从设置中打开内置 Harness 的完整网页。
 3. 输入消息，回车发送，Shift + Enter 换行。首页首次发送才会创建会话。加号可选择一个普通文件，原生上传限制为 16 MiB，实际还受 Harness 限制。点击附件上的关闭按钮可在发送前移除。
 4. 侧栏按 Harness 的工作区和置顶状态显示会话，隐藏已归档项。放大镜可搜索标题、目录、会话 ID 及 Harness 索引的正文、思考和工具调用。索引构建期间结果会自动更新，服务未启用全文搜索时仍可按本地列表过滤。滑杆切换分组或平铺。
@@ -65,7 +65,7 @@ python3 packaging/bundle.py
 ## 长会话与测试
 
 - [harness.rs](src/harness.rs) 在后台进行 HTTP、WebSocket 和 JSON 解码。首次订阅 `session/follow` 和历史翻页 `session/events` 从 32 条消息开始，超限时依次降到 8、2、1 条，按原始事件序号翻页。普通窗口限制为 16 MiB，单条兜底上限为 64 MiB。独立的交互连接在切换会话时保持有效，旧订阅的迟到事件按代次丢弃。
-- [search.rs](src/search.rs) 按页合并 `session/searchStream` 的匹配摘要。搜索使用独立的被动连接，切换关键词时取消旧请求。只有索引仍在构建时才会自动重查，间隔从 2 秒逐步增加至 30 秒。
+- [search.rs](src/search.rs) 按页合并 `session/searchStream` 的匹配摘要。收起搜索或切换关键词时会取消旧请求，包括正在登录的被动连接。索引构建期间暂缓翻页，重查间隔从 2 秒逐步增加至 30 秒。会话标题或归档状态变更时会重新搜索，普通列表刷新保留分页进度。
 - [worker.rs](src/worker.rs) 分开调度取消和授权、目录刷新、历史读取、写入与订阅。权限、模型或预设没有得到确认时，发送会被阻止。重新选择失败的选项后可继续发送。
 - [delivery.rs](src/delivery.rs) 管理待确认授权和消息提交编号。连接中断后保留草稿，不自动重发。同一进程中原样重试沿用请求编号，修改内容或附件路径后视为新请求。退出客户端后不保留这些内存状态。
 - [timeline.rs](src/timeline.rs) 提取显示内容，丢弃重复的流记录。普通文本按 UTF-8 边界切成最多 2,048 字节或 32 行的块。工具输出只显示摘要，展开后一次计算最多 16 个块的位置。
@@ -82,6 +82,10 @@ DSH_TEST_TURNS=24 DSH_TEST_LARGE=1 python3 tests/integration.py
 
 # 解压本机发布归档，在独立配置下运行上述两组 release 测试
 python3 tests/release.py
+
+# Linux 私有 Xvfb 上的侧栏输入、取消、翻页和工作区并发保存测试
+# 需要 release 构建和 runtime，另需 Xvfb、python-xlib 和 Pillow
+python3 tests/benchmark/test_sidebar.py
 
 # 离线演示和窗口滚动测试，均不会启动 Harness
 ./target/release/dsh-desktop-gpui --demo 100000

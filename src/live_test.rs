@@ -44,7 +44,7 @@ fn live_harness() {
         let (tx, rx) = async_channel::bounded(64);
         let mut cancel = Cancel::default();
         let sid = s(&id).to_owned();
-        let a = Api::login(&url, "none").unwrap();
+        let a = api.passive(&url, &cancel).unwrap();
         let (events, read) = async_channel::bounded(128);
         let interactive = api.clone();
         thread::spawn(move || interactive.listen(0, "", PAGE, &mut Cancel::default(), &events));

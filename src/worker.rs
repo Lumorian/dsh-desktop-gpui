@@ -68,9 +68,24 @@ fn lane(job: &Job) -> Lane {
     }
 }
 
+// A follow frame may already be queued for the next UI batch when a previous
+// write completes. Let the registry consume those frames before checking the
+// save's weak reference. Only the FIFO writer waits, never the UI or reader.
+pub(super) fn directory_request(
+    write: crate::workspace::DirectoryWrite,
+    tx: &Sender<Update>,
+) -> Result<Value> {
+    let (ready, wait) = mpsc::channel();
+    tx.send_blocking(Update::WorkspaceBarrier(ready))
+        .map_err(|_| anyhow::anyhow!("工作区连接已断开"))?;
+    wait.recv_timeout(Duration::from_secs(5))
+        .context("工作区状态未能及时确认，请重试")?;
+    write.into_request()
+}
+
 // Coalesce typing on one worker. A slow index or missing search endpoint
 // must not hold up the catalog, history, or any session mutations.
-fn search_worker(url: String, tx: Sender<Update>) -> mpsc::Sender<(u64, Value, Cancel)> {
+fn search_worker(api: Api, url: String, tx: Sender<Update>) -> mpsc::Sender<(u64, Value, Cancel)> {
     let (send, recv) = mpsc::channel::<(u64, Value, Cancel)>();
     thread::spawn(move || {
         let debounce = Duration::from_millis(180);
@@ -87,15 +102,17 @@ fn search_worker(url: String, tx: Sender<Update>) -> mpsc::Sender<(u64, Value, C
                     Err(mpsc::RecvTimeoutError::Timeout) => (),
                 }
                 let (revision, request, cancel) = &mut next;
-                if cancel.0.lock().unwrap().0 || tx.is_closed() {
+                if cancel.stopped.is_cancelled() || tx.is_closed() {
                     break;
                 }
-                let result = Api::login(&url, "none").and_then(|peer| peer.search(request, cancel));
+                let result = api
+                    .passive(&url, cancel)
+                    .and_then(|peer| peer.search(request, cancel));
                 // Drop the cloned socket between attempts, keeping cancellation
                 // valid throughout the wait for a newly indexed page.
-                cancel.0.lock().unwrap().1.take();
+                cancel.socket.lock().unwrap().take();
                 let indexing = result.as_ref().is_ok_and(|page| page.indexing);
-                if cancel.0.lock().unwrap().0
+                if cancel.stopped.is_cancelled()
                     || tx.send_blocking(Update::Search(*revision, result)).is_err()
                     || !indexing
                 {
@@ -134,7 +151,7 @@ fn subscription(api: &Api, url: &str, epoch: u64, id: String, tx: &Sender<Update
         let mut budget = PAGE;
         let result = (|| -> Result<()> {
             loop {
-                if cancel.0.lock().unwrap().0 {
+                if cancel.stopped.is_cancelled() {
                     return Ok(());
                 }
                 // The gateway revokes a peer when its mux closes. A smaller
@@ -142,7 +159,7 @@ fn subscription(api: &Api, url: &str, epoch: u64, id: String, tx: &Sender<Update
                 let peer = if epoch == 0 {
                     api.clone()
                 } else {
-                    Api::login(&url, "none")?
+                    api.passive(&url, &cancel)?
                 };
                 match peer.listen(epoch, &id, budget, &mut cancel, &tx) {
                     Err(e)
@@ -159,7 +176,7 @@ fn subscription(api: &Api, url: &str, epoch: u64, id: String, tx: &Sender<Update
             }
         })();
         if let Err(e) = result
-            && !cancel.0.lock().unwrap().0
+            && !cancel.stopped.is_cancelled()
         {
             let _ = tx.send_blocking(Update::Disconnected(epoch, e.to_string()));
         }
@@ -184,7 +201,7 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         let events = subscription(&api, &url, 0, String::new(), &tx);
         let mut follow = Cancel::default();
         let mut search = Cancel::default();
-        let searches = search_worker(url.clone(), tx.clone());
+        let searches = search_worker(api.clone(), url.clone(), tx.clone());
         let active = Arc::new(AtomicBool::new(true));
         let reads = Refreshes::default();
         let worker = |is_read: bool| {
@@ -213,7 +230,7 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                             Err(anyhow::anyhow!("会话设置未生效，消息未发送，请重选设置")),
                         )
                     } else {
-                        execute(&api, job)
+                        execute(&api, job, &tx)
                     };
                     barrier.record(&update);
                     if tx.send_blocking(update).is_err() {
@@ -281,6 +298,74 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Hold the HTTP response indefinitely. The same search worker must be able
+    // to start a new login without waiting for the first server or HTTP timeout.
+    #[test]
+    #[ignore = "needs an isolated loopback listener"]
+    fn live_harness_cancel_passive_login() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/?token=local", listener.local_addr().unwrap());
+        let (arrived, requests) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /connect?") && line.contains("interactions=none"));
+                // Keep this socket open without sending a response.
+                arrived.send(reader).unwrap();
+            }
+        });
+        let api = Api {
+            client: Client::new(),
+            origin: String::new(),
+            cookie: String::new(),
+        };
+        let (tx, _updates) = async_channel::bounded(2);
+        let jobs = search_worker(api, url, tx);
+        let mut held = Vec::new();
+        for (revision, query) in [(1, "a"), (2, "ab")] {
+            let stop = Cancel::default();
+            jobs.send((revision, json!({"query":query}), stop.clone()))
+                .unwrap();
+            held.push(requests.recv_timeout(Duration::from_secs(5)).unwrap());
+            stop.stop();
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn directory_write_waits_for_already_received_follow_frames() {
+        let mut registry = crate::workspace::Registry::default();
+        registry.apply(json!({"type":"baseline","value":{
+            "items":[{"workspaceId":"w","defaultEnvironmentId":"e"}],
+            "environments":[{"environmentId":"e","resources":[{"kind":"dir","path":"/A"}]}]
+        }}));
+        let mut draft = registry.edit("w").unwrap();
+        draft.paths.push("/B".into());
+        let write = registry.prepare_save(&draft).unwrap();
+        let (tx, rx) = async_channel::bounded(2);
+        tx.send_blocking(Update::Workspace(
+            json!({"type":"environmentRemoved","environmentId":"e"}),
+        ))
+        .unwrap();
+        let writer = thread::spawn(move || directory_request(write, &tx));
+        let Update::Workspace(frame) = rx.recv_blocking().unwrap() else {
+            panic!()
+        };
+        let Update::WorkspaceBarrier(ready) = rx.recv_blocking().unwrap() else {
+            panic!()
+        };
+        registry.apply(frame);
+        ready.send(()).unwrap();
+        assert!(writer.join().unwrap().is_err());
+    }
+
     #[test]
     fn rejected_setting_blocks_prompt_until_confirmed() {
         let mut b = Barrier::default();

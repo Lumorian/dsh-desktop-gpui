@@ -52,6 +52,23 @@ pub struct Search {
 }
 
 impl Search {
+    // Polls can reorder the catalog and change running flags without affecting
+    // title matches. Preserve paging and the current retry in that case.
+    pub fn needs_refresh(&self, old: &[Value], new: &[Value]) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        if old.len() != new.len() {
+            return true;
+        }
+        let titles: HashMap<_, _> = old
+            .iter()
+            .map(|row| (s(&row["sessionId"]), s(&row["title"])))
+            .collect();
+        new.iter()
+            .any(|row| titles.get(s(&row["sessionId"])).copied() != Some(s(&row["title"])))
+    }
+
     pub fn start(&mut self, query: &str, more: bool) -> Value {
         self.revision += 1;
         self.more = false;
@@ -90,7 +107,9 @@ impl Search {
         };
         self.hits.retain(|id, _| self.previous.contains(id));
         self.hits.extend(page.hits);
-        self.more = page.more;
+        // A retry may replace this entire page. Do not freeze temporary
+        // matches into the next page's seen list.
+        self.more = page.more && !page.indexing;
         self.note = if page.indexing {
             "正在建立索引，结果将自动更新"
         } else if page.incomplete {
@@ -162,5 +181,53 @@ mod tests {
         assert!(search.start(&"🙂".repeat(251), false).is_null());
         assert!(search.start("  ", false).is_null());
         assert!(search.note.is_empty());
+    }
+
+    #[test]
+    fn indexing_cannot_pin_an_excerpt_and_close_discards_late_results() {
+        let page = |text: &str, complete| {
+            let mut page = Page::default();
+            page.push(&json!({"type":"matches","items":[{"sessionId":"a","snippet":text}]}))
+                .unwrap();
+            page.push(&json!({"type":"done","available":true,"complete":complete,
+                "progress":{"state":"indexing"},"hasMore":true}))
+                .unwrap();
+            Ok(page)
+        };
+        let mut search = Search::default();
+        search.start("quartz", false);
+        let revision = search.revision;
+        search.apply(revision, page("initial", false));
+        assert!(!search.more);
+        search.apply(revision, page("updated", true));
+        assert_eq!(search.hits["a"], "updated");
+        assert!(search.more);
+        assert_eq!(search.start("quartz", true)["seen"], json!(["a"]));
+        let pending = search.revision;
+        assert!(search.start("", false).is_null());
+        assert!(!search.apply(pending, page("late", true)));
+        assert!(search.hits.is_empty() && search.query.is_empty() && search.note.is_empty());
+        assert!(!search.more);
+    }
+
+    #[test]
+    fn only_changes_to_the_id_title_mapping_restart_a_live_search() {
+        let mut search = Search::default();
+        let old = [
+            json!({"sessionId":"a","title":"Alpha"}),
+            json!({"sessionId":"b","title":"Beta"}),
+        ];
+        let mut new = old.clone();
+        new.reverse();
+        new[0]["running"] = json!(true);
+        assert!(!search.needs_refresh(&old, &[]));
+        search.start("beta", false);
+        assert!(!search.needs_refresh(&old, &new));
+        new[0]["title"] = json!("Gamma");
+        assert!(search.needs_refresh(&old, &new));
+        assert!(search.needs_refresh(&old, &new[1..]));
+        new[0]["title"] = json!("Beta");
+        new[0]["sessionId"] = json!("c");
+        assert!(search.needs_refresh(&old, &new));
     }
 }

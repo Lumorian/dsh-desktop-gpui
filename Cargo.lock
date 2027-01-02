@@ -1254,6 +1254,8 @@ dependencies = [
  "gpui_platform",
  "reqwest 0.13.5",
  "serde_json",
+ "tokio",
+ "tokio-util",
  "tungstenite",
  "url",
  "uuid",

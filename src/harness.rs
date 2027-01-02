@@ -198,25 +198,47 @@ fn endpoint(raw: &str) -> Result<(String, String)> {
 }
 
 impl Api {
-    fn connect(raw: &str) -> Result<Self> {
-        Self::login(raw, "answer")
-    }
-    fn login(raw: &str, interactions: &str) -> Result<Self> {
-        let (origin, token) = endpoint(raw)?;
-        let client = Client::builder()
+    const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+
+    fn http() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(45))
+    }
+    fn connect(raw: &str) -> Result<Self> {
+        let client = reqwest::blocking::ClientBuilder::from(Self::http())
+            .timeout(Self::HTTP_TIMEOUT)
             .build()?;
+        Self::login(raw, "answer", &Cancel::default(), client)
+    }
+    fn passive(&self, raw: &str, cancel: &Cancel) -> Result<Self> {
+        // Each peer gets its own cookie and mux, without spawning another
+        // blocking RPC client thread for every keystroke or index retry.
+        Self::login(raw, "none", cancel, self.client.clone())
+    }
+    fn login(raw: &str, interactions: &str, cancel: &Cancel, client: Client) -> Result<Self> {
+        let (origin, token) = endpoint(raw)?;
         let mut url = Url::parse(&format!("{origin}/connect"))?;
         url.query_pairs_mut()
             .append_pair("token", &token)
             .append_pair("interactions", interactions);
-        let r = client
-            .get(url)
-            .header("origin", &origin)
-            .send()
-            .map_err(|e| e.without_url())?;
+        // The blocking client cannot interrupt /connect. Drive just this request
+        // on the calling worker so cancellation drops both the future and its
+        // HTTP connection before the worker starts the next passive login.
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(cancel.stopped.run_until_cancelled(async {
+                Self::http()
+                    .timeout(Self::HTTP_TIMEOUT)
+                    .build()?
+                    .get(url)
+                    .header("origin", &origin)
+                    .send()
+                    .await
+                    .map_err(|e| e.without_url())
+            }))
+            .context("登录已取消")??;
         ensure!(r.status() == 302, "Harness 登录失败 HTTP {}", r.status());
         let cookie = r
             .headers()
@@ -557,20 +579,22 @@ pub fn address(id: &str) -> Value {
 
 // Cancelling shuts down the blocking socket, including one still in a handshake.
 #[derive(Default, Clone)]
-struct Cancel(Arc<Mutex<(bool, Option<TcpStream>)>>);
+struct Cancel {
+    stopped: tokio_util::sync::CancellationToken,
+    socket: Arc<Mutex<Option<TcpStream>>>,
+}
 impl Cancel {
     fn bind(&mut self, socket: TcpStream) -> bool {
-        let mut guard = self.0.lock().unwrap();
-        if guard.0 {
+        let mut guard = self.socket.lock().unwrap();
+        if self.stopped.is_cancelled() {
             return false;
         }
-        guard.1 = Some(socket);
+        *guard = Some(socket);
         true
     }
     fn stop(&self) {
-        let mut guard = self.0.lock().unwrap();
-        guard.0 = true;
-        if let Some(socket) = guard.1.take() {
+        self.stopped.cancel();
+        if let Some(socket) = self.socket.lock().unwrap().take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
@@ -590,10 +614,12 @@ pub enum Update {
     Interaction(Value),
     Workspace(Value),
     WorkspaceOffline,
+    WorkspaceBarrier(mpsc::Sender<()>),
     Answered(String, String, Result<Value>),
 }
 pub enum Job {
     Call(&'static str, u64, Value),
+    Directories(crate::workspace::DirectoryWrite),
     Older(u64, String, u64),
     Search(u64, Value),
     Follow(u64, String),
@@ -640,9 +666,15 @@ fn project_response(method: &str, data: &mut Value) {
 mod worker;
 pub use worker::{setting, start};
 
-fn execute(api: &Api, job: Job) -> Update {
+fn execute(api: &Api, job: Job, tx: &Sender<Update>) -> Update {
     match job {
         Job::Follow(..) | Job::Search(..) => unreachable!("streams are handled by the dispatcher"),
+        Job::Directories(write) => Update::Response(
+            "workspace/updateEnvironment",
+            0,
+            worker::directory_request(write, tx)
+                .and_then(|args| api.rpc("workspace/updateEnvironment", args)),
+        ),
         Job::Prompt(epoch, id, text, file, request_id) => Update::Response(
             "session/prompt",
             epoch,
