@@ -178,6 +178,7 @@ impl Registry {
             // verification is in progress instead of showing the stale frame.
             if let Some(seen) = self.before_follow.get(id)
                 && seen != &environment
+                && !self.environments.contains_key(id)
             {
                 self.awaiting
                     .entry(id.to_owned())
@@ -1726,6 +1727,26 @@ mod tests {
         // The first stream frame later must not reopen the block.
         reg.apply(json!({"type":"environment","environment":other(&["E"])}));
         assert_eq!(reg.session_workspace(), Ok(Some("y")));
+    }
+
+    #[test]
+    fn stream_update_after_snapshot_precedes_first_frame_keeps_stream_display() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":{
+            "items":[{"workspaceId":"w","defaultEnvironmentId":"e"}],
+            "environments":[environment(&["A","B","C"],1)]
+        }}));
+        let edit = reg.edit("w").unwrap();
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        reg.unknown_save();
+        let check = reg.start_check().unwrap();
+        reg.apply(json!({"type":"environment","environment":environment(&["A"],2)}));
+        reg.finish_check(check, Ok(snapshot(&environment(&["A", "B"], 3))))
+            .unwrap();
+        assert!(reg.verify.contains("e"));
+        assert!(reg.start_check().is_some());
+        reg.apply(json!({"type":"environment","environment":environment(&["A","D"],4)}));
+        assert_eq!(reg.directories(&reg.folders[0]), ["A", "D"]);
     }
 
     #[test]
