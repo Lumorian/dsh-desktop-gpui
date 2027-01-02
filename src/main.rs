@@ -69,6 +69,7 @@ struct Desktop {
     filtered: Vec<workspace::Entry>,
     registry: workspace::Registry,
     directory_edit: Option<workspace::DirectoryEdit>,
+    directory_check_error: String,
     searching: bool,
     inspector: bool,
     api_key: Entity<InputState>,
@@ -175,6 +176,7 @@ impl Desktop {
             filtered: vec![],
             registry: Default::default(),
             directory_edit: None,
+            directory_check_error: String::new(),
             searching: false,
             inspector: false,
             key_configured: None,
@@ -298,6 +300,7 @@ impl Desktop {
         }
         self.registry.offline();
         self.registry.cancel_save();
+        self.directory_check_error.clear();
         self.directory_edit = None;
         self.loaded = false;
         self.loading_page = false;
@@ -361,10 +364,8 @@ impl Desktop {
     }
     fn check_workspace(&mut self) {
         let check = self.registry.start_check();
-        if (check.is_some() || !self.registry.needs_check())
-            && self.error.starts_with("工作区目录尚未确认")
-        {
-            self.error.clear();
+        if check.is_some() || !self.registry.needs_check() {
+            self.directory_check_error.clear();
         }
         let Some(revision) = check else {
             return;
@@ -466,7 +467,7 @@ impl Desktop {
                                     edit.paths.push(path.into());
                                 }
                             } else {
-                                this.error = "Harness 仅支持 UTF-8 目录路径".into();
+                                edit.error = "Harness 仅支持 UTF-8 目录路径".into();
                             }
                         }
                         cx.notify();
@@ -477,7 +478,7 @@ impl Desktop {
         .detach();
     }
     fn save_directories(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = &self.directory_edit else {
+        let Some(edit) = &mut self.directory_edit else {
             return;
         };
         if self.registry.saving() || !self.registry.ready {
@@ -485,7 +486,7 @@ impl Desktop {
         }
         match self.registry.prepare_save(edit) {
             Ok(write) => {
-                self.error.clear();
+                edit.error.clear();
                 if !self
                     .jobs
                     .as_ref()
@@ -494,9 +495,19 @@ impl Desktop {
                     self.offline("无法提交工作区目录".into());
                 }
             }
-            Err(e) => self.error = e.to_string(),
+            Err(e) => edit.error = e.to_string(),
         }
         cx.notify();
+    }
+    fn choose_workspace(&mut self, id: &str) -> bool {
+        if !self.registry.select(id) {
+            self.error = workspace::RESELECT.into();
+            return false;
+        }
+        if self.error == workspace::RESELECT {
+            self.error.clear();
+        }
+        true
     }
     fn current(&self) -> Option<&Value> {
         self.sessions.get(self.selected_row?)
@@ -641,15 +652,23 @@ impl Desktop {
         }
         self.error.clear();
         if self.session.is_empty() {
-            if self.registry.current().is_none() {
-                self.pick_folder(cx);
-                return;
-            }
+            let workspace = match self.registry.session_workspace() {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    self.pick_folder(cx);
+                    return;
+                }
+                Err(message) => {
+                    self.error = message.into();
+                    cx.notify();
+                    return;
+                }
+            };
             if self.new_model.is_none() && self.default_model.is_empty() {
                 self.panel(Panel::Models, cx);
                 return;
             }
-            let mut request = json!({"workspaceId":self.registry.selected});
+            let mut request = json!({"workspaceId":workspace});
             if !self.mode.is_empty() {
                 request["agentPreset"] = json!(self.mode);
             }
@@ -736,12 +755,17 @@ impl Desktop {
                     self.call("workspace/initializeDefault", json!({}));
                 }
             }
-            Update::WorkspaceOffline => self.registry.offline(),
+            Update::WorkspaceOffline => {
+                self.registry.offline();
+                self.directory_check_error.clear();
+            }
             Update::WorkspaceSnapshot(revision, result) => {
                 match self.registry.finish_check(revision, result) {
                     Ok(false) => return false,
                     Ok(true) => self.check_workspace(),
-                    Err(e) => self.error = format!("工作区目录尚未确认，请刷新重试 · {e}"),
+                    Err(e) => {
+                        self.directory_check_error = format!("工作区目录尚未确认，请刷新重试 · {e}")
+                    }
                 }
                 self.filter();
             }
@@ -866,7 +890,7 @@ impl Desktop {
                     self.resuming = false;
                 }
                 if method == "workspace/updateEnvironment" {
-                    match &result {
+                    match result {
                         Ok(data) => {
                             self.registry.finish_save(&data["environment"]);
                             self.directory_edit = None;
@@ -875,10 +899,19 @@ impl Desktop {
                         Err(e) if e.is::<harness::DirectorySaveUnknown>() => {
                             self.registry.unknown_save();
                             self.directory_edit = None;
+                            self.error = e.to_string();
                         }
-                        Err(_) => self.registry.cancel_save(),
+                        Err(e) => {
+                            self.registry.cancel_save();
+                            if let Some(edit) = &mut self.directory_edit {
+                                edit.error = e.to_string();
+                            } else {
+                                self.error = e.to_string();
+                            }
+                        }
                     }
                     self.check_workspace();
+                    return true;
                 }
                 if harness::setting(method) {
                     self.option_pending = None;
@@ -932,12 +965,24 @@ impl Desktop {
                     }
                     "workspace/create" | "workspace/initializeDefault" => {
                         if let Some(id) = data["workspace"]["workspaceId"].as_str() {
+                            // A delayed first-use reply must not assign a new
+                            // destination to an existing or orphaned draft.
+                            let initialize = method == "workspace/initializeDefault";
+                            if initialize && self.registry.session_workspace().is_err() {
+                                return false;
+                            }
                             self.registry
                                 .apply(json!({"type":"upsert","workspace":data["workspace"]}));
-                            self.registry.selected = id.into();
                             self.registry.collapsed.remove(id);
                             self.filter();
-                            if method == "workspace/create" && self.pending.is_none() {
+                            if initialize {
+                                if self.session.is_empty()
+                                    && self.composer.read(cx).text().len() == 0
+                                    && !self.attachments.contains_key("")
+                                {
+                                    self.registry.select(id);
+                                }
+                            } else if self.pending.is_none() && self.choose_workspace(id) {
                                 if self.session.is_empty() {
                                     self.panel(Panel::Chat, cx)
                                 } else {

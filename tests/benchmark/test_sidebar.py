@@ -103,11 +103,11 @@ class SidebarTests(unittest.TestCase):
         self.wait_for(lambda: self.rows() != closed, 'Search box did not expand')
         return self.rows()
 
-    def text_mask(self, top, height, left=40):
+    def text_mask(self, top, height, left=40, threshold=205):
         size = (130, height)
         raw = self.w.get_image(left, top, *size, X.ZPixmap, 0xffffffff)
         pixels = Image.frombytes('RGB', size, raw.data, 'raw', 'BGRX')
-        return pixels.convert('L').point(lambda x: 255 if x < 205 else 0)
+        return pixels.convert('L').point(lambda x: 255 if x < threshold else 0)
 
     def initial_rows_visible(self):
         # Xvfb may map a black window before GPUI paints its first frame.
@@ -211,10 +211,11 @@ class SidebarTests(unittest.TestCase):
         data = self.w.get_image(354, 224, 1, 64, X.ZPixmap, 0xffffffff).data
         return data.count(bytes.fromhex('eeeeff'))
 
-    def edit_button_visible(self):
+    def edit_button_visible(self, row=0):
         # The dark gear disappears during saves and resync. Ignore the
         # workspace row's lighter hover background and muted status text.
-        data = self.w.get_image(778, 338 + self.banner_height(), 20, 17, X.ZPixmap, 0xffffffff).data
+        top = 338 + self.banner_height() + 54 * row
+        data = self.w.get_image(778, top, 20, 17, X.ZPixmap, 0xffffffff).data
         return sum(value < 90 for value in data[2::4]) > 20
 
     def blue_at(self, x, y):
@@ -228,9 +229,9 @@ class SidebarTests(unittest.TestCase):
         self.click(450, 368)
         self.reopen_directories()
 
-    def reopen_directories(self):
-        self.wait_for(self.edit_button_visible, 'Edit button not restored')
-        self.click(810, 346 + self.banner_height())
+    def reopen_directories(self, row=0):
+        self.wait_for(lambda: self.edit_button_visible(row), 'Edit button not restored')
+        self.click(810, 346 + self.banner_height() + 54 * row)
         self.wait_for(self.save_button_visible, 'Directory editor did not open')
 
     def change_workspace(self, change):
@@ -285,14 +286,14 @@ class SidebarTests(unittest.TestCase):
         self.wait_for_snapshot()
 
     def test_saved_directories_before_follow_echo(self):
-        for change in ('receipt', 'replace', 'previous', 'disconnect', 'lost'):
+        for change in ('receipt', 'replace', 'previous', 'disconnect', 'lost', 'malformed'):
             delayed = change in ('previous', 'disconnect')
             with self.subTest(change=change), self.desktop('inflight' if delayed else change):
                 self.remove_c()
                 if delayed:
                     self.change_workspace(change)
                     self.send('ack')
-                if change == 'lost':
+                if change in ('lost', 'malformed'):
                     self.wait_for(self.banner_height, 'No warning after losing the save receipt')
                 if change == 'replace':
                     self.delayed_replace()
@@ -330,12 +331,13 @@ class SidebarTests(unittest.TestCase):
             self.delayed_replace()
             self.click(681, 239)
             self.wait_for_snapshot()
-            self.send('invalid')
-            self.wait_for(self.banner_height, 'Failed snapshot did not offer retry')
-            self.assertFalse(self.edit_button_visible())
-            self.click(681, 239 + self.banner_height())
-            self.wait_for_snapshot()
-            self.wait_for(lambda: not self.banner_height(), 'Retry did not clear the failure banner')
+            for failure in ('invalid', 'mismatch', 'empty'):
+                self.send(failure)
+                self.wait_for(self.banner_height, f'{failure} snapshot did not offer retry')
+                self.assertFalse(self.edit_button_visible())
+                self.click(681, 239 + self.banner_height())
+                self.wait_for_snapshot()
+                self.wait_for(lambda: not self.banner_height(), 'Retry did not clear the failure banner')
             self.send('confirm')
             self.promote_b()
 
@@ -343,19 +345,82 @@ class SidebarTests(unittest.TestCase):
         with self.desktop('heartbeat'):
             self.remove_c()
             self.delayed_replace()
-            self.assertEqual(self.receive(), 'pong')
             self.wait_for(self.banner_height, 'Heartbeats prevented the 15 s timeout', timeout=21)
+            # Measure on the host from the request to the actual socket close.
+            # An early disconnect also displays an error, but is not a timeout.
+            timing = self.receive()
+            self.assertGreaterEqual(timing['lastPong'], 12000)
+            self.assertGreaterEqual(timing['closed'], 13000)
+            self.assertLess(timing['closed'], 21000)
             self.assertFalse(self.edit_button_visible())
             self.change_workspace('disconnect')  # Fresh baseline replaces the failed check.
             self.wait_for(lambda: not self.banner_height(), 'Stale error survived reconnect')
             self.promote_b()
 
+    def search_for_z(self):
+        opened = self.open_search()
+        self.type_key('z')
+        self.assertEqual(self.receive(), {'query':'z', 'archived':'exclude'})
+        self.wait_for(lambda: not self.text_mask(350, 96).getbbox(), 'Expected no Z matches')
+        return opened
+
+    def confirm_with_z(self):
+        # The dimmed sidebar behind the editor renders hits only once the UI
+        # has applied X's snapshot containing /Z. The socket alone cannot tell.
+        def hits():
+            return self.text_mask(350, 96, threshold=120).getbbox()
+
+        self.assertFalse(hits())
+        self.send('confirm')
+        self.wait_for(hits, 'Confirmation not reflected in the sidebar')
+
+    def test_snapshot_invalidates_only_changed_workspace_drafts(self):
+        for change in ('same-y', 'remove-f'):
+            with self.subTest(change=change), self.desktop('cross'):
+                self.search_for_z()
+                self.remove_c()
+                self.reopen_directories(1)
+                self.click(711, 389)  # Promote E in Y while X awaits its echo.
+                self.send(change)  # Old X echo. No Y follow frame is delivered.
+                self.assertEqual(self.receive(), 'snapshot')
+                self.confirm_with_z()
+                self.click(816, 595)
+                if change == 'remove-f':
+                    self.wait_for(self.banner_height, 'Outdated Y draft was not rejected')
+                    self.click(746, 595)
+                    self.reopen_directories(1)
+                    self.click(711, 389)
+                    self.click(816, 595)
+                    self.assertEqual(self.receive(), ['/E', '/D'])
+                else:
+                    self.assertEqual(self.receive(), ['/E', '/D', '/F'])
+
+    def test_background_failure_and_retry_preserve_other_workspace_error(self):
+        with self.desktop('cross-reject'):
+            self.search_for_z()
+            self.remove_c()
+            self.delayed_replace()
+            self.reopen_directories(1)
+            self.click(711, 389)
+            self.click(816, 595)
+            self.assertEqual(self.receive(), ['/E', '/D', '/F'])
+            self.wait_for(self.banner_height, 'Missing Y rejection message')
+            rejection = self.text_mask(224, 38, 360)
+            self.assertIsNotNone(rejection.getbbox())
+            self.send('invalid')  # X fails while Y's editor is still open.
+            self.assertEqual(self.receive(), 'snapshot closed')
+            self.send('rename')  # Round trip through the UI after the failure.
+            self.assertEqual(self.receive(), {'query':'z', 'archived':'exclude'})
+            self.assertEqual(self.text_mask(224, 38, 360), rejection)
+            self.send('same-y')  # X's next follow frame triggers another read.
+            self.assertEqual(self.receive(), 'snapshot')
+            self.confirm_with_z()
+            self.assertTrue(self.save_button_visible())
+            self.assertEqual(self.text_mask(224, 38, 360), rejection)
+
     def test_stale_snapshot_retries_and_refilters_directory_hits(self):
         with self.desktop('receipt'):
-            opened = self.open_search()
-            self.type_key('z')
-            self.assertEqual(self.receive(), {'query':'z', 'archived':'exclude'})
-            self.wait_for(lambda: not self.text_mask(350, 96).getbbox(), 'Expected no Z matches')
+            opened = self.search_for_z()
             self.remove_c()
             self.delayed_replace()
             self.change_workspace('concurrent')
@@ -380,6 +445,36 @@ class SidebarTests(unittest.TestCase):
             self.change_workspace('delete')
             self.wait_for(lambda: not self.text_mask(327, 20, 410).getbbox(), 'Workspace not removed')
             self.assertFalse(self.edit_button_visible())
+
+    def test_missing_workspace_cannot_create_or_redirect_a_session(self):
+        with self.desktop('cross'):
+            self.remove_c()
+            self.delayed_replace()
+            self.send('missing-x')
+            self.wait_for(lambda: not self.text_mask(349, 20, 380).getbbox(), 'Stale paths retained')
+            self.click(840, 194)
+            self.click(506, 423)
+            for key in 'demo':
+                self.type_key(key)
+            self.wait_for(lambda: self.blue_at(1064, 476), 'Send button did not activate')
+            self.click(1070, 484)
+
+            def chat_error():
+                pixel = self.w.get_image(297, 80, 1, 1, X.ZPixmap, 0xffffffff).data
+                return pixel[:3] == bytes.fromhex('eeeeff')
+
+            self.wait_for(chat_error, 'No prompt to reselect the missing workspace')
+            self.change_workspace('late')  # No session/create before an explicit selection.
+            self.click(1164, 82)
+            self.wait_for(lambda: not chat_error(), 'Chat error was not dismissed')
+            self.click(450, 368)
+            self.wait_for(lambda: self.edit_button_visible(1), 'Workspace list did not open')
+            self.click(450, 346)  # Clicking missing X must keep the selector open.
+            self.wait_for(self.banner_height, 'Missing workspace was selectable')
+            self.click(450, 400 + self.banner_height())  # Choose Y explicitly.
+            self.wait_for(lambda: self.blue_at(1064, 476), 'Draft missing after reselection')
+            self.click(1070, 484)
+            self.assertEqual(self.receive(), {'create':'y'})
 
     def test_interrupted_workspace_stream_preserves_confirmed_display(self):
         with self.desktop('receipt'):

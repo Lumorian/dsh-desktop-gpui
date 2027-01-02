@@ -7,12 +7,16 @@ const { WebSocketServer } = require('../../packaging/node_modules/ws');
 const report = value => console.log(JSON.stringify(value));
 const scenario = process.argv[2];
 const folder = {workspaceId:'w', defaultEnvironmentId:'e', title:'Workspace', sessionIds:['1','2','3']};
-const env = (paths, stamp) => ({
-    environmentId:'e', resources:paths.map(path => ({kind:'dir', path})),
+const other = {workspaceId:'y', defaultEnvironmentId:'other', title:'Other', sessionIds:[]};
+const env = (paths, stamp, environmentId = 'e') => ({
+    environmentId, resources:paths.map(path => ({kind:'dir', path})),
     updatedAt:new Date(stamp * 1000).toISOString(),
 });
 const initial = env(['/A','/B','/C'], 2);
-const snapshot = environment => ({items:[folder], environments:[environment]});
+let second = env(['/D','/E','/F'], 2, 'other');
+const snapshot = environment => scenario.startsWith('cross')
+    ? {items:[folder, other], environments:[environment, second]}
+    : {items:[folder], environments:[environment]};
 let current = initial;
 let blockLogin = scenario === 'search';
 let checkCancellation = true;
@@ -52,11 +56,18 @@ const server = http.createServer(async (req, res) => {
     for await (const chunk of req) body += chunk;
     const {rpcId, method, payload} = JSON.parse(body);
     const reply = value => res.end(JSON.stringify({type:'server-response', rpcId, result:{ok:true, value}}));
+    const reject = message => res.end(JSON.stringify({type:'server-response', rpcId,
+        result:{ok:false, error:{message}}}));
     if (method === 'session/list') {
         // Two local cwd matches render references for the snippet pixel test.
         // Alpha has no local match and can only appear via searchStream.
         const row = (sessionId, title, cwd) => ({sessionId, cwd, projections:{values:{title}}});
         reply({items:[{...row('1','Alpha'), running}, row('2',title,'abc initial'), row('3','Delta','abc updated')]});
+    } else if (method === 'models/catalog') {
+        reply({default:{provider:'test', model:'test'}});
+    } else if (method === 'session/create') {
+        report({create:payload.args.request.workspaceId});
+        reject('End of test');
     } else if (method === 'permissionPresets/catalog' && barrier) {
         barrier = false;
         report('applied');
@@ -65,16 +76,23 @@ const server = http.createServer(async (req, res) => {
         release = () => reply({});
         report('blocked');
     } else if (method === 'workspace/updateEnvironment') {
-        const paths = payload.args.request.resources.map(d => d.path);
+        const {resources, environmentId} = payload.args.request;
+        const paths = resources.map(d => d.path);
         report(paths);
-        const saved = env(paths, 4);
+        const saved = env(paths, 4, environmentId);
         const commit = () => {
             current = saved;
             reply({environment:saved}); // Deliberately withhold the follow echo.
         };
-        if (scenario === 'reject' && paths[0] === '/A') {
-            res.end(JSON.stringify({type:'server-response', rpcId,
-                result:{ok:false, error:{message:'Choose another main directory'}}}));
+        if (environmentId === 'other') {
+            if (scenario === 'cross-reject') return reject('Environment Y no longer exists');
+            second = saved;
+            reply({environment:saved});
+        } else if (scenario === 'reject' && paths[0] === '/A') {
+            reject('Choose another main directory');
+        } else if (scenario === 'malformed' && current === initial) {
+            current = saved;
+            res.end(JSON.stringify({type:'server-response', rpcId, result:{value:{environment:saved}}}));
         } else if (scenario === 'lost' && current === initial) {
             current = saved;
             res.destroy(); // Drop the HTTP receipt after committing the write.
@@ -109,10 +127,16 @@ mux.on('connection', (socket, req) => {
                 const captured = snapshot(current);
                 confirm = (value = captured) => item({type:'baseline', value});
                 report(passive ? 'snapshot' : 'snapshot used active login');
+                if (scenario === 'cross-reject') socket.once('close', () => report('snapshot closed'));
                 if (scenario === 'heartbeat') {
+                    const start = performance.now();
+                    let lastPong = 0;
                     const timer = setInterval(() => socket.ping(), 1000);
-                    socket.once('pong', () => report('pong'));
-                    socket.once('close', () => clearInterval(timer));
+                    socket.on('pong', () => lastPong = performance.now() - start);
+                    socket.once('close', () => {
+                        clearInterval(timer);
+                        report({closed:performance.now() - start, lastPong});
+                    });
                 }
                 return;
             }
@@ -143,7 +167,10 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'ack') ack();
     if (cmd === 'confirm') confirm();
     if (cmd === 'invalid') confirm({items:[folder], environments:[]});
+    if (cmd === 'mismatch') confirm(snapshot({...current, environmentId:'wrong'}));
+    if (cmd === 'empty') confirm(snapshot({...current, resources:[]}));
     if (cmd === 'missing') confirm({items:[], environments:[]});
+    if (cmd === 'missing-x') confirm({items:[other], environments:[second]});
     if (cmd === 'drop') {
         workspace = undefined;
         disconnect();
@@ -161,10 +188,11 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'replace') {
         workspace({type:'replace', value:snapshot(initial)});
     }
-    if (cmd === 'concurrent') {
-        workspace({type:'environment', environment:env(['/A','/B','/C'], 3)});
+    if (['concurrent','same-y','remove-f'].includes(cmd)) {
+        if (cmd === 'remove-f') second = env(['/D','/E'], 3, 'other');
         current = env(['/B','/A','/Z'], 5); // Visible only to a new snapshot.
-        mark();
+        workspace({type:'environment', environment:env(['/A','/B','/C'], 3)});
+        if (cmd === 'concurrent') mark();
     }
     if (cmd === 'late') {
         workspace({type:'upsert', workspace:folder});

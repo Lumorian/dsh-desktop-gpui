@@ -329,7 +329,7 @@ impl Desktop {
                         this.registry.collapsed.insert(id.clone());
                     }
                     if !id.is_empty() && id != "pins" {
-                        this.registry.selected = id.clone();
+                        this.choose_workspace(&id);
                     }
                     this.filter();
                     cx.notify();
@@ -1036,6 +1036,13 @@ impl Desktop {
         )
     }
     fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let error = match &self.directory_edit {
+            Some(edit) => &edit.error,
+            None if self.panel == Panel::Workspaces && self.error.is_empty() => {
+                &self.directory_check_error
+            }
+            None => &self.error,
+        };
         let (label, sections) = match self.panel {
             Panel::Models => ("模型", true),
             Panel::Modes => ("Agent 预设", true),
@@ -1137,7 +1144,7 @@ impl Desktop {
                                         .child(label),
                                 )
                             })
-                            .when(!self.error.is_empty(), |x| {
+                            .when(!error.is_empty(), |x| {
                                 x.child(
                                     div()
                                         .mx_4()
@@ -1146,7 +1153,7 @@ impl Desktop {
                                         .bg(rgb(0xffeeee))
                                         .text_sm()
                                         .line_clamp(2)
-                                        .child(self.error.clone()),
+                                        .child(error.clone()),
                                 )
                             })
                             .child(self.inventory(cx)),
@@ -1233,7 +1240,6 @@ impl Desktop {
                         .child(button("back-dirs", "close", "取消").on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.directory_edit = None;
-                                this.error.clear();
                                 cx.notify();
                             },
                         )))
@@ -1405,9 +1411,10 @@ impl Desktop {
             let f = &self.registry.folders[i];
             let id = s(&f["workspaceId"]).to_owned();
             let edit_id = id.clone();
+            let missing = self.registry.unavailable(f);
             return item
-                .cursor_pointer()
-                .hover(|x| x.bg(rgb(PAPER)))
+                .when(!missing, |r| r.cursor_pointer().hover(|x| x.bg(rgb(PAPER))))
+                .when(missing, |r| r.text_color(rgb(MUTED)))
                 .child(icon("folder-open"))
                 .child(
                     col()
@@ -1438,17 +1445,21 @@ impl Desktop {
                         )
                     },
                 )
+                .when(missing, |r| r.child(small("已不可用，请重新选择")))
                 .when(self.registry.syncing(f), |r| {
-                    r.child(small(if self.registry.checking() {
-                        "正在确认目录…"
+                    r.child(if self.registry.checking() {
+                        small("正在确认目录…")
                     } else if self.registry.saving() || !self.registry.ready {
-                        "目录待确认"
+                        small("目录待确认")
                     } else {
-                        "目录未确认，请刷新"
-                    }))
+                        small("目录未确认，请刷新").text_color(rgb(0xb42318))
+                    })
                 })
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    this.registry.selected = id.clone();
+                    if !this.choose_workspace(&id) {
+                        cx.notify();
+                        return;
+                    }
                     if this.session.is_empty() {
                         this.panel(Panel::Chat, cx);
                     } else {
