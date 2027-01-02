@@ -354,6 +354,8 @@ pub struct Slash {
     /// that they moved to. It can be gone, and then nothing is highlighted
     /// until the user decides again.
     selected: Option<Meaning>,
+    /// It was gone once. Nobody chose it again, even if it is back.
+    lost: bool,
     /// The text whose menu stays closed. The user closed it, or this line is
     /// complete. With the next change, the menu opens again.
     pub closed: String,
@@ -586,9 +588,15 @@ impl Desktop {
         if self.slash.meant(&text).is_none() {
             self.slash.meant = self.slash.find(&self.session, &text);
         }
-        if self.slash.selected.is_none() {
-            let first = self.slash.entries(&text).into_iter().next();
-            self.slash.selected = first.map(|entry| entry.meaning());
+        let mut entries = self.slash.entries(&text).into_iter();
+        match &self.slash.selected {
+            Some(at) if name(&text).is_some() => {
+                self.slash.lost |= !entries.any(|entry| entry.meaning() == *at);
+            }
+            _ => {
+                self.slash.selected = entries.next().map(|entry| entry.meaning());
+                self.slash.lost = false;
+            }
         }
     }
     pub fn slash_typed(&mut self, cx: &App) {
@@ -657,7 +665,7 @@ impl Desktop {
     /// The entry that is highlighted, which Enter takes. The list can be read
     /// again while it is open.
     fn highlighted(&self, entries: &[Entry]) -> Option<usize> {
-        let selected = self.slash.selected.as_ref()?;
+        let selected = self.slash.selected.as_ref().filter(|_| !self.slash.lost)?;
         entries
             .iter()
             .position(|entry| entry.meaning() == *selected)
@@ -672,6 +680,7 @@ impl Desktop {
         let at = at.unwrap_or(if by > 0 { -1 } else { 0 }) + by;
         let next = at.rem_euclid(entries.len() as isize) as usize;
         self.slash.selected = Some(entries[next].meaning());
+        self.slash.lost = false;
         self.slash.scroll.scroll_to_item(next);
         cx.stop_propagation();
         cx.notify();

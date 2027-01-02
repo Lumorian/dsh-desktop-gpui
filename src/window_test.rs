@@ -28,6 +28,25 @@ fn requests(jobs: &Receiver<Job>) -> Vec<(&'static str, Value)> {
         })
         .collect()
 }
+/// A card can go and come back, for example with the connection. That is not
+/// the user's choice.
+#[test]
+fn an_approval_that_was_gone_has_to_be_selected_again() {
+    let (mut stage, jobs) = Stage::alone();
+    guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+    stage.click("approval");
+    let request = stage.act(|app, _, _| app.approvals.items.clone());
+    stage.act(|app, _, _| app.approvals.items.clear());
+    assert!(!stage.shows("approval"));
+    stage.act(|app, _, _| app.approvals.items = request);
+    assert!(stage.shows("approval"));
+    stage.key("enter");
+    assert!(requests(&jobs).is_empty(), "nobody chose it again");
+    stage.click("approval");
+    stage.key("enter");
+    assert_eq!(requests(&jobs).len(), 1);
+}
+
 /// An approval that does not say which call it is for.
 fn approval(event: &str, reason: &str) -> Update {
     Update::Interaction(
@@ -5270,6 +5289,45 @@ fn the_highlighted_command_is_the_one_that_runs() {
             let lines = executed(&jobs).into_iter().map(|sent| sent.2);
             let expected = expected.map(|name| format!("/{name}"));
             assert_eq!(lines.collect::<Vec<_>>(), Vec::from_iter(expected));
+        }
+    }
+    // One that was gone is there again, but nobody chose it.
+    for (next, expected) in [
+        ("", None),
+        ("down", Some("/compact")),
+        ("up", Some("/copy")),
+        ("p", Some("/copy")),
+    ] {
+        for skill in [false, true] {
+            let (mut stage, jobs) = Stage::alone();
+            let show = |stage: &mut Stage, names: &[&str]| {
+                commands_changed(stage);
+                list(stage, if skill { &names[..1] } else { names });
+                let named = |name: &&str| json!({"name":name,"description":""});
+                let known = names[1..].iter().filter(|_| skill).map(named);
+                skills(stage, known.collect());
+            };
+            show(&mut stage, &["compact", "copy"]);
+            stage.act(|app, w, cx| app.composer.update(cx, |input, cx| input.focus(w, cx)));
+            stage.write("/co");
+            stage.key("down");
+            assert!(stage.shows("highlight-copy"));
+            show(&mut stage, &["compact"]);
+            show(&mut stage, &["compact", "copy"]);
+            assert!(stage.shows("slash-copy") && !stage.shows("highlight-copy"));
+            match next {
+                "p" => stage.write(next),
+                "" => (),
+                key => stage.key(key),
+            }
+            stage.key("enter");
+            let lines = executed(&jobs).into_iter().map(|sent| sent.2);
+            // A skill is only written down, and not sent yet.
+            let ran = expected.filter(|line| !(skill && *line == "/copy"));
+            assert_eq!(lines.collect::<Vec<_>>(), Vec::from_iter(ran), "{next}");
+            if skill && expected == Some("/copy") {
+                assert_eq!(composed(&mut stage).0, "/copy ");
+            }
         }
     }
     // Entries move, also while the button is held.

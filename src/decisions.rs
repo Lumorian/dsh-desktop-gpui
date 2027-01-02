@@ -824,6 +824,11 @@ impl Desktop {
             .iter()
             .find(|item| item["agentId"] == self.session)
             .cloned();
+        // Only as long as it stays on screen.
+        let shown = approval.as_ref().map(|item| &item["eventId"]);
+        if self.desk.selected.as_ref() != shown {
+            self.desk.selected = None;
+        }
         if let Some(approval) = approval {
             let id = s(&approval["eventId"]).to_owned();
             let card = self.approval_card(&approval, cx);
