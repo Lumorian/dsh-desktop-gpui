@@ -8,6 +8,10 @@ use uuid::Uuid;
 pub struct Draft {
     pub text: String,
     pub file: Option<Attached>,
+    // Only home has local choices. Existing sessions use their subscription.
+    pub model: Option<(String, String)>,
+    pub permission: String,
+    pub mode: String,
     /// Why it was not sent, or that its outcome is unknown.
     pub note: String,
     /// Whether it was sent as a command or as a message. Sent again, it does
@@ -157,6 +161,40 @@ mod tests {
             text: text.into(),
             ..Draft::default()
         }
+    }
+
+    #[test]
+    fn failed_first_send_and_next_edit_are_independent_of_the_requested_session() {
+        let mut drafts = Drafts::default();
+        drafts.save(
+            "",
+            Draft {
+                permission: "read-only".into(),
+                mode: "plan".into(),
+                model: Some(("local".into(), "echo".into())),
+                file: Some(Attached::read("note.txt".into())),
+                ..draft("original")
+            },
+        );
+        drafts.save("", draft("next"));
+        assert!(drafts.restore("b").empty());
+        assert!(drafts.next("b").is_none());
+        let edit = drafts.restore("");
+        assert_eq!(edit.text, "next");
+        let original = drafts.switch("", edit).unwrap();
+        assert_eq!(original.text, "original");
+        assert_eq!(original.permission, "read-only");
+        assert_eq!(original.mode, "plan");
+        assert_eq!(original.model.unwrap().1, "echo");
+        assert_eq!(
+            original.file.unwrap().path,
+            std::path::PathBuf::from("note.txt")
+        );
+        // Creating a session takes only the active home draft.
+        drafts.save("", draft("original"));
+        assert_eq!(drafts.restore("").text, "original");
+        assert_eq!(drafts.restore("").text, "next");
+        assert!(drafts.next("").is_none());
     }
 
     #[test]

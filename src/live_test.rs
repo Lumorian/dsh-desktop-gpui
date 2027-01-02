@@ -1,10 +1,11 @@
 use super::*;
+use crate::timeline::Role;
 #[test]
 #[ignore = "run via tests/integration.py with an isolated home"]
 fn live_harness() {
     let home = env::var("DSH_HOME").unwrap();
     assert_eq!(env::var("MOCK_DSH_KEY").unwrap(), "test");
-    let host = Host::default();
+    let host = Host::new(crate::instance::home().unwrap(), None);
     let result = std::panic::catch_unwind(|| {
         let url = host.launch().unwrap();
         let api = Api::connect(&url).unwrap();
@@ -33,12 +34,33 @@ fn live_harness() {
             json!({"request":{"sessionId":id,"provider":"local-test","model":"echo"}}),
         )
         .unwrap();
-        assert!(
-            !api.rpc("pluginManager/listPlugins", json!({}))
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty()
+        let marker = std::path::PathBuf::from(env::var_os("DSH_TEST_MARKER").unwrap());
+        let loaded = || std::fs::read_to_string(&marker).unwrap().lines().count();
+        let inventory = api.plugins().unwrap();
+        let entries = inventory.as_array().unwrap();
+        let find = |name: &str| entries.iter().find(|v| v["moduleName"] == name).unwrap();
+        let probe = find("dsh-desktop-test-probe");
+        assert_eq!(probe["web"], false);
+        assert_eq!(probe["phase"], "active");
+        assert_eq!(probe["writable"], true);
+        assert!(loaded() > 0);
+        for name in [
+            "settings-models",
+            "agent-preset",
+            "permission-presets",
+            "schedule",
+            "workspace",
+        ] {
+            let plugin = find(&format!("@deepseek-ai/dsh-client-ui-{name}"));
+            assert_eq!(plugin["web"], true, "{name}");
+            assert_eq!(plugin["phase"], "active", "{name}");
+        }
+        assert!(entries.iter().any(|v| v["writable"] == false));
+        eprintln!(
+            "{} plugins, {} web entries, {} failed",
+            entries.len(),
+            entries.iter().filter(|v| v["web"] == true).count(),
+            entries.iter().filter(|v| v["phase"] == "failed").count()
         );
         assert!(api.rpc("settings/describe", json!({})).unwrap()["namespaces"].is_array());
         let (tx, rx) = async_channel::bounded(64);
@@ -251,6 +273,7 @@ fn live_harness() {
             assert!(bytes > byte_limit(PAGE));
             eprintln!("full history window: {bytes} bytes");
         }
+        let loads = loaded();
         host.stop();
         // Use the desktop worker itself after a full restart. Its interactive
         // peer must still be usable after discarding a passive subscription.
@@ -258,7 +281,7 @@ fn live_harness() {
         let jobs = start(host.clone(), tx);
         let recv = || match rx.recv_blocking().unwrap() {
             Update::Failed(e) | Update::Disconnected(_, e) => panic!("{e}"),
-            Update::Older(_, Err(e)) | Update::Response(_, _, Err(e)) => panic!("{e}"),
+            Update::Older(_, _, Err(e)) | Update::Response(_, _, Err(e)) => panic!("{e}"),
             msg => msg,
         };
         let mut connected = false;
@@ -268,6 +291,26 @@ fn live_harness() {
                 Update::Ready(_) => connected = true,
                 Update::Interaction(v) if v["type"] == "ready" => ready = true,
                 _ => (),
+            }
+        }
+        assert!(loaded() > loads, "profile plugin did not restart");
+        jobs.send(Job::Call("pluginManager/listPlugins", 0, json!({})))
+            .unwrap();
+        loop {
+            if let Update::Response("pluginManager/listPlugins", _, Ok(data)) = recv() {
+                let entries = data.as_array().unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|v| v["entryId"] == key && v["enabled"] == false)
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .any(|v| v["moduleName"] == "dsh-desktop-test-probe"
+                            && v["phase"] == "active")
+                );
+                break;
             }
         }
         let started = std::time::Instant::now();
@@ -311,20 +354,32 @@ fn live_harness() {
         while let Some(seq) = timeline.before {
             jobs.send(Job::Older(1, sid.clone(), seq)).unwrap();
             loop {
-                if let Update::Older(1, Ok(page)) = recv() {
+                if let Update::Older(1, before, Ok(page)) = recv() {
+                    assert_eq!(before, seq);
                     assert!(page.last.unwrap() < seq);
                     timeline.prepend(page);
                     break;
                 }
             }
         }
-        let total = timeline
+        // Long prompts span many rows and can cause compaction summaries.
+        // Check the first row of every prompt/reply pair in order.
+        assert_eq!(timeline.rows.front().unwrap().body, "ping");
+        let mut messages = timeline
             .rows
             .iter()
-            .filter(|r| r.role == crate::timeline::Role::Assistant)
-            .count();
-        assert_eq!(total, turns);
-        assert_eq!(timeline.rows.front().unwrap().body, "ping");
+            .filter(|r| !r.label.is_empty() && matches!(r.role, Role::User | Role::Assistant));
+        for turn in 0..turns {
+            let prompt = messages.next().unwrap();
+            assert_eq!(prompt.role, Role::User);
+            if turn > 0 {
+                assert!(prompt.body.starts_with(&format!("{turn} ")));
+            }
+            let reply = messages.next().unwrap();
+            assert_eq!(reply.role, Role::Assistant);
+            assert_eq!(reply.body, "pong 中文");
+        }
+        assert!(messages.next().is_none());
         jobs.send(Job::Follow(2, sid.clone())).unwrap();
         loop {
             if let Update::Snapshot(2, _, state) = recv() {

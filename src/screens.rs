@@ -94,7 +94,7 @@ impl Stage {
                 gpui_component::init(cx);
                 shells::bind_keys(cx);
                 Theme::change(ThemeMode::Light, None, cx);
-                let desktop = cx.new(|cx| Desktop::new(Host::default(), &args, w, cx));
+                let desktop = cx.new(|cx| Desktop::new(Host::default(), None, &args, w, cx));
                 app = Some(desktop.clone());
                 cx.new(|cx| Root::new(desktop, w, cx))
             })
@@ -170,7 +170,9 @@ impl Stage {
             let id = s(&id["sessionId"]).to_owned();
             app.select(id, w, cx);
         });
-        self.until("the session", |app| app.loaded);
+        self.until("the session", |app| {
+            app.subscription == crate::Subscription::Ready
+        });
         self.pump(200);
     }
     fn send(&mut self, event: PlatformInput) {

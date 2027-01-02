@@ -36,7 +36,17 @@ with tempfile.TemporaryDirectory() as home, http.server.HTTPServer(("127.0.0.1",
     dsh = runtime / "node_modules/@deepseek-ai/dsh/lib/bin.js"
     subprocess.run([node, dsh, "web", "--help"], env=dict(env, PATH=str(runtime / "bin")),
                    check=True, stdout=subprocess.DEVNULL)
-    (Path(home) / "profiles/web/cordis.patch.yml").write_text(f"""- id: llm-pi-ai
+    # Local service-only plugin, installed under the test profile, not the runtime.
+    profile_dir = Path(home) / "profiles/web"
+    probe = profile_dir / "node_modules/dsh-desktop-test-probe"
+    probe.mkdir(parents=True)
+    (probe / "package.json").write_text(json.dumps(dict(
+        name=probe.name, version="1.0.0", main="index.js", type="module")))
+    (probe / "index.js").write_text(
+        "import {appendFileSync} from 'node:fs'; export function apply() {"
+        "appendFileSync(process.env.DSH_TEST_MARKER, 'loaded\\n'); }")
+    env["DSH_TEST_MARKER"] = str(Path(home) / "probe-loaded")
+    (profile_dir / "cordis.patch.yml").write_text(f"""- id: llm-pi-ai
   config:
     providers:
       local-test:
@@ -45,6 +55,9 @@ with tempfile.TemporaryDirectory() as home, http.server.HTTPServer(("127.0.0.1",
         baseURL: http://127.0.0.1:{mock.server_port}/v1
         models:
           - id: echo
+- insert:
+    - id: desktop-test-probe
+      name: dsh-desktop-test-probe
 """)
     profile = ["--release"] if env.get("DSH_TEST_RELEASE") else []
     flags = shlex.split(env.get("DSH_CARGO_FLAGS", ""))

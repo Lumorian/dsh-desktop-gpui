@@ -485,7 +485,8 @@ impl Desktop {
             if let Some(mut ask) = at.map(|at| self.take_ask(at)).or(late) {
                 // The session may go on without an answer, and lists that in a
                 // moment. Then the card returns with all that was chosen.
-                let unread = ask.agent != self.session || !self.loaded;
+                let unread =
+                    ask.agent != self.session || self.subscription != crate::Subscription::Ready;
                 if (unread || self.desk.listed.contains(&ask.call)) && !ask.call.is_empty() {
                     ask.busy = false;
                     self.desk.lost.push(ask);

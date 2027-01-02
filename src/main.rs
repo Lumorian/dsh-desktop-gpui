@@ -11,6 +11,7 @@ mod drafts;
 mod form;
 mod harness;
 mod highlight;
+mod instance;
 mod ledger;
 mod markdown;
 mod perf;
@@ -22,6 +23,8 @@ mod scroll;
 mod sheet;
 mod shells;
 mod slash;
+#[cfg(target_os = "linux")]
+mod supervisor;
 mod terminal;
 mod timeline;
 mod trace;
@@ -62,6 +65,20 @@ enum Panel {
 
 /// Said about what was sent when the answer is lost.
 const UNKNOWN: &str = "提交结果未知，已保留草稿，请确认会话记录后重试";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Connection {
+    Connecting,
+    Online,
+    Offline,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Subscription {
+    Loading,
+    Ready,
+    Interrupted,
+}
 
 #[derive(Clone)]
 struct Change {
@@ -144,6 +161,8 @@ struct Desktop {
     default_model: String,
     models: Vec<(String, String)>,
     plugins: Vec<Value>,
+    plugin_search: Entity<InputState>,
+    plugin_rows: Vec<usize>,
     settings: Vec<Value>,
     /// Settings that were saved since the last list. The next one can have
     /// been read before that.
@@ -174,19 +193,23 @@ struct Desktop {
     switched: usize,
     /// The message that is on its way.
     pending: Option<Draft>,
-    loaded: bool,
+    subscription: Subscription,
     loading_page: bool,
     running: bool,
     queue: usize,
     client: String,
-    reconnect: bool,
+    connection: Connection,
     approvals: delivery::Approvals,
     host: Host,
+    external: Option<instance::External>,
+    activations: Option<Task<()>>,
+    pending_activation: Option<(instance::Incoming, u64)>,
+    launch_request: instance::Request,
     generation: u64,
+    restart_pending: bool,
     last_restart: Option<std::time::Instant>,
     workspace_ready: bool,
-    option_pending: Option<&'static str>,
-    failed_options: std::collections::HashSet<&'static str>,
+    options: delivery::SessionOptions,
     outbox: delivery::Outbox,
     sidebar: bool,
     bench: Option<perf::Bench>,
@@ -201,7 +224,13 @@ fn route(v: &Value) -> String {
 }
 
 impl Desktop {
-    fn new(host: Host, args: &[String], window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        host: Host,
+        external: Option<instance::External>,
+        args: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述你想要构建的内容")
@@ -213,6 +242,18 @@ impl Desktop {
                 .placeholder("搜索会话或目录")
                 .clean_on_escape()
         });
+        let plugin_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索插件名称或包名")
+                .clean_on_escape()
+        });
+        cx.subscribe(&plugin_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_plugins(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话标题"));
         cx.subscribe(&title_input, |this, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -345,6 +386,8 @@ impl Desktop {
             default_model: String::new(),
             models: vec![],
             plugins: vec![],
+            plugin_search,
+            plugin_rows: vec![],
             settings: vec![],
             just_saved: Default::default(),
             panel: Panel::Chat,
@@ -367,19 +410,23 @@ impl Desktop {
             failed: Draft::default(),
             switched: 0,
             pending: None,
-            loaded: false,
+            subscription: Subscription::Loading,
             loading_page: false,
             running: false,
             queue: 0,
             client: String::new(),
-            reconnect: false,
+            connection: Connection::Connecting,
             approvals: Default::default(),
             host,
+            external,
+            activations: None,
+            pending_activation: None,
+            launch_request: instance::Request::current(),
             generation: 0,
+            restart_pending: false,
             last_restart: None,
             workspace_ready: false,
-            option_pending: None,
-            failed_options: Default::default(),
+            options: Default::default(),
             outbox: Default::default(),
             sidebar: true,
             bench: None,
@@ -407,10 +454,101 @@ impl Desktop {
         .detach();
         app
     }
+    fn listen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.activations.is_some() {
+            return;
+        }
+        let Some(requests) = self
+            .external
+            .as_ref()
+            .map(instance::External::listen)
+            .or_else(|| self.host.listen())
+        else {
+            return;
+        };
+        let generation = self.generation;
+        self.activations = Some(cx.spawn_in(window, async move |view, cx| {
+            while let Ok(incoming) = requests.recv().await {
+                let result = view.update_in(cx, |this, w, cx| {
+                    // Only a bundled listener lives across connections, for
+                    // exactly as long as the desktop still owns the lease.
+                    if this.external.is_some() && generation != this.generation {
+                        return;
+                    }
+                    // sender.lock serializes launches. A new request supersedes
+                    // a timed-out one, and the listener offers each file once.
+                    this.pending_activation = Some((incoming, this.generation));
+                    if !this.client.is_empty() {
+                        this.accept_activation(w, cx);
+                    } else if this.connection == Connection::Offline
+                        && !this.restart_pending
+                        && !this.host.stopped()
+                    {
+                        this.connect(w, cx);
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    fn stop_listening(&mut self) {
+        self.activations = None;
+        self.pending_activation = None;
+    }
+    fn accept_activation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((incoming, _)) = self.pending_activation.take() else {
+            return;
+        };
+        if let Err(e) = incoming.accept(|request| {
+            cx.activate(true);
+            w.activate_window();
+            self.launch_request.merge(request);
+            self.select_requested_session(w, cx);
+            if std::mem::take(&mut self.launch_request.web) {
+                cx.open_url(&self.url);
+            }
+        }) {
+            eprintln!("窗口请求确认失败 · {e}");
+        }
+    }
+    fn session_busy(&self) -> bool {
+        self.pending.is_some() || self.options.pending()
+    }
+    // A create response can immediately start the first prompt. Keep the target
+    // until the entire write is settled and its draft belongs to the right session.
+    fn select_requested_session(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.connection != Connection::Online
+            || self.session_busy()
+            || self.launch_request.session.is_empty()
+        {
+            return false;
+        }
+        let id = std::mem::take(&mut self.launch_request.session);
+        if id == self.session {
+            // A healthy or still-loading follow must survive navigation.
+            if self.panel != Panel::Chat {
+                self.panel(Panel::Chat, cx);
+            }
+            self.retry_subscription(w, cx);
+            return false;
+        }
+        self.select(id, w, cx);
+        true
+    }
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(external) = &mut self.external
+            && let Err(e) = external.register()
+        {
+            self.offline(format!("无法登记外部服务窗口 · {e}"), cx);
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
-        self.reconnect = false;
+        self.restart_pending = false;
+        self.connection = Connection::Connecting;
         self.error.clear();
         let (tx, rx) = async_channel::bounded(256);
         self.jobs = Some(harness::start(self.host.clone(), tx));
@@ -442,17 +580,75 @@ impl Desktop {
                 }
                 async_io::Timer::after(Duration::from_millis(16)).await;
             }
+            drop(rx);
+            // A startup failure can release immediately. A lost interaction
+            // gets one second to restart under the same lease. If the child
+            // is still alive, keep protecting it until it exits or we reconnect.
+            let mut delayed = false;
+            while view
+                .update_in(cx, |this, w, cx| {
+                    if generation != this.generation
+                        || this.connection != Connection::Offline
+                        || this.external.is_some()
+                    {
+                        return false;
+                    }
+                    if this.restart_pending && (!delayed || this.host.draining()) {
+                        return true;
+                    }
+                    let recovering = std::mem::take(&mut this.restart_pending);
+                    if recovering
+                        && this
+                            .last_restart
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        && this.host.stopped()
+                    {
+                        this.last_restart = Some(std::time::Instant::now());
+                        this.connect(w, cx);
+                        cx.notify();
+                        return false;
+                    }
+                    if this.host.release_if_stopped() {
+                        this.stop_listening();
+                        return false;
+                    }
+                    // An activation during the grace period must not try to
+                    // log in to the dying Host. Try the surviving Host once,
+                    // never again for the launch that triggered this login.
+                    if recovering
+                        && this
+                            .pending_activation
+                            .as_ref()
+                            .is_some_and(|(_, received)| *received == generation)
+                    {
+                        this.connect(w, cx);
+                        cx.notify();
+                        return false;
+                    }
+                    // A live child can lose even its first interaction handshake.
+                    this.listen(w, cx);
+                    true
+                })
+                .unwrap_or(false)
+            {
+                async_io::Timer::after(Duration::from_secs(1)).await;
+                delayed = true;
+            }
         })
         .detach();
     }
     fn offline(&mut self, reason: String, cx: &App) {
+        if let Some(external) = &mut self.external {
+            external.offline();
+            self.stop_listening();
+        }
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
         self.asks_disconnected(cx);
-        self.reconnect = true;
+        self.connection = Connection::Offline;
         self.workspace_ready = false;
-        self.loaded = false;
+        self.subscription = Subscription::Interrupted;
         self.loading_page = false;
         self.pictures.disconnected();
         self.bundles.disconnected();
@@ -461,28 +657,26 @@ impl Desktop {
         self.just_saved.clear();
         self.running = false;
         self.queue = 0;
-        self.option_pending = None;
+        // A lost response cannot confirm which setting the Host applied.
+        self.options.finish(false);
         self.cards.disconnected();
         self.error = reason.clone();
         self.commands_disconnected(&reason, cx);
         self.retain_submission(format!("{reason} · {UNKNOWN}"), cx);
     }
     fn change_option(&mut self, method: &'static str, args: Value, cx: &App) {
-        if self.option_pending.is_some()
-            || self.pending.is_some()
-            || !self.loaded
-            || self.client.is_empty()
+        if self.session_busy() || self.subscription != Subscription::Ready || self.client.is_empty()
         {
             self.error = "请等待会话同步或上一次提交完成，再选择设置".into();
             return;
         }
+        self.options.begin(&self.session, method);
         if self
             .jobs
             .as_ref()
             .is_some_and(|tx| tx.send(Job::Call(method, self.epoch, args)).is_ok())
         {
             self.error.clear();
-            self.option_pending = Some(method);
         } else {
             self.offline("无法提交会话设置".into(), cx);
         }
@@ -490,15 +684,14 @@ impl Desktop {
     fn blocked(&self) -> bool {
         self.demo
             || self.client.is_empty()
-            || self.pending.is_some()
-            || self.option_pending.is_some()
-            || !self.failed_options.is_empty()
+            || self.session_busy()
+            || self.options.failed(&self.session).is_some()
             || self.slash.busy(&self.session)
             || self.attachment.as_ref().is_some_and(|file| file.reading)
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
-                !self.loaded
+                self.subscription != Subscription::Ready
             }
     }
     fn call(&self, method: &'static str, args: Value) {
@@ -611,6 +804,25 @@ impl Desktop {
             })
             .unwrap_or("standard")
     }
+    fn filter_plugins(&mut self, cx: &App) {
+        let query = self.plugin_search.read(cx).value().trim().to_lowercase();
+        self.plugin_rows = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                (query.is_empty()
+                    || [
+                        s(&v["moduleName"]),
+                        s(&v["entryId"]),
+                        view::localized(&v["title"]).unwrap_or_default(),
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query)))
+                .then_some(i)
+            })
+            .collect();
+    }
     fn panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.renaming = false;
         self.detail = None;
@@ -618,7 +830,11 @@ impl Desktop {
         self.confirm = None;
         self.close_form();
         self.panel = panel;
-        match panel {
+        self.refresh_panel();
+        cx.notify();
+    }
+    fn refresh_panel(&mut self) {
+        match self.panel {
             Panel::Tasks => self.call("schedule/list", json!({"request":{}})),
             Panel::Modes => self.call("agentPresets/list", json!({})),
             Panel::Permissions => self.call("permissionPresets/catalog", json!({})),
@@ -636,7 +852,6 @@ impl Desktop {
             }
             _ => (),
         }
-        cx.notify();
     }
     fn written(&self, cx: &App) -> Draft {
         let text = self.composer.read(cx).value().to_string();
@@ -646,6 +861,11 @@ impl Desktop {
             file: self.attachment.clone(),
             ..Draft::default()
         };
+        if self.session.is_empty() && !draft.empty() {
+            draft.model = self.new_model.clone();
+            draft.permission = self.permission.clone();
+            draft.mode = self.mode.clone();
+        }
         draft.recall(&self.failed);
         draft
     }
@@ -734,7 +954,7 @@ impl Desktop {
     }
     /// What was sent just now must not change any more.
     fn sending(&self) -> bool {
-        self.pending.is_some() || self.option_pending.is_some() || self.slash.busy(&self.session)
+        self.session_busy() || self.slash.busy(&self.session)
     }
     fn switch_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.sending() {
@@ -742,6 +962,11 @@ impl Desktop {
         }
         let current = self.written(cx);
         if let Some(draft) = self.drafts.switch(&self.session, current) {
+            if self.session.is_empty() {
+                self.new_model = draft.model.clone();
+                self.permission = draft.permission.clone();
+                self.mode = draft.mode.clone();
+            }
             // What is said about one text does not hold for the other.
             if !draft.note.is_empty() || self.error == self.failed.note {
                 self.error = draft.note.clone();
@@ -752,7 +977,7 @@ impl Desktop {
         }
     }
     fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.option_pending.is_some() {
+        if self.session_busy() {
             return;
         }
         self.renaming = false;
@@ -788,8 +1013,6 @@ impl Desktop {
         let draft = self.drafts.restore(&self.session);
         self.error = draft.note.clone();
         self.show_draft(draft, w, cx);
-        self.epoch += 1;
-        self.failed_options.clear();
         self.timeline = Timeline::default();
         self.opened.clear();
         self.ledger.reset();
@@ -798,10 +1021,27 @@ impl Desktop {
         self.visible_text = Default::default();
         self.list.reset(0);
         self.dirty_tail = None;
-        self.loaded = false;
+        self.follow(w, cx);
+    }
+    fn retry_subscription(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.connection == Connection::Online
+            && !self.session.is_empty()
+            && !self.session_busy()
+            && self.subscription == Subscription::Interrupted
+        {
+            // Keep the composer, attachments, outbox and failed setting checks.
+            self.follow(w, cx);
+        }
+    }
+    fn follow(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        self.subscription = Subscription::Loading;
+        // Retain the visible rows during a retry, but only the new snapshot
+        // can supply a cursor for this epoch (including clicks from old frames).
+        self.timeline.before = None;
+        self.loading_page = false;
         self.running = false;
         self.queue = 0;
-        self.loading_page = false;
         self.model.clear();
         self.new_model = None;
         self.permission.clear();
@@ -921,19 +1161,26 @@ impl Desktop {
             Update::Ready(url) => {
                 let first = self.url.is_empty();
                 self.url = url;
-                self.reconnect = false;
+                self.connection = Connection::Online;
                 self.error = self.written(cx).note;
-                if first
-                    && let Ok(id) = std::env::var("DSH_SESSION")
+                let page = self.form.as_ref().map(|form| (self.panel, form.ns.clone()));
+                let request = std::mem::take(&mut self.launch_request);
+                if !request.session.is_empty() {
+                    self.select(request.session, w, cx);
+                } else if !first {
+                    // Restore subscriptions without navigating away from the
+                    // user's panel or replacing the composer.
+                    if !self.session.is_empty() {
+                        self.follow(w, cx);
+                    }
+                    self.refresh_panel();
+                } else if let Ok(id) = std::env::var("DSH_SESSION")
                     && !id.is_empty()
                 {
                     self.select(id, w, cx);
                 }
-                let page = self.form.as_ref().map(|form| (self.panel, form.ns.clone()));
-                if !first && !self.session.is_empty() {
-                    self.select(self.session.clone(), w, cx);
-                } else if !first && self.panel != Panel::Chat {
-                    self.panel(self.panel, cx);
+                if request.web {
+                    cx.open_url(&self.url);
                 }
                 if let Some((panel, ns)) = page {
                     self.panel(panel, cx);
@@ -972,33 +1219,13 @@ impl Desktop {
                 }
             }
             Update::Failed(e) => self.offline(e, cx),
-            Update::Disconnected(n, e) if n == 0 || n == self.epoch => {
-                if n == 0 {
-                    self.offline(format!("连接中断 · {e}"), cx);
-                    if std::env::var_os("DSH_WEB_URL").is_none() {
-                        let generation = self.generation;
-                        cx.spawn_in(w, async move |view, cx| {
-                            async_io::Timer::after(Duration::from_secs(1)).await;
-                            let _ = view.update_in(cx, |this, w, cx| {
-                                if generation == this.generation
-                                    && this.reconnect
-                                    && this.host.exited()
-                                    && this
-                                        .last_restart
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-                                {
-                                    this.last_restart = Some(std::time::Instant::now());
-                                    this.connect(w, cx);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                } else {
-                    self.loaded = false;
-                    self.error = format!("会话订阅中断 · {e}");
-                }
+            Update::Disconnected(0, e) => {
+                self.offline(format!("连接中断 · {e}"), cx);
+                self.restart_pending = self.external.is_none();
+            }
+            Update::Disconnected(n, e) if n == self.epoch => {
+                self.subscription = Subscription::Interrupted;
+                self.error = format!("会话订阅中断 · {e}");
             }
             Update::Interaction(v) => match s(&v["type"]) {
                 "emit" => match s(&v["event"]) {
@@ -1053,6 +1280,10 @@ impl Desktop {
                 "ready" => {
                     self.client = s(&v["clientId"]).into();
                     self.sync_shells(cx);
+                    if !self.client.is_empty() {
+                        self.listen(w, cx);
+                        self.accept_activation(w, cx);
+                    }
                 }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
                 "waterfall" if v["event"] == "user-questions/request" => {
@@ -1099,12 +1330,7 @@ impl Desktop {
                     }
                 }
                 if harness::setting(method) {
-                    self.option_pending = None;
-                    if result.is_err() {
-                        self.failed_options.insert(method);
-                    } else {
-                        self.failed_options.remove(method);
-                    }
+                    self.options.finish(result.is_ok());
                 }
                 let data = match result {
                     Ok(v) => v,
@@ -1125,7 +1351,11 @@ impl Desktop {
                         if sends && self.pending.is_some() {
                             self.retain_submission(error, cx);
                         } else {
-                            self.error = error;
+                            self.error = if self.select_requested_session(w, cx) {
+                                format!("切换前的会话 · {error}")
+                            } else {
+                                error
+                            };
                         }
                         return true;
                     }
@@ -1223,17 +1453,21 @@ impl Desktop {
                     }
                     "settings/update" => self.call("settings/describe", json!({})),
                     "pluginManager/setPluginEnabled" => {
-                        if data["application"] != "applied" {
-                            self.error = format!(
-                                "插件变更 · {}   {}",
-                                s(&data["application"]),
-                                s(&data["error"]["message"])
-                            );
-                        }
+                        self.error = match s(&data["application"]) {
+                            "applied" => String::new(),
+                            "restart-required" => "插件配置已保存，重启当前 Harness 后生效".into(),
+                            "overridden" => "插件配置已被其他配置覆盖".into(),
+                            "cancelled" => "已取消插件变更".into(),
+                            _ => format!(
+                                "插件变更失败，请在 Harness 中检查 · {}",
+                                s(&data["error"]["code"])
+                            ),
+                        };
                         self.call("pluginManager/listPlugins", json!({}))
                     }
                     "pluginManager/listPlugins" => {
-                        self.plugins = data.as_array().cloned().unwrap_or_default()
+                        self.plugins = data.as_array().cloned().unwrap_or_default();
+                        self.filter_plugins(cx);
                     }
                     "settings/describe" => {
                         let views = data["namespaces"].as_array().cloned().unwrap_or_default();
@@ -1241,9 +1475,11 @@ impl Desktop {
                     }
                     _ => (),
                 }
+                self.select_requested_session(w, cx);
             }
             Update::Snapshot(n, timeline, model) if n == self.epoch => {
-                self.loaded = true;
+                self.subscription = Subscription::Ready;
+                self.loading_page = false;
                 self.model = route(&model["model"]);
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
@@ -1259,7 +1495,9 @@ impl Desktop {
                 self.projected((seq, 0), &model, w, cx);
                 self.results_read(None, w, cx);
             }
-            Update::Older(n, page) if n == self.epoch => {
+            Update::Older(n, before, page)
+                if n == self.epoch && self.timeline.before == Some(before) && self.loading_page =>
+            {
                 self.flush_tail();
                 self.loading_page = false;
                 match page {
@@ -1471,15 +1709,13 @@ impl Desktop {
         cx.notify();
     }
     fn resync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.reconnect {
+        if self.connection == Connection::Offline {
             self.connect(w, cx);
             cx.notify();
             return;
         }
         self.refresh();
-        if !self.loaded && !self.session.is_empty() {
-            self.select(self.session.clone(), w, cx)
-        }
+        self.retry_subscription(w, cx);
     }
     fn invalidate_tail(&mut self, start: usize) {
         self.dirty_tail = Some(self.dirty_tail.map_or(start, |prev| prev.min(start)));
@@ -1497,8 +1733,19 @@ impl Desktop {
         }
     }
 }
-fn main() {
-    let host = Host::default();
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(supervisor::FLAG.as_ref()) {
+        return supervisor::run(harness::launcher()?);
+    }
+    let home = instance::home()?;
+    let (owner, external) = match instance::startup(&home)? {
+        instance::Startup::Forwarded => return Ok(()),
+        instance::Startup::Primary(owner) => (Some(owner), None),
+        instance::Startup::External(window) => (None, Some(window)),
+        instance::Startup::Standalone => (None, None),
+    };
+    let host = Host::new(home, owner);
     let owned = host.clone();
     highlight::warm_up();
     gpui_platform::application()
@@ -1530,7 +1777,7 @@ fn main() {
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
                     let args: Vec<_> = std::env::args().skip(1).collect();
-                    let desktop = cx.new(|cx| Desktop::new(owned, &args, w, cx));
+                    let desktop = cx.new(|cx| Desktop::new(owned, external, &args, w, cx));
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )
@@ -1538,4 +1785,5 @@ fn main() {
             cx.activate(true);
         });
     host.shutdown();
+    Ok(())
 }

@@ -50,6 +50,9 @@ gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_renderer_wgpu = "=0.3.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [profile.dev]
 debug = 0
 incremental = false

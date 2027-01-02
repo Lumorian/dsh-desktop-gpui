@@ -447,6 +447,16 @@ fn requested(event: &str, opened: bool) -> (Stage, Receiver<Job>, u64) {
 fn read_to(stage: &mut Stage, position: u64) {
     stage.act(|app, _, _| app.approvals.items[0]["position"] = json!(position));
 }
+/// Request the next older page the way the button does, with its cursor.
+fn load_older(stage: &mut Stage, epoch: u64, page: Timeline) {
+    let before = stage.act(|app, _, _| {
+        let before = app.timeline.before.unwrap_or(900_001);
+        app.timeline.before = Some(before);
+        app.loading_page = true;
+        before
+    });
+    stage.tell(Update::Older(epoch, before, Ok(page)));
+}
 /// Records that are read at once.
 fn page(records: &[(&str, Value)]) -> Timeline {
     page_from(900_001, records)
@@ -477,7 +487,7 @@ fn a_request_can_come_before_the_history() {
             stage.tell(Update::Snapshot(epoch, newest, json!({"asOf":0})));
             assert!(stage.shows("laying-out") && !stage.shows("unread-call"));
             assert!(!stage.shows("approval-lines"));
-            stage.tell(Update::Older(epoch, Ok(page(&records))));
+            load_older(&mut stage, epoch, page(&records));
         } else {
             snapshot(&mut stage, epoch, &records);
         }
@@ -2106,7 +2116,7 @@ fn an_answer_has_to_be_confirmed_once() {
                 stage.act(|app, w, cx| app.select("test".into(), w, cx));
                 read(&mut stage, Some(answers), Value::Null);
             }
-            "an older page" => stage.tell(Update::Older(0, Ok(page(Some(answers))))),
+            "an older page" => load_older(&mut stage, 0, page(Some(answers))),
             "listed" | "listed late" | "listed for another call" => {
                 let call = if way.ends_with("call") { "d" } else { "c" };
                 let rows = json!({"userQuestions":settled(call, answers)});
@@ -2280,7 +2290,7 @@ fn the_result_of_another_call_does_not_confirm_an_answer() {
         // This one starts with the record after the question.
         let mut older = page_from(900_004, &[answered_with(missing)]);
         older.before = Some(900_004);
-        stage.tell(Update::Older(epoch, Ok(older)));
+        load_older(&mut stage, epoch, older);
         assert_eq!(waiting(&mut stage), usize::from(!left.is_empty()));
         assert_eq!(left_over(&mut stage), left, "{missing}");
     }
@@ -5343,7 +5353,7 @@ fn an_export_goes_where_the_user_wants_it() {
         gpui_component::init(cx);
         crate::shells::bind_keys(cx);
         let args = ["--demo", "1"].map(String::from);
-        let desktop = cx.new(|cx| Desktop::new(crate::Host::default(), &args, w, cx));
+        let desktop = cx.new(|cx| Desktop::new(crate::Host::default(), None, &args, w, cx));
         app = Some(desktop.clone());
         gpui_component::Root::new(desktop, w, cx)
     });
@@ -6768,7 +6778,7 @@ fn the_schema_page_follows_the_history() {
     // An older page with the definition, and then a newer definition.
     let older = json!({"records":[header(0, "old")]});
     let older = crate::timeline::Page::read(&older);
-    stage.tell(Update::Older(0, Ok(older)));
+    load_older(&mut stage, 0, older);
     assert!(shown(&mut stage).contains("old"));
     let newer = &header(900_002, "new")["event"];
     let batch = Batch::read(newer);
