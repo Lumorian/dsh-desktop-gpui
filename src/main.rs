@@ -68,6 +68,7 @@ struct Desktop {
     selected_row: Option<usize>,
     filtered: Vec<workspace::Entry>,
     registry: workspace::Registry,
+    initialize_default: bool,
     directory_edit: Option<workspace::DirectoryEdit>,
     directory_check_error: String,
     searching: bool,
@@ -175,6 +176,7 @@ impl Desktop {
             selected_row: None,
             filtered: vec![],
             registry: Default::default(),
+            initialize_default: true,
             directory_edit: None,
             directory_check_error: String::new(),
             searching: false,
@@ -751,9 +753,6 @@ impl Desktop {
                 self.call("models/catalog", json!({}));
                 self.call("agentPresets/list", json!({}));
                 self.call("permissionPresets/catalog", json!({}));
-                if first && self.session.is_empty() {
-                    self.call("workspace/initializeDefault", json!({}));
-                }
             }
             Update::WorkspaceOffline => {
                 self.registry.offline();
@@ -784,6 +783,15 @@ impl Desktop {
                     return false;
                 }
                 let archive_changed = self.registry.apply(v);
+                // Subscribe before requesting the default. Otherwise a deletion
+                // between the RPC and the first baseline has no remove frame.
+                if self.registry.ready
+                    && std::mem::take(&mut self.initialize_default)
+                    && self.session.is_empty()
+                {
+                    self.registry.begin_default();
+                    self.call("workspace/initializeDefault", json!({}));
+                }
                 self.check_workspace();
                 self.refresh_sidebar(archive_changed, cx);
             }
@@ -889,6 +897,21 @@ impl Desktop {
                 if method == "session/resumeQueue" {
                     self.resuming = false;
                 }
+                if method == "workspace/initializeDefault" {
+                    let can_select = self.session.is_empty()
+                        && self.pending.is_none()
+                        && self.composer.read(cx).text().len() == 0
+                        && !self.attachments.contains_key("");
+                    let folder = result
+                        .as_ref()
+                        .map_or(&Value::Null, |data| &data["workspace"]);
+                    self.registry.finish_default(folder, can_select);
+                    if result.is_err() {
+                        self.error = "无法创建默认工作区，请通过「选择工作区」选择文件夹".into();
+                    }
+                    self.filter();
+                    return true;
+                }
                 if method == "workspace/updateEnvironment" {
                     match result {
                         Ok(data) => {
@@ -902,11 +925,11 @@ impl Desktop {
                             self.error = e.to_string();
                         }
                         Err(e) => {
-                            self.registry.cancel_save();
                             if let Some(edit) = &mut self.directory_edit {
+                                self.registry.cancel_save();
                                 edit.error = e.to_string();
                             } else {
-                                self.error = e.to_string();
+                                self.registry.reject_closed_save(e.to_string());
                             }
                         }
                     }
@@ -928,9 +951,6 @@ impl Desktop {
                             self.pending = None
                         }
                         self.error = match method {
-                            "workspace/initializeDefault" => {
-                                "无法创建默认工作区，请通过「选择工作区」选择文件夹".into()
-                            }
                             "credentials/set" => {
                                 "保存凭据失败，请检查当前 Harness 的凭据配置".into()
                             }
@@ -963,26 +983,13 @@ impl Desktop {
                     "session/resumeQueue" if data["accepted"] != true => {
                         self.error = "服务未确认继续发送队列，请检查会话状态".into();
                     }
-                    "workspace/create" | "workspace/initializeDefault" => {
+                    "workspace/create" => {
                         if let Some(id) = data["workspace"]["workspaceId"].as_str() {
-                            // A delayed first-use reply must not assign a new
-                            // destination to an existing or orphaned draft.
-                            let initialize = method == "workspace/initializeDefault";
-                            if initialize && self.registry.session_workspace().is_err() {
-                                return false;
-                            }
                             self.registry
                                 .apply(json!({"type":"upsert","workspace":data["workspace"]}));
                             self.registry.collapsed.remove(id);
                             self.filter();
-                            if initialize {
-                                if self.session.is_empty()
-                                    && self.composer.read(cx).text().len() == 0
-                                    && !self.attachments.contains_key("")
-                                {
-                                    self.registry.select(id);
-                                }
-                            } else if self.pending.is_none() && self.choose_workspace(id) {
+                            if self.pending.is_none() && self.choose_workspace(id) {
                                 if self.session.is_empty() {
                                     self.panel(Panel::Chat, cx)
                                 } else {

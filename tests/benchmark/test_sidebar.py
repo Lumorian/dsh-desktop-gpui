@@ -56,9 +56,18 @@ class SidebarTests(unittest.TestCase):
                     self.w = window(display)
                     self.w.configure(x=0, y=0, width=1200, height=800)
                     display.sync()
-                    expected = ['ready', 'blocked'] if scenario == 'queue' else ['ready']
+                    expected = ['ready']
+                    if scenario == 'default-new':
+                        expected.append('listed')
+                    elif scenario == 'queue' or scenario.startswith('default'):
+                        expected.append('blocked')
                     self.assertCountEqual([self.receive() for _ in expected], expected)
-                    self.wait_for(self.initial_rows_visible, 'Initial session rows did not appear')
+                    if scenario != 'default-new':
+                        self.wait_for(self.initial_rows_visible, 'Initial session rows did not appear')
+                    if scenario in ('default', 'default-delete') or scenario.startswith('cross'):
+                        # Three sessions plus the ungrouped header can render
+                        # before follow. A fifth row proves folders arrived too.
+                        self.wait_for(lambda: self.text_mask(406, 28).getbbox(), 'Folders not rendered')
                     yield
                     self.assertIsNone(app.poll())
 
@@ -325,6 +334,46 @@ class SidebarTests(unittest.TestCase):
             self.assertEqual(self.receive(), ['/B', '/A'])  # No snapshot needed.
             self.wait_for(self.edit_button_visible, 'Corrected edit was not saved')
 
+    def test_late_rejection_clears_only_after_retrying_the_same_workspace(self):
+        with self.desktop('cross-late-reject'):
+            self.remove_c()
+            self.click(840, 194)
+            self.wait_for_home()
+            self.send('ack')
+            self.wait_for(self.chat_error, 'Rejection lost after closing the editor')
+            self.click(450, 403)
+            self.wait_for(self.banner_height, 'Rejection missing from workspace list')
+            self.reopen_directories(1)
+            self.click(711, 389)
+            self.click(816, 595)
+            self.assertEqual(self.receive(), ['/E', '/D', '/F'])
+            self.wait_for(self.edit_button_visible, 'Y save not confirmed')
+            self.assertTrue(self.banner_height(), 'Saving Y dismissed the error for X')
+            self.reopen_directories()
+            self.click(711, 389)
+            self.click(816, 595)
+            self.assertEqual(self.receive(), ['/B', '/A', '/C'])
+            self.wait_for(self.edit_button_visible, 'X retry not confirmed')
+            self.assertFalse(self.banner_height(), 'Successful retry left a stale rejection')
+
+    def test_snapshot_precedes_the_first_workspace_update(self):
+        with self.desktop('arrival'):
+            self.remove_c()
+            self.delayed_replace()
+            self.send('confirm-new')  # Y now has [D,E], but follow still only knows X.
+            self.wait_for(self.edit_button_visible, 'First confirmation did not settle')
+            self.assertFalse(self.edit_button_visible(1))
+            self.send('introduce-y')
+            self.wait_for(lambda: self.text_mask(381, 20, 380).getbbox(), 'Y did not appear')
+            self.assertTrue(self.edit_button_visible())
+            self.assertFalse(self.edit_button_visible(1), 'Stale Y directories became editable')
+            self.assertEqual(self.receive(), 'snapshot')
+            self.send('confirm-new')
+            self.reopen_directories(1)
+            self.click(711, 389)
+            self.click(816, 595)
+            self.assertEqual(self.receive(), ['/E', '/D'])
+
     def test_refresh_replaces_pending_snapshot_and_retries_failure(self):
         with self.desktop('receipt'):
             self.remove_c()
@@ -346,12 +395,12 @@ class SidebarTests(unittest.TestCase):
             self.remove_c()
             self.delayed_replace()
             self.wait_for(self.banner_height, 'Heartbeats prevented the 15 s timeout', timeout=21)
-            # Measure on the host from the request to the actual socket close.
-            # An early disconnect also displays an error, but is not a timeout.
+            # The 15 s budget includes the delayed passive login. Require a
+            # Pong within two ping intervals of closure.
             timing = self.receive()
-            self.assertGreaterEqual(timing['lastPong'], 12000)
             self.assertGreaterEqual(timing['closed'], 13000)
             self.assertLess(timing['closed'], 21000)
+            self.assertLessEqual(timing['closed'] - timing['lastPong'], 2000)
             self.assertFalse(self.edit_button_visible())
             self.change_workspace('disconnect')  # Fresh baseline replaces the failed check.
             self.wait_for(lambda: not self.banner_height(), 'Stale error survived reconnect')
@@ -446,6 +495,27 @@ class SidebarTests(unittest.TestCase):
             self.wait_for(lambda: not self.text_mask(327, 20, 410).getbbox(), 'Workspace not removed')
             self.assertFalse(self.edit_button_visible())
 
+    def wait_for_home(self):
+        self.wait_for(lambda: not self.text_mask(185, 20, 340).getbbox(), 'Workspace dialog still open')
+
+    def chat_error(self):
+        pixel = self.w.get_image(297, 80, 1, 1, X.ZPixmap, 0xffffffff).data
+        return pixel[:3] == bytes.fromhex('eeeeff')
+
+    def type_draft(self):
+        self.wait_for_home()
+        self.click(506, 423)
+        for key in 'demo':
+            self.type_key(key)
+        self.wait_for(lambda: self.blue_at(1064, 476), 'Send button did not activate')
+
+    def send_draft(self, target):
+        self.wait_for_home()
+        self.wait_for(lambda: self.blue_at(1064, 476), 'Lost draft')
+        self.click(1070, 484)
+        self.assertEqual(self.receive(), {'create':target})
+        self.assertEqual(self.receive(), {'sessionId':'created', 'content':[{'type':'text', 'text':'demo'}]})
+
     def test_missing_workspace_cannot_create_or_redirect_a_session(self):
         with self.desktop('cross'):
             self.remove_c()
@@ -453,28 +523,47 @@ class SidebarTests(unittest.TestCase):
             self.send('missing-x')
             self.wait_for(lambda: not self.text_mask(349, 20, 380).getbbox(), 'Stale paths retained')
             self.click(840, 194)
-            self.click(506, 423)
-            for key in 'demo':
-                self.type_key(key)
-            self.wait_for(lambda: self.blue_at(1064, 476), 'Send button did not activate')
+            self.type_draft()
             self.click(1070, 484)
 
-            def chat_error():
-                pixel = self.w.get_image(297, 80, 1, 1, X.ZPixmap, 0xffffffff).data
-                return pixel[:3] == bytes.fromhex('eeeeff')
-
-            self.wait_for(chat_error, 'No prompt to reselect the missing workspace')
+            self.wait_for(self.chat_error, 'No prompt to reselect the missing workspace')
             self.change_workspace('late')  # No session/create before an explicit selection.
             self.click(1164, 82)
-            self.wait_for(lambda: not chat_error(), 'Chat error was not dismissed')
+            self.wait_for(lambda: not self.chat_error(), 'Chat error was not dismissed')
             self.click(450, 368)
             self.wait_for(lambda: self.edit_button_visible(1), 'Workspace list did not open')
             self.click(450, 346)  # Clicking missing X must keep the selector open.
             self.wait_for(self.banner_height, 'Missing workspace was selectable')
             self.click(450, 400 + self.banner_height())  # Choose Y explicitly.
+            self.wait_for_home()
             self.wait_for(lambda: self.blue_at(1064, 476), 'Draft missing after reselection')
-            self.click(1070, 484)
-            self.assertEqual(self.receive(), {'create':'y'})
+            self.click(64, 284)  # The stale X folder is still in the sidebar.
+            self.wait_for(self.chat_error, 'Missing workspace selectable from sidebar')
+            self.click(1164, 82)
+            self.wait_for(lambda: not self.chat_error(), 'Chat error was not dismissed')
+            self.send_draft('y')
+
+    def test_missing_workspace_blocks_creation_during_recheck(self):
+        for change in ('missing-y', 'changed-y'):
+            with self.subTest(change=change), self.desktop('cross'):
+                self.click(64, 419)  # Select Y, below X's three sessions.
+                self.remove_c()
+                self.delayed_replace()  # X needs confirmation.
+                self.change_workspace('update-y')
+                self.send(change)  # The snapshot disagrees with Y's new frame.
+                self.assertEqual(self.receive(), 'snapshot')  # Hold the second read.
+                self.wait_for(self.edit_button_visible, 'X was not confirmed')
+                self.assertFalse(self.edit_button_visible(1))
+                self.click(840, 194)
+                self.type_draft()
+                if change == 'missing-y':
+                    self.click(1070, 484)
+                    self.wait_for(self.chat_error, 'Missing Y remained usable during recheck')
+                    self.click(64, 284)  # Explicitly redirect the draft to X.
+                    self.wait_for(lambda: not self.chat_error(), 'X was unavailable')
+                    self.send_draft('w')  # No stale session/create(Y) before this.
+                else:
+                    self.send_draft('y')  # Directory contents alone cannot block creation.
 
     def test_interrupted_workspace_stream_preserves_confirmed_display(self):
         with self.desktop('receipt'):
@@ -498,6 +587,65 @@ class SidebarTests(unittest.TestCase):
             self.click(740, 61)
             self.assertEqual(self.receive(), 'ready')
             self.remove_c()  # Fresh baseline, no stranded save blocking edits.
+
+    def release_default(self, row):
+        # Queue a save for Y. The FIFO writer waits for the UI to process
+        # initializeDefault before dispatching this write, so the next input
+        # cannot accidentally race ahead and protect an otherwise blank draft.
+        self.reopen_directories(row)
+        self.click(711, 389)
+        self.click(816, 595)
+        self.wait_for(lambda: not self.save_button_visible(), 'Save was not queued')
+        self.send('release')
+        self.assertEqual(self.receive(), ['/E', '/D', '/F'])
+        self.wait_for(lambda: self.edit_button_visible(row), 'Save not confirmed')
+
+    def test_late_default_does_not_restore_a_deleted_workspace(self):
+        with self.desktop('default-delete'):
+            self.click(450, 368)
+            self.wait_for(lambda: self.edit_button_visible(1), 'Default workspace not listed')
+            self.change_workspace('delete-default')
+            self.wait_for(lambda: not self.text_mask(381, 20, 380).getbbox(), 'Default not removed')
+            self.release_default(0)
+            # A stale upsert without its environment has a title but no gear.
+            restored = self.text_mask(381, 20, 380).getbbox()
+            self.click(840, 194)
+            self.type_draft()
+            self.send_draft('y')
+            self.assertIsNone(restored, 'Deleted default returned to workspace list')
+
+    def test_late_default_respects_workspace_choice_and_draft(self):
+        for action, target in [('picker', 'y'), ('sidebar', 'y'), ('draft', 'z'), ('untouched', 'w')]:
+            with self.subTest(action=action), self.desktop('default'):
+                if action == 'picker':
+                    self.click(450, 368)
+                    self.wait_for(lambda: self.edit_button_visible(1), 'Workspace Y not listed')
+                    self.click(450, 400)
+                    self.wait_for_home()
+                elif action == 'sidebar':
+                    self.click(85, 318)  # Folder Y, below the initial selection Z.
+                elif action == 'draft':
+                    self.type_draft()
+                self.click(450, 368)
+                self.release_default(1)
+                self.click(840, 194)
+                if action != 'draft':
+                    self.type_draft()
+                self.send_draft(target)
+
+    def test_first_default_waits_for_baseline_but_not_for_follow_echo(self):
+        with self.desktop('default-new'):
+            self.send('refresh')  # UI round trip while the initial baseline is held.
+            self.assertEqual(self.receive(), 'listed', 'Default requested before initial baseline')
+            self.send('baseline')  # No workspaces or session history.
+            self.assertEqual(self.receive(), 'blocked')
+            self.wait_for(lambda: (bounds := self.text_mask(270, 28).getbbox()) and bounds[1] > 0,
+                          'Ungrouped header did not render')
+            empty = self.text_mask(270, 28)
+            self.send('release')  # No corresponding workspace follow frame yet.
+            self.wait_for(lambda: self.text_mask(270, 28) != empty, 'Default workspace did not appear')
+            self.type_draft()
+            self.send_draft('w')
 
 
 if __name__ == '__main__':

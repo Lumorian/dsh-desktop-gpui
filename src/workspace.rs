@@ -84,6 +84,12 @@ struct Saving {
     permit: Option<Arc<()>>,
 }
 
+struct Rejection {
+    workspace: String,
+    environment: String,
+    message: String,
+}
+
 struct DirectoryCheck {
     revision: u64,
     // Only keep the previous value for environments that actually change
@@ -93,8 +99,17 @@ struct DirectoryCheck {
 
 #[derive(PartialEq)]
 enum Missing {
+    Unconfirmed,
     AwaitingRemoval,
     Removed,
+}
+
+// There is one initializeDefault request at startup. Only track changes
+// while its response could still affect the first session's destination.
+#[derive(Default)]
+struct DefaultRequest {
+    removed: HashSet<String>,
+    user_selected: bool,
 }
 
 #[derive(Default)]
@@ -103,9 +118,13 @@ pub struct Registry {
     pub ready: bool,
     environments: HashMap<String, Value>,
     saving: Option<Saving>,
+    rejection: Option<Rejection>,
     // Confirmed by a receipt or a fresh read, ahead of the ordered stream.
     // Keep the last stream value separate until we see the matching echo.
     awaiting: HashMap<String, Value>,
+    // A passive read can overtake even the first follow frame. These values
+    // cannot establish membership or authorize an edit on their own.
+    before_follow: HashMap<String, Value>,
     // Issue unique tokens for reads and invalidations. Only compare a draft
     // or snapshot with its own environment's last invalidation.
     revision: u64,
@@ -116,6 +135,7 @@ pub struct Registry {
     missing: HashMap<String, Missing>,
     membership: HashMap<String, usize>,
     selected: String,
+    initializing: Option<DefaultRequest>,
     pub collapsed: HashSet<String>,
     pub flat: bool,
     archived: HashSet<String>,
@@ -136,7 +156,9 @@ impl Registry {
         if self.missing.get(id) == Some(&Missing::AwaitingRemoval) {
             return;
         }
-        self.missing.remove(id);
+        if !self.verify.contains(id) {
+            self.missing.remove(id);
+        }
         // updatedAt is a wall clock. Never use it to order follow frames.
         if self.verify.contains(id) {
             // A baseline already in flight may have missed this change.
@@ -149,6 +171,13 @@ impl Registry {
                 // drafts and queued saves before asking for a fresh baseline.
                 self.require_sync(id);
             }
+        } else if let Some(seen) = self.before_follow.remove(id)
+            && seen != environment
+        {
+            // Neither the first frame nor our earlier read is safe to edit
+            // until a new read can be ordered after both.
+            self.awaiting.insert(id.to_owned(), seen);
+            self.require_sync(id);
         } else if !self.versions.contains_key(id) {
             self.invalidate(id);
         } else if let Some(check) = &mut self.checking
@@ -185,16 +214,39 @@ impl Registry {
         self.saving = None;
     }
 
+    // A save outlives its editor. Keep a late rejection separate from chat
+    // errors and from the status of background directory checks.
+    pub fn reject_closed_save(&mut self, message: String) {
+        if let Some(save) = self.saving.take() {
+            self.rejection = Some(Rejection {
+                environment: save.base.id().to_owned(),
+                workspace: save.base.workspace,
+                message,
+            });
+        }
+    }
+
+    pub fn rejection(&self) -> Option<&String> {
+        self.rejection.as_ref().map(|r| &r.message)
+    }
+
+    pub fn dismiss_rejection(&mut self) {
+        self.rejection = None;
+    }
+
     pub fn saving(&self) -> bool {
         self.saving.is_some()
     }
 
     pub fn offline(&mut self) {
         self.ready = false;
+        // A gap in follow also invalidates any default-workspace receipt.
+        self.initializing = None;
         self.revoke();
         // Preserve the last confirmed display until the next baseline, but
         // revoke even drafts whose resources are identical after reconnect.
         self.environments.extend(self.awaiting.drain());
+        self.before_follow.clear();
         self.versions.clear();
         self.verify.clear();
         self.checking = None;
@@ -214,6 +266,11 @@ impl Registry {
             return;
         };
         let id = save.base.id();
+        self.rejection.take_if(|r| {
+            r.workspace == save.base.workspace
+                && r.environment == id
+                && receipt["environmentId"] == id
+        });
         let Some(current) = self.environments.get(id) else {
             return;
         };
@@ -303,10 +360,9 @@ impl Registry {
             return Ok(true);
         }
         let snapshot = snapshot?;
-        // The passive baseline covers every visible directory list, even if
-        // only one environment triggered the read. The ordered stream still
-        // owns workspace membership, pins, archive state and newly added IDs.
-        let fresh: HashMap<_, _> = snapshot["environments"]
+        // The passive baseline covers all directory lists, even ones the
+        // ordered workspace stream has not introduced yet.
+        let mut fresh: HashMap<_, _> = snapshot["environments"]
             .as_array()
             .into_iter()
             .flatten()
@@ -314,21 +370,22 @@ impl Registry {
             .collect();
         let affected: Vec<_> = self
             .versions
-            .iter()
-            .filter_map(|(id, version)| {
-                let incoming = fresh.get(id.as_str()).copied();
-                if self.verify.contains(id) {
-                    // A later lost receipt or invalidation needs its own read.
-                    if *version > revision {
-                        return None;
-                    }
-                } else if incoming == self.effective_environment(id) {
-                    return None;
-                }
-                Some((id.clone(), incoming))
+            .keys()
+            .filter_map(|id| {
+                let incoming = fresh.remove(id.as_str());
+                (self.verify.contains(id) || incoming != self.effective_environment(id))
+                    .then(|| (id.clone(), incoming))
             })
             .collect();
         for (id, incoming) in affected {
+            if incoming.is_none() {
+                // Even an ambiguous deletion must block new sessions until
+                // a read covering the concurrent update clears it up.
+                self.missing.insert(id.clone(), Missing::Unconfirmed);
+            }
+            if self.verify.contains(&id) && self.versions[&id] > revision {
+                continue; // A later lost receipt or invalidation needs its own read.
+            }
             if !self.verify.remove(&id) {
                 if incoming.is_some() && incoming == check.prior.get(&id) {
                     // The snapshot still shows the pre-update value.
@@ -344,6 +401,7 @@ impl Registry {
             }
             self.awaiting.remove(&id);
             if let Some(env) = incoming {
+                self.missing.remove(&id);
                 if self.environments.get(&id) != Some(env) {
                     self.awaiting.insert(id, env.clone());
                 }
@@ -353,6 +411,18 @@ impl Registry {
                 self.missing.insert(id, Missing::AwaitingRemoval);
             }
         }
+        // A second complete read may observe deletion before follow has
+        // delivered the creation. Keep the same protection as for known IDs.
+        for id in self.before_follow.keys() {
+            if !fresh.contains_key(id.as_str()) {
+                self.missing.insert(id.clone(), Missing::AwaitingRemoval);
+            }
+        }
+        self.before_follow = fresh
+            .into_iter()
+            .filter(|(id, _)| !self.missing.contains_key(*id))
+            .map(|(id, env)| (id.to_owned(), env.clone()))
+            .collect();
         Ok(true)
     }
 
@@ -444,6 +514,16 @@ impl Registry {
                 self.ready = true;
                 if new_stream {
                     self.missing.clear();
+                    self.before_follow.clear();
+                }
+                if let Some(request) = &mut self.initializing {
+                    let present: HashSet<_> = items.iter().map(|f| s(&f["workspaceId"])).collect();
+                    for folder in &self.folders {
+                        let id = s(&folder["workspaceId"]);
+                        if !present.contains(id) {
+                            request.removed.insert(id.to_owned());
+                        }
+                    }
                 }
                 self.folders = std::mem::take(items);
                 // Keep the previous values until set_environment has compared
@@ -465,6 +545,7 @@ impl Registry {
             "environment" => self.set_environment(v["environment"].take()),
             "environmentRemoved" => {
                 let id = s(&v["environmentId"]);
+                self.before_follow.remove(id);
                 self.verify.remove(id);
                 self.versions.remove(id);
                 if self.folders.iter().any(|f| f["defaultEnvironmentId"] == id) {
@@ -487,16 +568,21 @@ impl Registry {
                     self.folders.push(entry);
                 }
             }
-            "remove" => self.folders.retain(|f| {
-                if f["workspaceId"] != v["workspaceId"] {
-                    return true;
+            "remove" => {
+                if let Some(request) = &mut self.initializing {
+                    request.removed.insert(s(&v["workspaceId"]).to_owned());
                 }
-                let id = s(&f["defaultEnvironmentId"]);
-                if self.missing.get(id) == Some(&Missing::Removed) {
-                    self.missing.remove(id);
-                }
-                false
-            }),
+                self.folders.retain(|f| {
+                    if f["workspaceId"] != v["workspaceId"] {
+                        return true;
+                    }
+                    let id = s(&f["defaultEnvironmentId"]);
+                    if self.missing.get(id) == Some(&Missing::Removed) {
+                        self.missing.remove(id);
+                    }
+                    false
+                });
+            }
             "order" => {
                 let order: HashMap<_, _> = strings(&v["workspaceIds"])
                     .enumerate()
@@ -554,8 +640,36 @@ impl Registry {
         if self.available(id).is_none() {
             return false;
         }
+        if let Some(request) = &mut self.initializing {
+            request.user_selected = true;
+        }
         id.clone_into(&mut self.selected);
         true
+    }
+    pub fn begin_default(&mut self) {
+        self.initializing = Some(DefaultRequest::default());
+    }
+    pub fn finish_default(&mut self, folder: &Value, can_select: bool) {
+        let Some(request) = self.initializing.take() else {
+            return;
+        };
+        let Some(id) = folder["workspaceId"].as_str() else {
+            return;
+        };
+        if request.removed.contains(id)
+            || self.unavailable(folder)
+            || self.session_workspace().is_err()
+        {
+            return;
+        }
+        // A newly created default may beat follow. Never replace a newer
+        // stream projection (title, environment, session membership).
+        if !self.folders.iter().any(|f| f["workspaceId"] == id) {
+            self.apply(json!({"type":"upsert","workspace":folder}));
+        }
+        if can_select && !request.user_selected && self.select(id) {
+            self.collapsed.remove(id);
+        }
     }
     pub fn current(&self) -> Option<&Value> {
         self.available(&self.selected)
@@ -941,6 +1055,135 @@ mod tests {
         reg.finish_check(retry, Ok(state)).unwrap();
         assert!(reg.prepare_save(&draft).is_err());
         assert_eq!(reg.edit("new").unwrap().paths, ["G"]);
+    }
+
+    #[test]
+    fn default_receipt_cannot_replace_membership_or_cross_a_subscription_gap() {
+        for event in ["replace", "reconnect", "rename", "reselect"] {
+            let mut reg = Registry::default();
+            let x = environment(&["A"], 1);
+            let state = both(&x, &other(&["D"]));
+            let y = &state["items"][1];
+            reg.apply(json!({"type":"baseline","value":state}));
+            reg.begin_default();
+            match event {
+                "replace" => {
+                    reg.apply(json!({"type":"replace","value":snapshot(&x)}));
+                }
+                "reconnect" => {
+                    reg.offline();
+                    reg.apply(json!({"type":"baseline","value":snapshot(&x)}));
+                }
+                "rename" => {
+                    let mut updated = y.clone();
+                    updated["title"] = json!("New title");
+                    updated["sessionIds"] = json!(["s"]);
+                    reg.apply(json!({"type":"upsert","workspace":updated}));
+                }
+                _ => assert!(reg.select("w")), // Explicitly choose the current row.
+            }
+            reg.finish_default(y, true);
+            if event == "rename" {
+                assert_eq!(reg.session_workspace(), Ok(Some("y")));
+                assert_eq!(reg.for_session("s").unwrap()["title"], "New title");
+            } else {
+                assert_eq!(reg.session_workspace(), Ok(Some("w")));
+                assert_eq!(reg.available("y").is_some(), event == "reselect");
+            }
+        }
+    }
+
+    #[test]
+    fn deletion_before_the_first_follow_frame_blocks_a_late_creation() {
+        let (mut reg, edit) = setup();
+        let x = &edit.base.original;
+        let fresh = both(x, &other(&["D", "E"]));
+        for state in [fresh.clone(), snapshot(x)] {
+            let draft = reg.edit("w").unwrap();
+            reg.prepare_save(&draft).unwrap().into_request().unwrap();
+            reg.unknown_save();
+            let check = reg.start_check().unwrap();
+            reg.finish_check(check, Ok(state)).unwrap();
+        }
+        reg.apply(json!({"type":"environment","environment":fresh["environments"][1]}));
+        reg.apply(json!({"type":"upsert","workspace":fresh["items"][1]}));
+        assert!(!reg.select("y"));
+        assert!(reg.edit("y").is_none());
+    }
+
+    #[test]
+    fn snapshot_can_introduce_directories_before_the_first_follow_frame() {
+        for first in ["matching", "old", "replace"] {
+            let (mut reg, edit) = setup();
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            reg.unknown_save();
+            let check = reg.start_check().unwrap();
+            let x = &edit.base.original;
+            let fresh = both(x, &other(&["D", "E"]));
+            reg.finish_check(check, Ok(fresh.clone())).unwrap();
+            assert_eq!(reg.folders.len(), 1);
+            assert!(!reg.select("y"));
+            assert!(reg.start_check().is_none());
+            let old = other(&["D", "E", "F"]);
+            if first == "replace" {
+                reg.apply(json!({"type":"replace","value":snapshot(x)}));
+                reg.apply(json!({"type":"replace","value":both(x, &old)}));
+            } else {
+                let initial = if first == "matching" {
+                    &fresh["environments"][1]
+                } else {
+                    &other(&["D"])
+                };
+                reg.apply(json!({"type":"environment","environment":initial}));
+                reg.apply(json!({"type":"upsert","workspace":fresh["items"][1]}));
+                if first == "old" {
+                    reg.apply(json!({"type":"environment","environment":old}));
+                }
+            }
+            assert!(reg.select("y"));
+            if first != "matching" {
+                assert!(reg.edit("y").is_none());
+                assert!(reg.edit("w").is_some());
+                let retry = reg.start_check().unwrap();
+                reg.finish_check(retry, Ok(fresh)).unwrap();
+            }
+            assert!(reg.start_check().is_none());
+            let mut draft = reg.edit("y").unwrap();
+            draft.paths.swap(0, 1);
+            let sent = reg.prepare_save(&draft).unwrap().into_request().unwrap();
+            assert_eq!(
+                sent["request"]["resources"],
+                other(&["E", "D"])["resources"]
+            );
+        }
+    }
+
+    #[test]
+    fn missing_during_a_concurrent_update_blocks_new_sessions_until_confirmed() {
+        for deleted in [true, false] {
+            let (mut reg, check, state) = pending_check();
+            assert!(reg.select("y"));
+            let changed = other(&["D", "E"]);
+            reg.apply(json!({"type":"environment","environment":changed}));
+            let x = &state["environments"][0];
+            reg.finish_check(check, Ok(snapshot(x))).unwrap();
+            let retry = reg.start_check().unwrap();
+            assert_eq!(reg.session_workspace(), Err(RESELECT));
+            assert!(!reg.select("y"));
+            assert!(reg.edit("w").is_some());
+            let latest = if deleted {
+                snapshot(x)
+            } else {
+                both(x, &changed)
+            };
+            reg.finish_check(retry, Ok(latest)).unwrap();
+            if deleted {
+                assert_eq!(reg.session_workspace(), Err(RESELECT));
+            } else {
+                assert_eq!(reg.session_workspace(), Ok(Some("y")));
+                assert!(reg.edit("y").is_some());
+            }
+        }
     }
 
     #[test]

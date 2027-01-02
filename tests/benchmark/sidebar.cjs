@@ -14,9 +14,17 @@ const env = (paths, stamp, environmentId = 'e') => ({
 });
 const initial = env(['/A','/B','/C'], 2);
 let second = env(['/D','/E','/F'], 2, 'other');
-const snapshot = environment => scenario.startsWith('cross')
-    ? {items:[folder, other], environments:[environment, second]}
-    : {items:[folder], environments:[environment]};
+function snapshot(environment) {
+    if (scenario === 'default-new') return {items:[], environments:[]};
+    if (scenario === 'default-delete') return {items:[other, folder], environments:[second, environment]};
+    if (scenario === 'default') {
+        const first = {workspaceId:'z', defaultEnvironmentId:'third', title:'First', sessionIds:[]};
+        return {items:[first, other, folder], environments:[env(['/G'], 2, 'third'), second, environment]};
+    }
+    return scenario.startsWith('cross')
+        ? {items:[folder, other], environments:[environment, second]}
+        : {items:[folder], environments:[environment]};
+}
 let current = initial;
 let blockLogin = scenario === 'search';
 let checkCancellation = true;
@@ -47,7 +55,10 @@ const server = http.createServer(async (req, res) => {
             return;
         }
         const cookie = 'peer=' + randomUUID();
-        peers.set(cookie, mode);
+        peers.set(cookie, {mode, login:performance.now()});
+        // The deadline includes login. Spend part of it before opening the mux.
+        if (scenario === 'heartbeat' && mode === 'none')
+            await new Promise(resolve => setTimeout(resolve, 2600));
         res.writeHead(302, {'set-cookie':cookie + '; Path=/', location:'/'}).end();
         return;
     }
@@ -59,6 +70,10 @@ const server = http.createServer(async (req, res) => {
     const reject = message => res.end(JSON.stringify({type:'server-response', rpcId,
         result:{ok:false, error:{message}}}));
     if (method === 'session/list') {
+        if (scenario === 'default-new') {
+            if (!release) report('listed'); // Ignore refresh after creating the session.
+            return reply({items:[]});
+        }
         // Two local cwd matches render references for the snippet pixel test.
         // Alpha has no local match and can only appear via searchStream.
         const row = (sessionId, title, cwd) => ({sessionId, cwd, projections:{values:{title}}});
@@ -67,13 +82,18 @@ const server = http.createServer(async (req, res) => {
         reply({default:{provider:'test', model:'test'}});
     } else if (method === 'session/create') {
         report({create:payload.args.request.workspaceId});
-        reject('End of test');
+        reply({sessionId:'created'});
+    } else if (method === 'session/prompt') {
+        const {sessionId, content} = payload.args.request;
+        report({sessionId, content});
+        reply({accepted:true});
     } else if (method === 'permissionPresets/catalog' && barrier) {
         barrier = false;
         report('applied');
         reply({});
-    } else if (method === 'workspace/initializeDefault' && scenario === 'queue') {
-        release = () => reply({});
+    } else if (method === 'workspace/initializeDefault' && (scenario === 'queue' || scenario.startsWith('default'))) {
+        const workspace = scenario === 'default-new' ? {...folder, sessionIds:[]} : folder;
+        release = () => reply(scenario === 'queue' ? {} : {workspace});
         report('blocked');
     } else if (method === 'workspace/updateEnvironment') {
         const {resources, environmentId} = payload.args.request;
@@ -90,6 +110,8 @@ const server = http.createServer(async (req, res) => {
             reply({environment:saved});
         } else if (scenario === 'reject' && paths[0] === '/A') {
             reject('Choose another main directory');
+        } else if (scenario === 'cross-late-reject' && !ack) {
+            ack = () => reject('Choose another main directory');
         } else if (scenario === 'malformed' && current === initial) {
             current = saved;
             res.end(JSON.stringify({type:'server-response', rpcId, result:{value:{environment:saved}}}));
@@ -110,7 +132,8 @@ const mux = new WebSocketServer({server, path:'/api/remote.mux',
     verifyClient:({req}) => peers.has(req.headers.cookie)});
 mux.on('connection', (socket, req) => {
     const cookie = req.headers.cookie;
-    const passive = peers.get(cookie) === 'none';
+    const {mode, login} = peers.get(cookie);
+    const passive = mode === 'none';
     if (passive) peers.delete(cookie); // Each passive mux needs its own login.
     socket.on('error', () => {}); // Cancelled peers shut down the raw socket.
     socket.on('message', data => {
@@ -129,13 +152,12 @@ mux.on('connection', (socket, req) => {
                 report(passive ? 'snapshot' : 'snapshot used active login');
                 if (scenario === 'cross-reject') socket.once('close', () => report('snapshot closed'));
                 if (scenario === 'heartbeat') {
-                    const start = performance.now();
                     let lastPong = 0;
                     const timer = setInterval(() => socket.ping(), 1000);
-                    socket.on('pong', () => lastPong = performance.now() - start);
+                    socket.on('pong', () => lastPong = performance.now() - login);
                     socket.once('close', () => {
                         clearInterval(timer);
-                        report({closed:performance.now() - start, lastPong});
+                        report({closed:performance.now() - login, lastPong});
                     });
                 }
                 return;
@@ -143,7 +165,7 @@ mux.on('connection', (socket, req) => {
             const reconnect = !!workspace;
             workspace = item;
             end = () => socket.send(JSON.stringify({type:'end', streamId}));
-            if (paused) resume = baseline;
+            if (paused || scenario === 'default-new') resume = baseline;
             else baseline();
             if (reconnect) mark();
             else report('ready');
@@ -164,6 +186,7 @@ mux.on('connection', (socket, req) => {
 
 readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'release') release();
+    if (cmd === 'baseline') resume();
     if (cmd === 'ack') ack();
     if (cmd === 'confirm') confirm();
     if (cmd === 'invalid') confirm({items:[folder], environments:[]});
@@ -171,6 +194,25 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'empty') confirm(snapshot({...current, resources:[]}));
     if (cmd === 'missing') confirm({items:[], environments:[]});
     if (cmd === 'missing-x') confirm({items:[other], environments:[second]});
+    if (cmd === 'update-y') {
+        second = env(['/D','/E'], 3, 'other');
+        workspace({type:'environment', environment:second});
+        mark();
+    }
+    if (cmd === 'missing-y') confirm({items:[folder], environments:[current]});
+    if (cmd === 'changed-y') {
+        second = env(['/D'], 4, 'other');
+        confirm(snapshot(current));
+    }
+    if (cmd === 'confirm-new') {
+        second = env(['/D','/E'], 3, 'other');
+        confirm({items:[folder, other], environments:[current, second]});
+    }
+    if (cmd === 'introduce-y') {
+        // The subsequent removal of /F has not caught up on this stream.
+        workspace({type:'environment', environment:env(['/D','/E','/F'], 2, 'other')});
+        workspace({type:'upsert', workspace:other});
+    }
     if (cmd === 'drop') {
         workspace = undefined;
         disconnect();
@@ -204,6 +246,12 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'delete') {
         workspace({type:'environmentRemoved', environmentId:'e'});
         workspace({type:'remove', workspaceId:'w'});
+        mark();
+    }
+    if (cmd === 'delete-default') {
+        workspace({type:'order', workspaceIds:['y']});
+        workspace({type:'remove', workspaceId:'w'});
+        workspace({type:'environmentRemoved', environmentId:'e'});
         mark();
     }
     if (['remove','rollback','equal','previous'].includes(cmd)) {

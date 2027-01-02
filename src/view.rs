@@ -1038,9 +1038,10 @@ impl Desktop {
     fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
         let error = match &self.directory_edit {
             Some(edit) => &edit.error,
-            None if self.panel == Panel::Workspaces && self.error.is_empty() => {
-                &self.directory_check_error
-            }
+            None if self.panel == Panel::Workspaces && self.error.is_empty() => self
+                .registry
+                .rejection()
+                .unwrap_or(&self.directory_check_error),
             None => &self.error,
         };
         let (label, sections) = match self.panel {
@@ -1632,6 +1633,11 @@ impl Render for Desktop {
             }
         }
         let wide = !self.sidebar || w.viewport_size().width >= px(860.);
+        let error = if self.error.is_empty() {
+            self.registry.rejection().unwrap_or(&self.error)
+        } else {
+            &self.error
+        };
         let approval = self
             .approvals
             .items
@@ -1707,7 +1713,7 @@ impl Render for Desktop {
                             )
                         },
                     )
-                    .when(!self.error.is_empty() && !self.panel.dialog(), |x| {
+                    .when(!error.is_empty() && !self.panel.dialog(), |x| {
                         x.child(
                             row()
                                 .m_3()
@@ -1715,16 +1721,14 @@ impl Render for Desktop {
                                 .rounded_md()
                                 .bg(rgb(0xffeeee))
                                 .text_sm()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .line_clamp(3)
-                                        .child(self.error.clone()),
-                                )
+                                .child(div().flex_1().min_w_0().line_clamp(3).child(error.clone()))
                                 .child(button("clear", "x", "").on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.error.clear();
+                                        if this.error.is_empty() {
+                                            this.registry.dismiss_rejection();
+                                        } else {
+                                            this.error.clear();
+                                        }
                                         cx.notify()
                                     },
                                 ))),
