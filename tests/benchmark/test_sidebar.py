@@ -59,8 +59,7 @@ class SidebarTests(unittest.TestCase):
                     display.sync()
                     expected = ['ready', 'blocked'] if scenario == 'queue' else ['ready']
                     self.assertCountEqual([self.receive() for _ in expected], expected)
-                    self.wait_for(lambda: self.text_mask(304, 28).getbbox() is not None,
-                                  'Initial session rows did not appear')
+                    self.wait_for(self.initial_rows_visible, 'Initial session rows did not appear')
                     yield
                     self.assertIsNone(app.poll())
 
@@ -104,6 +103,19 @@ class SidebarTests(unittest.TestCase):
         raw = self.w.get_image(40, top, *size, X.ZPixmap, 0xffffffff)
         pixels = Image.frombytes('RGB', size, raw.data, 'raw', 'BGRX')
         return pixels.convert('L').point(lambda x: 255 if x < 205 else 0)
+
+    def initial_rows_visible(self):
+        # Xvfb may map a black window before GPUI paints its first frame.
+        # Require distinct text surrounded by padding on all three 34 px rows.
+        pixels = self.text_mask(304, 96)
+        rows = set()
+        for y in (0, 34, 68):
+            row = pixels.crop((0, y, pixels.width, y + 28))
+            bounds = row.getbbox()
+            if not bounds or bounds[1] == 0 or bounds[3] == row.height:
+                return False
+            rows.add(row.tobytes())
+        return len(rows) == 3
 
     def wait_for_hit(self, alpha, snippet):
         # Search rows are 50 px tall. The status bar above them changes height
