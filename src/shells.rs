@@ -2062,6 +2062,41 @@ mod tests {
             assert_eq!(old.upgrade().is_some(), more, "{id}");
         }
     }
+    /// Each time, a terminal is attached by a stream of its own.
+    #[test]
+    fn a_terminal_is_attached_by_its_session_and_id() {
+        let mut desk = desk();
+        desk.listed(&["a", "b"]);
+        let mut streams = vec![desk.stream()];
+        (desk.given)();
+        for (id, again) in [("a", false), ("b", false), ("a", false), ("a", true)] {
+            let old = desk.stream();
+            if again {
+                desk.connect(false);
+                desk.listed(&["a", "b"]);
+                desk.attached("a");
+            } else {
+                desk.open(id);
+            }
+            let stream = desk.stream();
+            let given = (desk.given)().into_iter();
+            let mut frames: Vec<_> = given
+                .filter(|(kind, frame)| kind == "cancel" || frame["endpoint"] == "terminal/attach")
+                .map(|(_, frame)| frame)
+                .collect();
+            frames.sort_by_key(|frame| frame["type"].as_str() == Some("open"));
+            let attach = json!({"type":"open","streamId":stream,"endpoint":"terminal/attach",
+                "payload":{"args":{"agentId":"test","id":id}}});
+            let leave = json!({"type":"cancel","streamId":old});
+            assert_eq!(frames, [leave, attach], "{id} {again}");
+            assert!(!streams.contains(&stream));
+            desk.stage.click(&format!("terminal-{id}"));
+            desk.stage.key("up");
+            let typed = BTreeMap::from([(stream.clone(), UP.to_owned())]);
+            assert_eq!(desk.deliver().0, typed);
+            streams.push(stream);
+        }
+    }
     /// Input can be lost after it was taken. Nobody sends it again, or to another
     /// terminal.
     #[test]

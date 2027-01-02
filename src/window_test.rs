@@ -966,6 +966,65 @@ fn questions_of_two_sessions_stay_apart() {
     assert!(stage.act(|app, _, _| app.desk.asks.iter().all(|ask| ask.event.is_none())));
 }
 
+/// An answer that did not arrive is still there, and can be sent again as it is
+/// or changed.
+#[test]
+fn an_answer_that_did_not_arrive_is_not_lost() {
+    for (more, count) in [("", 1), (" more", 1), ("", 2), (" more", 2)] {
+        let (mut stage, jobs) = Stage::alone();
+        let first = json!({"id":"p","question":"first","options":[{"label":"yes"},{"label":"no"}]});
+        let last = json!({"id":"q","question":"last"});
+        let questions = &[first, last][2 - count..];
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":questions,"wait":{"callId":"c"}}}),
+        ));
+        let sent = || {
+            let sent = requests(&jobs).into_iter();
+            let sent = sent.filter(|(method, _)| *method == "$events/result");
+            sent.map(|(_, args)| args).collect::<Vec<_>>()
+        };
+        let answer = |text: &str| {
+            let chosen = json!({"id":"p","selected":["no"]});
+            let typed = json!({"id":"q","selected":[],"custom":text});
+            let answers = &[chosen, typed][2 - count..];
+            json!({"clientId":"window","eventId":"e",
+                "outcome":{"kind":"result","value":{"answers":answers}}})
+        };
+        if count == 2 {
+            stage.click("choice-1");
+        }
+        stage.click("answer-text");
+        stage.write("typed");
+        stage.click("submit-answer");
+        assert_eq!(sent(), [answer("typed")]);
+        // Nothing changes as long as it is on its way.
+        stage.write("x");
+        stage.click("submit-answer");
+        stage.click("skip-question");
+        assert!(sent().is_empty());
+        let lost = Err(anyhow::anyhow!("timeout"));
+        stage.tell(Update::Answered("window".into(), "e".into(), lost));
+        let reason = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks[0].error.clone());
+        assert_eq!(reason(&mut stage), "回答未送达，请重试 · timeout");
+        assert!(sent().is_empty(), "nobody sent it again");
+        if count == 2 {
+            stage.click("previous-question");
+            stage.click("next-question");
+        }
+        if !more.is_empty() {
+            stage.click("answer-text");
+            stage.write(more);
+            assert_eq!(reason(&mut stage), "");
+        }
+        stage.click("submit-answer");
+        assert_eq!(sent(), [answer(&format!("typed{more}"))]);
+        stage.tell(taken("e"));
+        assert!(!stage.shows("answer-text"));
+        assert_eq!(composed(&mut stage).0, "");
+    }
+}
+
 /// The reply to a late answer belongs to the question that was answered.
 #[test]
 fn late_answers_are_told_apart() {
@@ -2683,6 +2742,33 @@ fn the_host_that_a_plugin_comes_from_is_shown() {
         stage.place("install-bundle"),
     );
     assert!(title.right() <= button.left(), "{title:?} {button:?}");
+}
+
+/// Nobody checked what is in the field now.
+#[test]
+fn a_check_ends_when_the_address_is_changed() {
+    let (mut stage, jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    stage.write("mine");
+    stage.click("inspect-spec");
+    let found = json!({"status":"accepted","kind":"registry","bundle":{},"name":"mine",
+        "version":"1","registry":"https://registry.npmjs.org"});
+    plugins(&mut stage, ("mine", "pluginManager/inspect", found.clone()));
+    let at = stage.place("install-bundle").center();
+    requests(&jobs);
+    stage.click("spec");
+    assert!(stage.shows("install-bundle"), "it is still the same");
+    stage.write("2");
+    assert!(!stage.shows("install-bundle") && !stage.shows("text v1"));
+    stage.click_at(at);
+    assert!(requests(&jobs).is_empty());
+    // Another check is for the new one, and a late reply to the first is not.
+    stage.click("inspect-spec");
+    assert_eq!(
+        requests(&jobs),
+        [("pluginManager/inspect", json!({"spec":"mine2"}))]
+    );
 }
 
 /// What pnpm says about a registry can name who reads it.

@@ -172,9 +172,16 @@ fn watch(url: &str, key: String, method: &'static str, args: Value, tx: &Sender<
 }
 
 pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
+    start_at(move || host.launch(), tx)
+}
+/// The same for a Harness with this address.
+pub(super) fn start_at(
+    address: impl FnOnce() -> Result<String> + Send + 'static,
+    tx: Sender<Update>,
+) -> mpsc::Sender<Job> {
     let (jobs, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = host.launch().and_then(|raw| Ok((Api::connect(&raw)?, raw)));
+        let result = address().and_then(|raw| Ok((Api::connect(&raw)?, raw)));
         let (api, url) = match result {
             Ok(v) => v,
             Err(e) => {

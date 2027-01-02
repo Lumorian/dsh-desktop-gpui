@@ -1109,6 +1109,60 @@ mod tests {
     fn head(length: usize) -> String {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
     }
+    /// The reply to a request with this body.
+    fn reply(body: &Value, result: Value) -> String {
+        let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
+        let reply = reply.to_string();
+        head(reply.len()) + &reply
+    }
+    /// The reply to a login.
+    const WELCOME: &str = "HTTP/1.1 302 Found\r\nSet-Cookie: a=b\r\nContent-Length: 0\r\n\
+                           Connection: close\r\n\r\n";
+    type Mux = tungstenite::WebSocket<TcpStream>;
+    /// The address of a Harness that lets everybody in, and its connections for
+    /// subscriptions. Record 41 is the last one of each session.
+    fn gateway() -> (String, impl Fn() -> Mux) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/?token=test", listener.local_addr().unwrap());
+        let (tx, muxes) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, tx) = (stream.unwrap(), tx.clone());
+                let wait = Some(Duration::from_secs(10));
+                stream.set_read_timeout(wait).unwrap();
+                thread::spawn(move || {
+                    let mut start = [0; 9];
+                    while stream.peek(&mut start).unwrap() < start.len() {}
+                    if start == *b"GET /api/" {
+                        let _ = tx.send(tungstenite::accept(stream).unwrap());
+                        return;
+                    }
+                    let (path, body) = request(&stream);
+                    let reply = match path.starts_with("/connect?") {
+                        true => WELCOME.to_owned(),
+                        false => reply(&body, json!({"ok":true,"value":{"cursor":41}})),
+                    };
+                    stream.write_all(reply.as_bytes()).unwrap();
+                });
+            }
+        });
+        let next = move || muxes.recv_timeout(Duration::from_secs(10)).unwrap();
+        (url, next)
+    }
+    fn tell(ws: &mut Mux, packet: Value) {
+        ws.send(Message::text(packet.to_string())).unwrap();
+    }
+    fn told(ws: &mut Mux) -> Value {
+        serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
+    }
+    /// Whether the client closed it. It does not say so before.
+    fn closed(mut ws: Mux) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        match ws.read() {
+            Err(tungstenite::Error::Io(e)) => !matches!(e.kind(), TimedOut | WouldBlock),
+            other => other.is_err(),
+        }
+    }
     /// A folder that is removed at the end of a test.
     struct Folder(PathBuf);
     impl Folder {
@@ -1229,10 +1283,7 @@ mod tests {
             assert_eq!(body["payload"]["args"]["request"]["sessionId"], "open");
             // Another session can be opened meanwhile.
             drop(opened.try_lock().unwrap());
-            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
-            let reply = reply.to_string();
-            let reply = head(reply.len()) + &reply;
-            state.write_all(reply.as_bytes()).unwrap();
+            state.write_all(reply(&body, result).as_bytes()).unwrap();
             assert_eq!(next(), position);
         }
         // There is no room for the second one.
@@ -1264,41 +1315,251 @@ mod tests {
         // Without them, there is no terminal that would be ended later.
         let refused = json!({"ok":false,"error":{"message":"refused"}});
         for result in [json!({"ok":true,"value":{"maxCols":60}}), refused] {
-            let (_link, signals) = Link::open(url.clone(), "test".into());
+            let (link, signals) = Link::open(url.clone(), "test".into());
             let mut login = next();
             assert!(request(&login).0.starts_with("/connect?"));
-            let found = "HTTP/1.1 302 Found\r\nSet-Cookie: a=b\r\n";
-            let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
-            login.write_all(format!("{found}{end}").as_bytes()).unwrap();
+            login.write_all(WELCOME.as_bytes()).unwrap();
             let mut ws = tungstenite::accept(next()).unwrap();
             let mut asked = next();
             let (path, body) = request(&asked);
             assert_eq!(path, "/api/terminal/environment");
             ws.get_mut().set_read_timeout(wait(100)).unwrap();
             assert!(ws.read().is_err(), "the terminals were asked for too early");
-            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
-            let reply = reply.to_string();
-            let reply = head(reply.len()) + &reply;
+            let reply = reply(&body, result.clone());
             asked.write_all(reply.as_bytes()).unwrap();
             ws.get_mut().set_read_timeout(wait(5000)).unwrap();
-            let open = ws.read();
             match signals.recv_blocking().unwrap() {
-                Signal::Reply("terminal/environment", _, Ok(told)) => {
-                    assert_eq!(result, json!({"ok":true,"value":told}));
-                    let open = open.unwrap();
-                    let open: Value = serde_json::from_str(open.to_text().unwrap()).unwrap();
-                    assert_eq!(open["endpoint"], "terminal/watch");
+                Signal::Reply("terminal/environment", _, Ok(limits)) => {
+                    assert_eq!(result, json!({"ok":true,"value":limits}));
+                    assert_eq!(told(&mut ws)["endpoint"], "terminal/watch");
                 }
                 Signal::Lost(reason) => {
                     assert!(
                         result["ok"] == false && reason.contains("refused"),
                         "{reason}"
                     );
-                    assert!(open.is_err());
+                    drop(link);
+                    assert!(closed(ws));
                 }
                 _ => panic!("the limits are missing"),
             }
         }
+    }
+    /// What a subscription brings has its key, and so has its end. Another one
+    /// can come after it, or take its place.
+    #[test]
+    fn a_subscription_can_end_and_start_again() {
+        let (url, mux) = gateway();
+        let (tx, updates) = async_channel::unbounded();
+        let jobs = worker::start_at(move || Ok(url), tx);
+        let next = || match soon(|| updates.try_recv().ok()) {
+            Update::Ready(_) => ("ready".into(), None),
+            Update::Watched(key, value) => (key, value),
+            _ => panic!("something else came"),
+        };
+        assert_eq!(next().0, "ready");
+        let _events = mux();
+        let method = "userQuestions/attachWait";
+        let watch = |key: &str| {
+            let args = json!({"callId":key});
+            let job = Job::Watch(key.into(), method, args.clone());
+            jobs.send(job).unwrap();
+            let mut ws = mux();
+            let open = json!({"type":"open","streamId":"watch","endpoint":method,
+                "payload":{"args":args}});
+            assert_eq!(told(&mut ws), open);
+            ws
+        };
+        let brings = |ws: &mut Mux, key: &str, value: u64| {
+            tell(ws, json!({"type":"item","streamId":"watch","value":value}));
+            assert_eq!(next(), (key.to_owned(), Some(json!(value))));
+        };
+        let gone = json!({"message":"gone"});
+        for end in [
+            json!({"type":"end","streamId":"watch"}),
+            json!({"type":"error","streamId":"watch","error":gone}),
+        ] {
+            let mut ws = watch("a");
+            brings(&mut ws, "a", 1);
+            brings(&mut ws, "a", 2);
+            tell(&mut ws, end);
+            assert_eq!(next(), ("a".to_owned(), None));
+        }
+        // One that is not needed any more says nothing, not even that it ended.
+        let (old, mut other) = (watch("a"), watch("b"));
+        let mut new = watch("a");
+        assert!(closed(old));
+        brings(&mut new, "a", 3);
+        brings(&mut other, "b", 4);
+        jobs.send(Job::Unwatch("a".into())).unwrap();
+        assert!(closed(new));
+        brings(&mut other, "b", 5);
+        drop(jobs);
+        assert!(closed(other));
+        assert!(updates.try_recv().is_err());
+    }
+    /// Only the worker knows at once which session is open.
+    #[test]
+    fn a_request_is_placed_in_the_session_that_is_open() {
+        let (url, mux) = gateway();
+        let (tx, updates) = async_channel::unbounded();
+        let jobs = worker::start_at(move || Ok(url), tx);
+        assert!(matches!(soon(|| updates.try_recv().ok()), Update::Ready(_)));
+        let mut events = mux();
+        let mut asked = |agent: &str| {
+            let event = json!({"type":"waterfall","event":"approval/request","agentId":agent});
+            tell(
+                &mut events,
+                json!({"type":"item","streamId":"events","value":event}),
+            );
+            match soon(|| updates.try_recv().ok()) {
+                Update::Interaction(v) => v["position"].clone(),
+                _ => panic!("something else came"),
+            }
+        };
+        assert_eq!(asked("a"), Value::Null);
+        for (open, other) in [("a", "b"), ("b", "a")] {
+            jobs.send(Job::Follow(1, open.into())).unwrap();
+            let _history = mux();
+            assert_eq!((asked(open), asked(other)), (json!(41), Value::Null));
+        }
+    }
+    /// What is typed goes to the stream that the terminal was attached by.
+    #[test]
+    fn a_terminal_is_attached_by_its_own_stream() {
+        let (url, mux) = gateway();
+        let (link, signals) = Link::open(url, "session".into());
+        let next = || soon(|| signals.try_recv().ok());
+        assert!(matches!(
+            next(),
+            Signal::Reply("terminal/environment", _, Ok(_))
+        ));
+        let mut ws = mux();
+        let open = |stream: &str, method: &str, args: Value| json!({"type":"open","streamId":stream,"endpoint":method,"payload":{"args":args}});
+        let roster = open("roster", "terminal/watch", json!({"sessionId":"session"}));
+        assert_eq!(told(&mut ws), roster);
+        let target = json!({"agentId":"session","id":"terminal"});
+        link.subscribe("attach-1", "terminal/attach", target.clone());
+        link.items("attach-1", vec![json!({"data":"ls"}), json!({"data":"\r"})]);
+        link.unsubscribe("attach-1");
+        assert_eq!(told(&mut ws), open("attach-1", "terminal/attach", target));
+        for data in ["ls", "\r"] {
+            let input = json!({"type":"item","streamId":"attach-1","value":{"data":data}});
+            assert_eq!(told(&mut ws), input);
+        }
+        assert_eq!(
+            told(&mut ws),
+            json!({"type":"cancel","streamId":"attach-1"})
+        );
+        // And what the program writes comes by the same one.
+        for (kind, reason) in [("item", None), ("end", Some("")), ("error", Some("gone"))] {
+            let error = json!({"message":"gone"});
+            tell(
+                &mut ws,
+                json!({"type":kind,"streamId":"attach-1","value":1,"error":error}),
+            );
+            match (next(), reason) {
+                (Signal::Item(stream, value), None) => {
+                    assert_eq!((&*stream, value), ("attach-1", json!(1)));
+                }
+                (Signal::Closed(stream, text), Some(reason)) => {
+                    assert_eq!((&*stream, &*text), ("attach-1", reason));
+                }
+                _ => panic!("{kind}"),
+            }
+        }
+    }
+    /// The Harness names the record of this state in another way than a change
+    /// of it does, and knows more than is drawn.
+    #[test]
+    fn the_state_of_plugins_says_what_record_it_belongs_to() {
+        let plan = json!({"active":true});
+        let state = json!({"asOfSeq":41,"values":{"plan":plan,"title":"a","permissions":{}}});
+        for (value, read) in [
+            (
+                state,
+                json!({"asOf":41,"plan":plan,"actionCards":null,"userQuestions":null}),
+            ),
+            // A session that is gone.
+            (
+                Value::Null,
+                json!({"asOf":null,"plan":null,"actionCards":null,"userQuestions":null}),
+            ),
+        ] {
+            let (api, calls) = answering(move |_| Ok(value.clone()));
+            let method = "session/projections";
+            let args = json!({"request":{"sessionId":"session"}});
+            let job = Job::Long("request".into(), method, args.clone(), None);
+            let Update::Long(subject, _, Ok(state)) = execute(&api, job) else {
+                panic!("there is no state")
+            };
+            assert_eq!((&*subject, state), ("request", read));
+            let sent = ("/api/session/projections".to_owned(), args);
+            assert_eq!(Vec::from_iter(calls.try_iter()), [sent]);
+        }
+    }
+    /// A picture of the history can have another size and format than it says.
+    #[test]
+    fn a_picture_of_the_history_is_checked() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+
+        let file = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            let picture = image::DynamicImage::new_rgb8(3, 2);
+            picture.write_to(&mut bytes, format).unwrap();
+            STANDARD.encode(bytes.into_inner())
+        };
+        let load = |(width, height): (u32, u32), media: &str, data: &str| {
+            let value = json!({"attachment":{"mediaType":media},"data":data});
+            let (api, calls) = answering(move |_| Ok(value.clone()));
+            let file = json!({"attachmentId":"id","width":width,"height":height,"more":1});
+            let picture = Picture::read(&json!({"attachment":file})).unwrap();
+            let job = Job::Picture("session".into(), picture);
+            let Update::Picture(id, result) = execute(&api, job) else {
+                unreachable!()
+            };
+            assert_eq!(&*id, "id");
+            let args = json!({"request":{"sessionId":"session","attachment":file}});
+            let asked = ("/api/session/attachment".to_owned(), args);
+            let sent = Vec::from_iter(calls.try_iter());
+            assert!(sent.is_empty() || sent == [asked], "{sent:?}");
+            (
+                result.err().map(|e| e.to_string()).unwrap_or_default(),
+                sent.len(),
+            )
+        };
+        let small = (3, 2);
+        for (media, format, other) in [
+            ("image/png", Png, Jpeg),
+            ("image/jpeg", Jpeg, WebP),
+            ("image/webp", WebP, Gif),
+            ("image/gif", Gif, Png),
+        ] {
+            assert_eq!(load(small, media, &file(format)), (String::new(), 1));
+            assert_ne!(load(small, media, &file(other)).0, "", "{media}");
+        }
+        let (reason, _) = load(small, "image/svg+xml", &file(Png));
+        assert!(reason.contains("不支持的图片格式 image/svg+xml"));
+        assert_ne!(load(small, "image/png", "no base64").0, "");
+        // Too large to be decoded, so it is not even asked for.
+        assert_eq!(load((8000, 6000), "image/png", &file(Png)).1, 1);
+        let (reason, asked) = load((8000, 6001), "image/png", &file(Png));
+        assert!(reason.contains("图片尺寸过大") && asked == 0, "{reason}");
+    }
+    /// A reply of any length would fill the memory.
+    #[test]
+    fn a_picture_is_only_read_up_to_a_limit() {
+        let api = serve(|_, _, stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let part = vec![b' '; 1 << 20];
+            (0..128).all(|_| stream.write_all(&part).is_ok());
+        });
+        let picture = Picture::read(&json!({"attachment":{"attachmentId":"id"}})).unwrap();
+        let Err(e) = api.picture("session", &picture) else {
+            panic!("it is no picture")
+        };
+        assert!(e.is::<PageTooLarge>(), "{e}");
     }
     /// The user picks one name. No other file in its folder may change.
     #[test]
@@ -1395,9 +1656,7 @@ mod tests {
                 Err(reason) if reason.is_empty() => return,
                 Err(reason) => json!({"ok":false,"error":{"message":reason}}),
             };
-            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
-            let reply = reply.to_string();
-            let _ = stream.write_all(format!("{}{reply}", head(reply.len())).as_bytes());
+            let _ = stream.write_all(reply(&body, result).as_bytes());
         });
         (api, calls)
     }
@@ -1475,6 +1734,37 @@ mod tests {
                 assert_eq!(Vec::from_iter(calls.try_iter()), expected);
             }
         }
+    }
+    #[test]
+    fn a_file_can_have_sixteen_mebibytes() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let folder = Folder::new();
+        let path = folder.0.join("large.bin");
+        let mut bytes: Vec<u8> = (0..16 << 20).map(|i: u32| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let (api, calls) = recorder();
+        let [message, _] = taking(path.clone());
+        let Update::Response(.., Ok(_)) = execute(&api, message) else {
+            panic!("it was not sent")
+        };
+        let (upload, args) = calls.try_recv().unwrap();
+        assert_eq!(upload, "/api/fileUploads/upload");
+        let data = STANDARD.decode(s(&args["request"]["data"])).unwrap();
+        assert!(data == bytes, "{} of {}", data.len(), bytes.len());
+        assert_eq!(calls.try_recv().unwrap().0, "/api/session/prompt");
+        // With one more, neither the file nor its message is sent.
+        bytes.push(0);
+        std::fs::write(&path, &bytes).unwrap();
+        for job in taking(path.clone()) {
+            let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
+            else {
+                unreachable!()
+            };
+            let reason = result.unwrap_err().to_string();
+            assert!(reason.contains("16 MiB"), "{reason}");
+        }
+        assert!(calls.try_recv().is_err());
     }
     /// What belongs to a file is not sent without it.
     #[test]
