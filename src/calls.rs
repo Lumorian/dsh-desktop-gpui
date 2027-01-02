@@ -60,6 +60,9 @@ pub struct Call {
     pub pictures: Vec<Picture>,
     pub meta: Option<Arc<Value>>,
     pub error: String,
+    /// Another call with the same id has started. What is known can be about
+    /// either.
+    pub shared: bool,
     /// Why the call asked for approval, and the recorded outcome.
     pub reason: String,
     pub decision: String,
@@ -214,6 +217,11 @@ impl Call {
         }
     }
     fn merge(&mut self, other: Self) {
+        // A message names all of its calls before the first one starts. The
+        // same record can also be read twice.
+        let starts = self.known && other.started.is_some();
+        let same = (&self.name, &self.raw) == (&other.name, &other.raw);
+        self.shared |= other.shared || (starts && !same);
         // An approval says for which tool it asks. The call itself is certain.
         if self.name.is_empty() || (other.known && !self.known) {
             self.name = other.name;
@@ -530,6 +538,29 @@ mod tests {
             }
             let call = calls.get("a").unwrap();
             assert_eq!((&*call.name, &*call.target), ("bash", "ls"));
+        }
+    }
+    /// A model can give two calls the same id. Each can be on another page.
+    #[test]
+    fn two_calls_can_share_an_id() {
+        let asked =
+            json!({"type":"approval/asked","data":{"id":"q","callId":"a","toolName":"bash"}});
+        let [one, other] = ["ls", "rm"].map(|run| call("a", "bash", json!({"command":run})));
+        for (older, newer, shared) in [
+            (vec![&one], vec![&one], false),
+            (vec![&one], vec![&asked], false),
+            (vec![&one], vec![&other], true),
+            (vec![&one, &other], vec![&asked], true),
+        ] {
+            let [older, mut newer] = [older, newer].map(|events| {
+                let mut calls = Calls::default();
+                for event in events {
+                    calls.apply(event);
+                }
+                calls
+            });
+            newer.absorb(older);
+            assert_eq!(newer.get("a").unwrap().shared, shared);
         }
     }
     #[test]

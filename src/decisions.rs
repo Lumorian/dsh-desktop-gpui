@@ -1247,9 +1247,10 @@ impl Desktop {
             Some(_) => (),
         }
         match calls.get(id) {
-            // An earlier call with this id has ended, or is one of another tool.
+            // An earlier call with this id has ended, is one of another tool, or
+            // still runs next to the one that asks.
             Some(call) if call.known => {
-                let runs = call.status == Status::Running;
+                let runs = call.status == Status::Running && !call.shared;
                 if runs && call.name == s(&request["toolName"]) {
                     Asking::Call(call.clone())
                 } else {

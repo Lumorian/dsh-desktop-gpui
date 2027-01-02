@@ -147,19 +147,33 @@ fn decided_on(id: &str) -> (&'static str, Value) {
     ("approval/decided", data)
 }
 
-/// The id of a call can come again in a later step. A request shows the call
-/// that asks, or none.
+/// The id of a call can come again, in a later step or in the same one. A
+/// request shows the call that asks, or none.
 #[test]
 fn a_request_shows_no_other_call() {
     let (first, asks) = (runs("bash", "ls"), asks("q", "c", "bash"));
+    let second = runs("bash", "rm -r build");
+    let named = [&first, &second].map(|(_, call)| {
+        json!({"type":"tool-call","id":"c","name":"bash","arguments":call["arguments"]})
+    });
+    let message = json!({"role":"assistant","content":named});
+    let both = (
+        "assistant/message",
+        json!({"turn":90,"step":1,"message":message}),
+    );
     for (records, fits) in [
         (vec![first.clone(), asks.clone()], true),
         (vec![runs("read", "ls"), asks.clone()], false),
         (vec![first.clone(), ends(), asks.clone()], false),
+        // Both can also run at once. Until the second one starts, it is the
+        // first that asks. Read twice, it is still one call.
+        (vec![both.clone(), first.clone(), asks.clone()], true),
+        (vec![first.clone(), first.clone(), asks.clone()], true),
         (
-            vec![first, ends(), runs("bash", "rm -r build"), asks],
+            vec![both, first.clone(), second.clone(), asks.clone()],
             false,
         ),
+        (vec![first, ends(), second, asks], false),
     ] {
         let (mut stage, jobs) = Stage::alone();
         for data in records {
