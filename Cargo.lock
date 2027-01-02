@@ -1485,6 +1485,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustix",
  "serde_json",
+ "sha2",
  "similar",
  "syntect",
  "tempfile",

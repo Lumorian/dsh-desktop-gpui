@@ -27,6 +27,8 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 alacritty_terminal = "0.26"
 similar = "2.7"
 jiff = "1"
+# Tell whether a file is still the one that the user agreed to replace.
+sha2 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # Files in a folder that stays the same one. GPUI uses the same crate.

@@ -394,8 +394,8 @@ impl Api {
             .timeout(LONG)
             .send()?
             .error_for_status()?;
-        let bytes = place.save(&mut reply)?;
-        Ok(json!({"path":place.path.to_string_lossy(),"bytes":bytes}))
+        let path = place.save(&mut reply)?;
+        Ok(json!({"path":path.to_string_lossy()}))
     }
     /// Open the authenticated mux. `None` means the caller was cancelled.
     pub(crate) fn socket(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
@@ -1078,16 +1078,21 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             Self(folder)
         }
+        /// By name. What is not done yet is in a folder of its own.
         fn files(&self) -> Vec<(String, String)> {
-            let files = std::fs::read_dir(&self.0).unwrap().flatten();
-            let mut files: Vec<_> = files
-                .map(|file| {
+            let files = |folder| std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let all = files(self.0.clone()).flat_map(|file| {
+                let inner = files(file.path());
+                std::iter::once(file).chain(inner)
+            });
+            let mut all: Vec<_> = all
+                .filter_map(|file| {
                     let name = file.file_name().into_string().unwrap();
-                    (name, std::fs::read_to_string(file.path()).unwrap())
+                    Some((name, std::fs::read_to_string(file.path()).ok()?))
                 })
                 .collect();
-            files.sort();
-            files
+            all.sort();
+            all
         }
     }
     impl Drop for Folder {
