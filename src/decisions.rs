@@ -127,6 +127,22 @@ where
         });
     }
 }
+/// The same for a click that can end a question. Nobody has read that before
+/// all of it is on screen.
+fn on_read<F>(
+    ask: &Ask,
+    cx: &Context<Desktop>,
+    act: F,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<F>
+where
+    F: Fn(&mut Desktop, usize, &mut Window, &mut Context<Desktop>) + 'static,
+{
+    on_ask(ask, cx, move |this, at, w, cx| {
+        if this.readable(at) {
+            act(this, at, w, cx);
+        }
+    })
+}
 /// Text that a test can look for.
 fn text(text: String) -> Div {
     div().mark(format!("text {text}")).child(text)
@@ -975,7 +991,7 @@ impl Desktop {
                     .when(!busy && !waiting, |x| {
                         x.cursor_pointer()
                             .hover(|x| x.bg(rgb(PAPER)))
-                            .on_click(once(on_ask(ask, cx, move |this, at, _, _| {
+                            .on_click(once(on_read(ask, cx, move |this, at, _, _| {
                                 this.engage_ask(at);
                                 this.desk.asks[at].choose(i);
                             })))
@@ -985,8 +1001,8 @@ impl Desktop {
         let answered = !draft.selected.is_empty() || !draft.custom.trim().is_empty();
         let ready = !busy && !waiting && answered;
         let status = Self::wait_label(ask);
-        let step = |by: isize| on_ask(ask, cx, move |this, at, _, _| this.desk.asks[at].go(by));
-        let (back, forward) = (step(-1), step(1));
+        let back = on_ask(ask, cx, |this, at, _, _| this.desk.asks[at].go(-1));
+        let forward = on_read(ask, cx, |this, at, _, _| this.desk.asks[at].go(1));
         let last = ask.is_last();
         card()
             .child(
@@ -1093,8 +1109,9 @@ impl Desktop {
                     .child(
                         light("skip-question", "跳过")
                             .mark("skip-question")
-                            .when(!busy, |x| {
-                                x.on_click(once(on_ask(ask, cx, |this, at, _, cx| {
+                            .opacity(if waiting { 0.3 } else { 1. })
+                            .when(!busy && !waiting, |x| {
+                                x.on_click(once(on_read(ask, cx, |this, at, _, cx| {
                                     this.engage_ask(at);
                                     if this.desk.asks[at].skip()
                                         && let Some(answer) = this.desk.asks[at].answer()
@@ -1173,7 +1190,7 @@ impl Desktop {
                         dark("approve-plan", "同意执行", !busy && !waiting)
                             .mark("approve-plan")
                             .when(!busy && !waiting, |x| {
-                                x.on_click(once(on_ask(ask, cx, |this, at, _, cx| {
+                                x.on_click(once(on_read(ask, cx, |this, at, _, cx| {
                                     if let Some(answer) = this.desk.asks[at].decide(true) {
                                         this.answer_ask(at, answer, cx);
                                     }
@@ -1782,6 +1799,9 @@ mod tests {
         stage.shows("");
         stage.act(|_, _, _| ());
         assert!(!stage.shows("laying-out"));
+        let at = stage.place("approve-plan").center();
+        stage.early_click_at(at, |app, _, _| app.desk.detail = None);
+        assert_eq!(answers(), 0, "it is gone again");
         stage.click("approve-plan");
         assert_eq!(answers(), 1);
     }
@@ -1816,14 +1836,17 @@ mod tests {
         let chosen = stage.act(|app, _, _| app.desk.asks[0].draft().selected.clone());
         assert_eq!(chosen, [0], "nobody has seen what it is about");
         stage.click("submit-answer");
+        stage.click("skip-question");
         stage.click("answer-text");
         stage.key("enter");
         assert_eq!(answers(&jobs), 0);
         // The last question answers all of them, also what was passed by.
         let (mut stage, jobs) = waiting(&[json!({"id":"r","question":"!"})]);
         slow(&mut stage);
-        stage.click("next-question");
-        assert_eq!(stage.act(|app, _, _| app.desk.asks[0].index), 0);
+        for name in ["next-question", "skip-question"] {
+            stage.click(name);
+            assert_eq!(stage.act(|app, _, _| app.desk.asks[0].index), 0, "{name}");
+        }
         stage.poke(|app, _, _| app.desk.detail = None);
         stage.act(|_, _, _| ());
         stage.click("next-question");
@@ -1833,6 +1856,16 @@ mod tests {
         stage.write("ok");
         stage.click("submit-answer");
         assert_eq!(answers(&jobs), 1);
+        // It can be gone again when a click arrives.
+        for name in ["choice-1", "next-question", "skip-question"] {
+            let (mut stage, _jobs) = waiting(&[json!({"id":"r","question":"!"})]);
+            stage.act(|_, _, _| ());
+            let at = stage.place(name).center();
+            stage.early_click_at(at, |app, _, _| app.desk.detail = None);
+            assert_eq!(stage.act(|app, _, _| app.desk.asks[0].index), 0, "{name}");
+            stage.click(name);
+            assert_eq!(stage.act(|app, _, _| app.desk.asks[0].index), 1, "{name}");
+        }
         // Enter can also come right before it is on screen.
         for early in [true, false] {
             let (mut stage, jobs) = waiting(&[]);
