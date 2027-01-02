@@ -73,6 +73,9 @@ pub struct Ask {
     /// The last record of the session at a time when this was asked already,
     /// and not answered from here. Its result comes after that.
     pub since: Option<u64>,
+    /// How many questions of this call had an answer before. A later call can
+    /// have the same id, and ask the same.
+    pub number: usize,
     /// Handle of a deadline that the Harness enforces.
     pub timeout: String,
     pub timed: bool,
@@ -221,6 +224,7 @@ impl Ask {
             agent: agent.into(),
             call: String::new(),
             since: None,
+            number: 0,
             timeout: String::new(),
             timed: false,
             form,
@@ -249,11 +253,8 @@ impl Ask {
         ask.timeout = s(&request["timeout"]["id"]).into();
         Some(ask)
     }
-    /// A question the session went on without, from its projection.
-    pub fn continued(agent: &str, v: &Value) -> Option<Self> {
-        if v["state"] != "continued" {
-            return None;
-        }
+    /// A question that a session lists as open, without its event.
+    pub fn listed(agent: &str, v: &Value) -> Option<Self> {
         let mut ask = Self::new(agent, &v["questions"])?;
         ask.call = v["callId"].as_str()?.into();
         Some(ask)
@@ -621,10 +622,9 @@ mod tests {
         assert_eq!(ask.wait, Wait::Held);
     }
     #[test]
-    fn only_continued_questions_can_be_answered_late() {
-        let row = |state: &str| json!({"callId":"c","state":state,"questions":[{"id":"a","question":"?"}]});
-        assert!(Ask::continued("s", &row("open")).is_none());
-        let ask = Ask::continued("s", &row("continued")).unwrap();
+    fn a_listed_question_has_no_event() {
+        let row = json!({"callId":"c","questions":[{"id":"a","question":"?"}]});
+        let ask = Ask::listed("s", &row).unwrap();
         assert!(ask.event.is_none() && ask.watch().is_none());
         assert_eq!(ask.call, "c");
         for broken in [json!([]), json!(null), json!({})] {

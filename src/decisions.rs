@@ -63,7 +63,8 @@ pub struct Desk {
     unread: Option<(String, bool, Task<()>)>,
     /// Questions that this client answered, until the history has the answer.
     answered: Vec<Ask>,
-    /// Calls of the open session whose question is not settled.
+    /// Calls of the open session that wait for an answer. It can still go on
+    /// without one.
     listed: HashSet<String>,
     /// By session and call, how many questions with that id had an answer when
     /// one of them was last listed as open. The next answer is for that one.
@@ -90,11 +91,14 @@ impl Desk {
 }
 
 /// Names a question among those of all sessions. The id of a call is only
-/// unique within its session.
+/// unique within its session, and a later call can have it again.
 fn key(ask: &Ask) -> String {
     match &ask.event {
         Some(event) => event.clone(),
-        None => format!("call:{}:{}", ask.agent, ask.call),
+        None => format!(
+            "call:{}:{}:{}:{:?}",
+            ask.agent, ask.call, ask.number, ask.questions
+        ),
     }
 }
 /// The answers that are listed under the id of a call, the oldest first.
@@ -199,24 +203,30 @@ impl Desktop {
     }
     pub fn add_ask(&mut self, mut ask: Ask, w: &mut Window, cx: &mut Context<Self>) {
         let id = key(&ask);
-        if self.desk.asks.iter().any(|other| key(other) == id) {
+        // One that is over just waits for the reply to its answer.
+        let mut asks = self.desk.asks.iter();
+        if asks.any(|other| key(other) == id && !other.over) {
             return;
         }
         // The text is no identity, because two can ask the same. An open
         // question has the same event in every connection. That of a call can
         // also go on without one.
-        let same = |old: &Ask| match ask.call.is_empty() {
-            true => old.event == ask.event,
-            false => {
-                (&old.agent, &old.call) == (&ask.agent, &ask.call) && old.questions == ask.questions
-            }
+        let call = |old: &Ask| (&old.agent, &old.call) == (&ask.agent, &ask.call);
+        let same = |old: &Ask| match ask.event {
+            Some(_) => old.event == ask.event,
+            None => call(old) && old.questions == ask.questions,
         };
-        if let Some(at) = self.desk.lost.iter().position(same) {
+        if let Some(at) = self.desk.lost.iter().rposition(same) {
             let old = self.desk.lost.remove(at);
             (ask.drafts, ask.index, ask.engaged) = (old.drafts, old.index, old.engaged);
             if let Some(copy) = old.copy {
                 self.drop_copy(&ask.agent, copy, w, cx);
             }
+        }
+        // A call has one question at a time, so any other one of it is over.
+        if !ask.call.is_empty() {
+            let over: Vec<_> = self.desk.lost.extract_if(.., |old| call(old)).collect();
+            over.into_iter().for_each(|old| self.give_up(old, w, cx));
         }
         if let Some((key, method, args)) = ask.watch()
             && let Some(jobs) = &self.jobs
@@ -496,6 +506,17 @@ impl Desktop {
         let new = |ask: &Ask| call.is_none_or(|call| ask.call == call);
         self.confirm_answers(|this, ask| new(ask) && this.recorded(ask), w, cx);
     }
+    /// A question that was withdrawn, or cut off, does not come back.
+    fn give_up(&mut self, mut ask: Ask, w: &mut Window, cx: &mut Context<Self>) {
+        if self.recorded(&ask) {
+            return;
+        }
+        if ask.busy {
+            self.keep_copy(&mut ask, cx);
+        } else {
+            self.keep_text(&ask, w, cx);
+        }
+    }
     /// Move what was typed for a question that ended into the composer. What
     /// is already there stays as it is, and the text becomes another draft.
     fn keep_text(&mut self, ask: &Ask, w: &mut Window, cx: &mut Context<Self>) {
@@ -586,7 +607,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let rows = view["active"].as_array().map_or(&[][..], Vec::as_slice);
-        let calls = rows.iter().map(|row| s(&row["callId"]).to_owned());
+        let waiting = rows.iter().filter(|row| row["state"] == "open");
+        let calls = waiting.map(|row| s(&row["callId"]).to_owned());
         self.desk.listed = calls.collect();
         let session = self.session.clone();
         // An answer that came after the session went on is only listed here.
@@ -602,26 +624,37 @@ impl Desktop {
             next.is_some_and(|row| row["answers"] == ask.batch()["answers"])
         };
         self.confirm_answers(|_, ask| listed(ask), w, cx);
-        let active: Vec<_> = rows
-            .iter()
-            .filter_map(|row| Ask::continued(&session, row))
-            .collect();
+        // A later call can have the same id. It asks something else, or there
+        // are more answers by then.
+        let open = rows.iter().filter_map(|row| {
+            let mut ask = Ask::listed(&session, row)?;
+            ask.number = answers(settled, &ask.call).count();
+            Some((ask, row["state"] == "continued"))
+        });
+        let open: Vec<_> = open.collect();
+        let same = |ask: &Ask, listed: &Ask| {
+            let number = match ask.event {
+                None => Some(ask.number),
+                Some(_) => known.get(&of(ask)).copied(),
+            };
+            (&ask.agent, &ask.call) == (&session, &listed.call)
+                && ask.questions == listed.questions
+                && number.is_none_or(|number| number == listed.number)
+        };
         // What is not listed any more was answered elsewhere, or its plugin
         // is gone. An answer on its way may still count.
         let asks = std::mem::take(&mut self.desk.asks).into_iter();
-        let (ended, open): (Vec<_>, _) = asks.partition(|ask| {
-            ask.event.is_none()
-                && ask.agent == session
-                && !active.iter().any(|other| other.call == ask.call)
+        let (ended, asks): (Vec<_>, _) = asks.partition(|ask| {
+            let mut late = open.iter().filter(|(_, late)| *late);
+            ask.event.is_none() && ask.agent == session && !late.any(|(other, _)| same(ask, other))
         });
-        self.desk.asks = open;
+        self.desk.asks = asks;
         // The same for those that were withdrawn, or open when the connection
         // was lost.
         let lost = std::mem::take(&mut self.desk.lost).into_iter();
         let (missed, lost): (Vec<_>, _) = lost.partition(|ask| {
-            ask.agent == session
-                && !ask.call.is_empty()
-                && !rows.iter().any(|row| row["callId"] == *ask.call)
+            let ours = ask.agent == session && !ask.call.is_empty();
+            ours && !open.iter().any(|(other, _)| same(ask, other))
         });
         self.desk.lost = lost;
         for mut ask in ended {
@@ -632,27 +665,22 @@ impl Desktop {
                 self.keep_text(&ask, w, cx);
             }
         }
-        for mut ask in missed {
-            if listed(&ask) || self.recorded(&ask) {
-                continue;
-            }
-            if ask.busy {
-                self.keep_copy(&mut ask, cx);
-            } else {
-                self.keep_text(&ask, w, cx);
+        for ask in missed {
+            if !listed(&ask) {
+                self.give_up(ask, w, cx);
             }
         }
-        for mut ask in active {
+        let late: Vec<_> = open.iter().filter(|(_, late)| *late).collect();
+        for mut ask in late.into_iter().map(|(ask, _)| ask.clone()) {
             // Move the draft over when the foreground wait just ended. An answer
             // is too late then, and the news of that can still be on its way.
-            let same = |other: &Ask| {
-                other.event.is_some()
-                    && other.agent == session
-                    && other.call == ask.call
-                    && other.questions == ask.questions
+            // An older list is about an earlier question.
+            let waited = |other: &Ask| {
+                let listed = other.since.is_none_or(|since| since <= seq);
+                other.event.is_some() && listed && same(other, &ask)
             };
-            let open = self.desk.asks.iter().position(same);
-            let late = self.desk.answered.iter().position(same);
+            let open = self.desk.asks.iter().position(waited);
+            let late = self.desk.answered.iter().position(waited);
             let old = open.map(|at| self.take_ask(at));
             let old = old.or_else(|| Some(self.desk.answered.remove(late?)));
             if let Some(old) = old {
@@ -660,9 +688,8 @@ impl Desktop {
             }
             self.add_ask(ask, w, cx);
         }
-        for call in &self.desk.listed {
-            let count = answers(settled, call).count();
-            known.insert((session.clone(), call.clone()), count);
+        for (ask, _) in &open {
+            known.insert(of(ask), ask.number);
         }
         self.desk.settled = known;
         self.sync_ask(w, cx);

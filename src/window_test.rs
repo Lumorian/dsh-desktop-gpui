@@ -818,7 +818,7 @@ fn text_for_a_question_that_ended_is_kept() {
     // order.
     let cancel = || Update::Interaction(json!({"type":"cancel","eventId":"e"}));
     let reply = || Update::Answered("window".into(), "e".into(), Ok(Value::Null));
-    let waiting = json!({"active":[{"state":"open","callId":"call"}]});
+    let waiting = json!({"active":[{"state":"open","callId":"call","questions":choices("?")}]});
     for listed in [false, true] {
         for (news, expected) in [
             (vec![reply()], (0, String::new())),
@@ -995,8 +995,8 @@ fn an_early_start_stops_the_clock() {
         app.offline("测试".into(), cx);
         (app.jobs, app.client) = (jobs, "window".into());
     });
-    stage.tell(question("f", "call", "?"));
-    stage.tell(Update::Watched("ask:f".into(), frame()));
+    stage.tell(question("e", "call", "?"));
+    stage.tell(Update::Watched("ask:e".into(), frame()));
     assert_eq!(waits(&mut stage), Wait::Held);
     // The Harness has to be told about a deadline of its own.
     requests(&jobs);
@@ -1023,7 +1023,7 @@ fn a_draft_returns_to_its_own_question() {
         (app.jobs, app.client) = (jobs, "window".into());
     });
     stage.tell(question("f", "other", "?"));
-    stage.tell(question("g", "answered", "?"));
+    stage.tell(question("e", "answered", "?"));
     let drafts = stage.act(|app, _, _| {
         let asks = app.desk.asks.iter();
         asks.map(|ask| (ask.call.clone(), ask.draft().selected.clone(), ask.engaged))
@@ -1037,6 +1037,228 @@ fn a_draft_returns_to_its_own_question() {
         ]
     );
     drop(jobs);
+}
+
+/// What a session went on without, after some answers to the same call.
+fn listed(questions: Value, answered: usize) -> Value {
+    let row = json!({"state":"continued","callId":"c","questions":questions});
+    let answer = json!({"callId":"c","answers":[{"id":"q","selected":["no"]}]});
+    json!({"active":[row],"settled":vec![answer; answered]})
+}
+/// A later call can have the id of an earlier one. What was written for that is
+/// no answer to the next question, however much they look alike.
+#[test]
+fn a_draft_is_not_given_to_the_next_question_of_a_call() {
+    let mut another_choice = choices("?");
+    another_choice[0]["options"][1]["label"] = json!("later");
+    for (i, (questions, answered)) in [
+        (choices("?"), 0),
+        (choices("!"), 0),
+        (another_choice, 0),
+        (choices("?"), 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for way in ["at once", "away", "offline"] {
+            let (mut stage, jobs) = Stage::alone();
+            let list = json!({"userQuestions":listed(choices("?"), 0)});
+            stage.tell(Update::Projections(0, 1, list));
+            stage.click("answer-text");
+            stage.write("typed");
+            match way {
+                "away" => enter(&mut stage, "other"),
+                "offline" => reconnect(&mut stage),
+                _ => (),
+            }
+            let list = json!({"asOf":32,"userQuestions":listed(questions.clone(), answered)});
+            let update = if way == "at once" {
+                Update::Projections(0, 32, list)
+            } else {
+                let epoch = stage.act(|app, w, cx| {
+                    app.select("test".into(), w, cx);
+                    app.epoch
+                });
+                Update::Snapshot(epoch, Default::default(), list)
+            };
+            stage.tell(update);
+            let text = questions[0]["question"].as_str().unwrap();
+            assert_eq!(asked(&mut stage).unwrap().0, text);
+            answers(&jobs);
+            stage.click("submit-answer");
+            let sent = answers(&jobs).remove(0)["answer"]["answers"][0].clone();
+            let (answer, left) = match i {
+                0 => (json!({"id":"q","selected":[],"custom":"typed"}), ""),
+                _ => (json!({"id":"q","selected":["yes"]}), TYPED),
+            };
+            assert_eq!(
+                (sent, &*composed(&mut stage).0),
+                (answer, left),
+                "{i} {way}"
+            );
+        }
+    }
+}
+/// A question that is still open has the same number in each connection. With
+/// another one, the call asks once more, and the first question is over.
+#[test]
+fn a_draft_is_not_given_to_the_next_request_of_a_call() {
+    for (number, typed, kept) in [("first", "typed", ""), ("second", "", TYPED)] {
+        for offline in [true, false] {
+            let (mut stage, _jobs) = Stage::alone();
+            let open = json!({"active":[{"callId":"c","state":"open","questions":choices("?")}]});
+            let open = json!({"userQuestions":open});
+            stage.tell(Update::Projections(0, 1, open));
+            stage.tell(placed(question("first", "c", "?"), 1));
+            stage.click("answer-text");
+            stage.write("typed");
+            if offline {
+                reconnect(&mut stage);
+            } else {
+                let end = json!({"type":"cancel","eventId":"first"});
+                stage.tell(Update::Interaction(end));
+            }
+            stage.tell(placed(question(number, "c", "?"), 5));
+            let text = stage.act(|app, _, _| {
+                let all: Vec<_> = app.desk.asks.iter().map(|ask| ask.draft()).collect();
+                assert_eq!(all.len(), 1);
+                all[0].custom.clone()
+            });
+            assert_eq!((&*text, &*composed(&mut stage).0), (typed, kept));
+        }
+    }
+}
+/// Two texts can be kept for one call. The first was sent, and nothing told yet
+/// whether it counts. The card of the second question gets its own one.
+#[test]
+fn the_last_draft_of_a_call_returns() {
+    let (mut stage, _jobs) = Stage::alone();
+    for (event, text) in [("first", "sent"), ("second", "typed")] {
+        stage.tell(question(event, "c", "?"));
+        stage.click("answer-text");
+        stage.write(text);
+        if event == "first" {
+            stage.click("submit-answer");
+            stage.tell(taken(event));
+        }
+    }
+    reconnect(&mut stage);
+    let epoch = stage.act(|app, _, _| app.epoch);
+    let list = json!({"userQuestions":listed(choices("?"), 0)});
+    stage.tell(Update::Projections(epoch, 1, list));
+    let drafts = stage.act(|app, _, _| {
+        let asks = app.desk.asks.iter();
+        asks.map(|ask| ask.draft().custom.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(drafts, ["typed"]);
+}
+/// A list can be older than a question. What it says is about an earlier one
+/// with that id, which the session went on without.
+#[test]
+fn an_older_list_does_not_end_a_question() {
+    let (mut stage, _jobs) = Stage::alone();
+    let list = json!({"userQuestions":listed(choices("?"), 0)});
+    stage.tell(Update::Projections(0, 2, list.clone()));
+    stage.tell(placed(question("e", "c", "?"), 5));
+    stage.click("answer-text");
+    stage.write("typed");
+    stage.tell(Update::Projections(0, 4, list));
+    let waits = |stage: &mut Stage| {
+        stage.act(|app, _, _| {
+            let asks = app.desk.asks.iter();
+            asks.map(|ask| (ask.event.is_some(), ask.draft().custom.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let (first, second) = ((false, String::new()), (true, "typed".to_owned()));
+    assert_eq!(waits(&mut stage), [first, second.clone()]);
+    let open = json!({"active":[{"callId":"c","state":"open","questions":choices("?")}]});
+    stage.tell(Update::Projections(0, 5, json!({"userQuestions":open})));
+    assert_eq!(waits(&mut stage), [second]);
+}
+/// The plugin of a question can be gone, which leaves no answer. When the same
+/// is asked once more, the session waits again, and the old card is over.
+#[test]
+fn a_question_that_is_asked_again_takes_the_place_of_the_old_card() {
+    let (mut stage, _jobs) = Stage::alone();
+    let list = json!({"userQuestions":listed(choices("?"), 0)});
+    stage.tell(Update::Projections(0, 1, list));
+    stage.click("answer-text");
+    stage.write("typed");
+    let open = json!({"active":[{"callId":"c","state":"open","questions":choices("?")}]});
+    stage.tell(Update::Projections(0, 2, json!({"userQuestions":open})));
+    assert_eq!(asked(&mut stage), None);
+    assert_eq!(composed(&mut stage).0, TYPED);
+}
+/// The session went on, and somebody has answered the call in between. Nobody
+/// knows whether that was this question, or which one is listed now.
+#[test]
+fn text_for_a_question_that_nobody_lists_is_kept() {
+    for (answered, order) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (mut stage, _jobs) = Stage::alone();
+        let open = json!({"active":[{"callId":"c","state":"open","questions":choices("?")}]});
+        stage.tell(Update::Projections(0, 1, json!({"userQuestions":open})));
+        stage.tell(placed(question("e", "c", "?"), 1));
+        stage.click("answer-text");
+        stage.write("typed");
+        let list = json!({"userQuestions":listed(choices("?"), answered)});
+        let mut news = [
+            Update::Projections(0, 2, list),
+            Update::Interaction(json!({"type":"cancel","eventId":"e"})),
+        ];
+        news.rotate_left(order);
+        news.into_iter().for_each(|news| stage.tell(news));
+        let (count, typed) = stage.act(|app, _, _| {
+            let ask = &app.desk.asks[0];
+            (app.desk.asks.len(), ask.draft().custom.clone())
+        });
+        let kept = composed(&mut stage).0;
+        let expected = if answered == 0 {
+            ("typed", "")
+        } else {
+            ("", TYPED)
+        };
+        assert_eq!((count, (&*typed, &*kept)), (1, expected), "{order}");
+    }
+}
+/// The answer to the earlier one can still be on its way. Its reply is not
+/// about the next one.
+#[test]
+fn a_reply_is_not_given_to_the_next_question_of_a_call() {
+    for (taken, text, answered, again) in [
+        (true, "!", 0, false),
+        (false, "!", 0, false),
+        (true, "?", 1, false),
+        (false, "?", 1, false),
+        (true, "?", 0, true),
+        (false, "?", 0, true),
+    ] {
+        let (mut stage, jobs) = Stage::alone();
+        let list = json!({"userQuestions":listed(choices("?"), 0)});
+        stage.tell(Update::Projections(0, 1, list));
+        stage.click("answer-text");
+        stage.write("typed");
+        stage.click("submit-answer");
+        let id = jobs.try_iter().find_map(|job| match job {
+            Job::Long(id, "userQuestions/answer", ..) => Some(id),
+            _ => None,
+        });
+        // Another question can change the list as well. In between, the call
+        // waits for an answer again.
+        for (seq, text, answered) in [(2, "?", 0), (3, "?", 0), (4, text, answered)] {
+            let mut list = json!({"userQuestions":listed(choices(text), answered)});
+            if again && seq == 3 {
+                list["userQuestions"]["active"][0]["state"] = json!("open");
+            }
+            stage.tell(Update::Projections(0, seq, list));
+            assert_eq!(asked(&mut stage), Some(("?".into(), true)));
+        }
+        let reply = Ok(json!(taken));
+        stage.tell(Update::Long(id.unwrap(), "userQuestions/answer", reply));
+        assert_eq!(asked(&mut stage), Some((text.into(), false)));
+        assert_eq!(composed(&mut stage).0, if taken { "" } else { TYPED });
+    }
 }
 
 /// A question that no tool call asked. A list does not have it.
