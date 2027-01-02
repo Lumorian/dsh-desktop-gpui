@@ -47,7 +47,16 @@ fn live_harness() {
         let a = Api::login(&url, "none").unwrap();
         let (events, read) = async_channel::bounded(128);
         let interactive = api.clone();
-        thread::spawn(move || interactive.listen(0, "", PAGE, &mut Cancel::default(), &events));
+        thread::spawn(move || {
+            interactive.listen(
+                0,
+                "",
+                PAGE,
+                &mut Cancel::default(),
+                &events,
+                &Opened::default(),
+            )
+        });
         let mut ready = false;
         let mut baseline = false;
         while !ready || !baseline {
@@ -82,7 +91,7 @@ fn live_harness() {
             }
         });
         let switch = cancel.clone();
-        thread::spawn(move || a.listen(1, &sid, PAGE, &mut cancel, &tx));
+        thread::spawn(move || a.listen(1, &sid, PAGE, &mut cancel, &tx, &Opened::default()));
         let mut streamed = false;
         let mut committed = false;
         while let Ok(msg) = rx.recv_blocking() {
@@ -459,7 +468,9 @@ fn live_harness_workspace_resubscribe() {
         origin,
         cookie: "local=test".into(),
     };
-    let peer = thread::spawn(move || api.listen(0, "", PAGE, &mut Cancel::default(), &tx));
+    let peer = thread::spawn(move || {
+        api.listen(0, "", PAGE, &mut Cancel::default(), &tx, &Opened::default())
+    });
     let (socket, _) = listener.accept().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))

@@ -34,14 +34,6 @@ pub struct Request {
     lines: chat::Laid<sheet::Sheet>,
 }
 
-/// A request for approval. Before it comes here, the Harness writes the same
-/// question into the history.
-struct Claim {
-    event: String,
-    call: String,
-    question: Option<String>,
-}
-
 /// Which call a request is for.
 enum Asking {
     Call(Arc<Call>),
@@ -66,8 +58,6 @@ pub struct Desk {
     pub request: Option<Request>,
     /// The approval whose call is not known, and whether it took too long.
     unread: Option<(String, bool, Task<()>)>,
-    /// The requests of the open session, also those that have ended.
-    claims: Vec<Claim>,
     /// Questions that this client answered, until the history has the answer.
     answered: Vec<Ask>,
     /// Calls of the open session whose question is not settled.
@@ -84,7 +74,6 @@ impl Desk {
     /// Another session is opened. Its history has to be read first.
     pub fn leave(&mut self) {
         self.unread = None;
-        self.claims.clear();
         self.listed.clear();
     }
 }
@@ -1186,51 +1175,10 @@ impl Desktop {
                     .child(dark("allow-consent", "允许", !busy).when(!busy, |x| x.on_click(allow))),
             )
     }
-    /// Find the question of each request in the history. They come over two
-    /// connections, and the id of a call can come again. So only this tells
-    /// that the history has all that came before the request. A question is
-    /// only good for one request, also when that has ended by now.
-    pub fn claim_questions(&mut self) {
-        let claims = &mut self.desk.claims;
-        for item in &self.approvals.items {
-            let event = s(&item["eventId"]);
-            let known = claims.iter().any(|claim| claim.event == event);
-            if !known && item["agentId"] == self.session {
-                claims.push(Claim {
-                    event: event.into(),
-                    call: s(&item["request"]["callId"]).into(),
-                    question: None,
-                });
-            }
-        }
-        for at in 0..claims.len() {
-            let claim = &claims[at];
-            if claim.question.is_none() {
-                let free = |id: &&String| {
-                    claims
-                        .iter()
-                        .all(|claim| claim.question.as_ref() != Some(*id))
-                };
-                let mut open = self.timeline.calls.open_questions(&claim.call);
-                let question = open.find(free).cloned();
-                drop(open);
-                claims[at].question = question;
-            }
-        }
-    }
-    /// The history was read. If it has a decision about the same call, that can
-    /// be the one about a request that has ended by now. Such a request does
-    /// not take the next question.
-    pub fn questions_read(&mut self) {
-        self.claim_questions();
-        let (waiting, calls) = (&self.approvals.items, &self.timeline.calls);
-        self.desk.claims.retain(|claim| {
-            let call = calls.get(&claim.call);
-            claim.question.is_some()
-                || call.is_none_or(|call| call.decision.is_empty())
-                || waiting.iter().any(|item| item["eventId"] == *claim.event)
-        });
-    }
+    /// Requests and the history come over two connections, and the id of a call
+    /// can come again. Once the history is read up to where the request was
+    /// made, it has all earlier decisions. Then the one question about this
+    /// call that is still open is that of the request.
     fn asking(&self, pending: &Value) -> Asking {
         let request = &pending["request"];
         let id = s(&request["callId"]);
@@ -1238,15 +1186,20 @@ impl Desktop {
         if id.is_empty() {
             return Asking::Unnamed;
         }
-        let calls = &self.timeline.calls;
-        let mut claims = self.desk.claims.iter();
-        let claim = claims.find(|claim| claim.event == s(&pending["eventId"]));
-        match claim.and_then(|claim| claim.question.as_ref()) {
-            None => return Asking::Unread,
-            Some(question) if !calls.is_open(question) => return Asking::Over,
-            Some(_) => (),
+        let position = pending["position"].as_u64();
+        if position.is_none() || self.timeline.last < position {
+            return Asking::Unread;
         }
-        match calls.get(id) {
+        let call = self.timeline.calls.get(id);
+        let decided = |call: &Arc<Call>| !matches!(call.decision.as_str(), "" | "asked");
+        match self.timeline.calls.open_questions(id) {
+            0 if call.is_some_and(decided) => return Asking::Over,
+            // It can be on an older page.
+            0 => return Asking::Unread,
+            1 => (),
+            _ => return Asking::Other,
+        }
+        match call {
             // An earlier call with this id has ended, is one of another tool, or
             // still runs next to the one that asks.
             Some(call) if call.known => {
@@ -1503,21 +1456,21 @@ mod tests {
     use crate::{
         calls::{Call, Status},
         harness::{Job, Update},
-        screens::{Stage, record},
+        screens::{Stage, placed, record},
     };
     use serde_json::{Value, json};
     use std::sync::{Arc, mpsc::Receiver};
 
     /// What the Harness writes down before it asks for an approval.
     fn asked(seq: u64, tool: &str) -> Update {
-        let data = json!({"id":seq.to_string(),"callId":"c","toolName":tool,"reason":"?"});
+        let data = json!({"id":"q","callId":"c","toolName":tool,"reason":"?"});
         record(seq, "approval/asked", data)
     }
-    fn approval(event: &str) -> Update {
-        Update::Interaction(
-            json!({"type":"waterfall","event":"approval/request","eventId":event,
-            "agentId":"test","request":{"callId":"c","toolName":"write"}}),
-        )
+    /// The request for the record 900_002.
+    fn approval(event: &str, tool: &str) -> Update {
+        let request = json!({"type":"waterfall","event":"approval/request","eventId":event,
+            "agentId":"test","request":{"callId":"c","toolName":tool}});
+        placed(Update::Interaction(request), 900_002)
     }
     /// What was decided since the last call.
     fn sent(jobs: &Receiver<Job>) -> Vec<Value> {
@@ -1534,7 +1487,7 @@ mod tests {
         let args = json!({"file_path":"a","content":"x".repeat(9000)});
         stage.call("write", args, None);
         stage.tell(asked(900_002, "write"));
-        stage.tell(approval("a"));
+        stage.tell(approval("a", "write"));
         let drawn = |stage: &mut Stage| {
             assert!(stage.shows("full-request"));
             stage.act(|app, _, _| app.desk.request.clone().unwrap().lines.get().cloned())
@@ -1555,7 +1508,7 @@ mod tests {
                 None,
             );
             stage.tell(asked(900_002, "write"));
-            stage.hear(approval("a"));
+            stage.hear(approval("a", "write"));
             assert!(stage.shows("laying-out"));
             (stage, jobs)
         };
@@ -1597,7 +1550,7 @@ mod tests {
         };
         // This one names the call, and not what it does.
         stage.tell(asked(900_000, "write"));
-        stage.tell(approval("a"));
+        stage.tell(approval("a", "write"));
         let blocked = |stage: &mut Stage, hint: &str| {
             for name in ["laying-out", "unread-call", "request-web"] {
                 let late = name != "laying-out";
@@ -1647,14 +1600,14 @@ mod tests {
             assert_eq!(sent(&jobs), ["allowed-once"], "case {case}");
             stage.act(|app, _, _| app.approvals.items.clear());
             again(&mut stage);
-            stage.tell(approval(&format!("after {case}")));
+            stage.tell(approval(&format!("after {case}"), "write"));
         }
         // It can be refused at any time.
         wait(&mut stage);
         stage.click("deny");
         assert_eq!(sent(&jobs), ["rejected"]);
         stage.act(|app, _, _| app.approvals.items.clear());
-        stage.tell(approval("d"));
+        stage.tell(approval("d", "write"));
         wait(&mut stage);
         blocked(&mut stage, "unread-call");
         stage.key("escape");
@@ -1741,10 +1694,7 @@ mod tests {
             let (mut stage, jobs) = Stage::alone();
             stage.tell(update);
             stage.tell(asked(900_002, "refresh"));
-            stage.tell(Update::Interaction(
-                json!({"type":"waterfall","event":"approval/request","eventId":"a",
-                "agentId":"test","request":{"callId":"c","toolName":"refresh"}}),
-            ));
+            stage.tell(approval("a", "refresh"));
             assert!(stage.shows("text refresh · 没有参数"));
             assert!(!stage.shows("laying-out") && !stage.shows("approval-lines"));
             stage.click("allow");

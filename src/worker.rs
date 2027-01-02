@@ -100,11 +100,17 @@ impl Refreshes {
     }
 }
 
-fn subscription(api: &Api, url: &str, epoch: u64, id: String, tx: &Sender<Update>) -> Cancel {
+fn subscription(
+    api: &Api,
+    url: &str,
+    (epoch, id): (u64, String),
+    tx: &Sender<Update>,
+    opened: &Arc<Opened>,
+) -> Cancel {
     let mut cancel = Cancel::default();
     let stop = cancel.clone();
     let api = api.clone();
-    let tx = tx.clone();
+    let (tx, opened) = (tx.clone(), opened.clone());
     let url = url.to_owned();
     thread::spawn(move || {
         let mut budget = PAGE;
@@ -120,7 +126,7 @@ fn subscription(api: &Api, url: &str, epoch: u64, id: String, tx: &Sender<Update
                 } else {
                     Api::login(&url, "none")?
                 };
-                match peer.listen(epoch, &id, budget, &mut cancel, &tx) {
+                match peer.listen(epoch, &id, budget, &mut cancel, &tx, &opened) {
                     Err(e)
                         if epoch != 0
                             && matches!(
@@ -179,7 +185,8 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         if tx.send_blocking(Update::Ready(url.clone())).is_err() {
             return;
         }
-        let events = subscription(&api, &url, 0, String::new(), &tx);
+        let opened = Arc::new(Opened::default());
+        let events = subscription(&api, &url, (0, String::new()), &tx, &opened);
         let mut follow = Cancel::default();
         let mut watches: HashMap<String, Cancel> = HashMap::new();
         let active = Arc::new(AtomicBool::new(true));
@@ -230,8 +237,9 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                     match job {
                         Job::Follow(epoch, id) => {
                             follow.stop();
+                            opened.lock().unwrap().clone_from(&id);
                             if !id.is_empty() {
-                                follow = subscription(&api, &url, epoch, id, &tx);
+                                follow = subscription(&api, &url, (epoch, id), &tx, &opened);
                             }
                         }
                         Job::Watch(key, method, args) => {

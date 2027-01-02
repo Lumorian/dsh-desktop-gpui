@@ -1,6 +1,6 @@
 //! Client-side identities survive lost HTTP responses and session switches.
 use crate::pictures::Version;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -38,6 +38,8 @@ impl Outbox {
     }
 }
 
+/// Requests for approval. `position` is the record up to which the history
+/// has to be read before it tells what a request is about.
 #[derive(Default)]
 pub struct Approvals {
     pub items: Vec<Value>,
@@ -52,6 +54,19 @@ impl Approvals {
         {
             self.items.push(v);
         }
+    }
+    /// A session was opened, and the end of its history is there. That has
+    /// all that came before the session was opened.
+    pub fn opened(&mut self, session: &str) {
+        for item in &mut self.items {
+            if item["agentId"] == session && item["position"].is_null() {
+                item["position"] = json!(0);
+            }
+        }
+    }
+    /// Whether a request waits for this record.
+    pub fn await_record(&self, seq: u64) -> bool {
+        self.items.iter().any(|item| item["position"] == seq)
     }
     pub fn sending(&self, id: &str) -> bool {
         self.sending.contains(id)
@@ -95,7 +110,6 @@ pub fn refresh_for(event: &str) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[test]
     fn retry_survives_switch_and_new_intent_gets_new_id() {
         let mut o = Outbox::default();

@@ -370,13 +370,9 @@ impl Calls {
             self.decide(&question);
         }
     }
-    /// The questions about this call that are not decided.
-    pub fn open_questions(&self, call: &str) -> impl Iterator<Item = &String> {
-        let open = self.asked.iter().filter(move |(_, id)| ***id == *call);
-        open.map(|(question, _)| question)
-    }
-    pub fn is_open(&self, question: &str) -> bool {
-        self.asked.contains_key(question)
+    /// How many questions about this call are not decided.
+    pub fn open_questions(&self, call: &str) -> usize {
+        self.asked.values().filter(|id| ***id == *call).count()
     }
     fn decide(&mut self, question: &str) -> Option<Arc<str>> {
         let id = self.asked.get(question)?.clone();

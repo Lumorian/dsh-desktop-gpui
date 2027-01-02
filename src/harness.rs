@@ -417,6 +417,14 @@ impl Api {
         ws.get_mut().set_read_timeout(None)?;
         Ok(Some(ws))
     }
+    /// The last record of a running session. The Harness writes down that it
+    /// asks for something before it asks, so the history has it up to there.
+    /// Without a reply, nobody knows when that is read.
+    fn position(&self, id: &str) -> u64 {
+        let state = self.rpc("session/state", json!({"request":{"sessionId":id}}));
+        let cursor = state.ok().and_then(|state| state["cursor"].as_u64());
+        cursor.unwrap_or(u64::MAX)
+    }
     /// Forward one subscription until it ends or the caller cancels it.
     fn watch(
         &self,
@@ -475,6 +483,7 @@ impl Api {
         budget: usize,
         cancel: &mut Cancel,
         tx: &Sender<Update>,
+        opened: &Opened,
     ) -> Result<()> {
         let Some(mut ws) = self.socket(byte_limit(budget), cancel)? else {
             return Ok(());
@@ -543,7 +552,21 @@ impl Api {
             }
             let mut v = packet["value"].take();
             let update = match s(&packet["streamId"]) {
-                "events" => Update::Interaction(v),
+                "events" => {
+                    let open = opened.lock().unwrap();
+                    if v["type"] != "waterfall" || v["agentId"] != *open {
+                        // Still locked, so this is there before the history of
+                        // a session that is opened now.
+                        if tx.send_blocking(Update::Interaction(v)).is_err() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    let id = open.clone();
+                    drop(open);
+                    v["position"] = json!(self.position(&id));
+                    Update::Interaction(v)
+                }
                 stream if epoch == 0 && stream == workspace_stream => Update::Workspace(v),
                 "state" => Update::State(epoch, v),
                 "projections" => {
@@ -670,6 +693,11 @@ fn smaller(messages: usize) -> Result<usize> {
     }
     Ok((messages / 4).max(1))
 }
+
+/// The session whose history is read. Requests come over another connection.
+/// One for this session says up to where it has to be read. One that came
+/// before the session was opened needs nothing, its history has all of it.
+pub(crate) type Opened = Mutex<String>;
 
 pub fn address(id: &str) -> Value {
     json!({"kind":"session","sessionId":id})
@@ -1028,6 +1056,17 @@ mod tests {
             cookie: "test".into(),
         }
     }
+    /// The next thing that comes. A test fails when nothing does.
+    fn soon<T>(mut next: impl FnMut() -> Option<T>) -> T {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(next) = next() {
+                return next;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "nothing came");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn head(length: usize) -> String {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
     }
@@ -1069,7 +1108,7 @@ mod tests {
         let (tx, updates) = async_channel::bounded(8);
         let client = thread::spawn(move || {
             let mut cancel = Cancel::default();
-            api.listen(1, "session", PAGE, &mut cancel, &tx)
+            api.listen(1, "session", PAGE, &mut cancel, &tx, &Opened::default())
         });
         let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
         let mut order = Vec::new();
@@ -1099,6 +1138,69 @@ mod tests {
         assert_eq!((&model["asOf"], &model["plan"]), (&json!(19), &Value::Null));
         let at = |name: &str| order.iter().position(|open| open == name).unwrap();
         assert!(at("session/observeProjections") < at("session/follow"));
+    }
+    /// The history comes over another connection. A request for the open session
+    /// says up to where it has to be read. Any other one is there before the
+    /// history of its session is asked for.
+    #[test]
+    fn a_request_says_how_far_the_history_was() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api {
+            client: Client::builder().no_proxy().build().unwrap(),
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            cookie: "test".into(),
+        };
+        let opened = Arc::new(Opened::new("open".into()));
+        let (tx, updates) = async_channel::bounded(1);
+        thread::spawn({
+            let opened = opened.clone();
+            move || api.listen(0, "", PAGE, &mut Cancel::default(), &tx, &opened)
+        });
+        listener.set_nonblocking(true).unwrap();
+        let connection = || {
+            let (stream, _) = soon(|| listener.accept().ok());
+            stream.set_nonblocking(false).unwrap();
+            stream
+        };
+        let mut ws = tungstenite::accept(connection()).unwrap();
+        let mut ask = |agent: &str| {
+            let event = json!({"type":"waterfall","event":"approval/request","agentId":agent});
+            let item = json!({"type":"item","streamId":"events","value":event});
+            ws.send(Message::text(item.to_string())).unwrap();
+        };
+        let next = || match soon(|| updates.try_recv().ok()) {
+            Update::Interaction(v) => v["position"].clone(),
+            _ => panic!("something else came"),
+        };
+        ask("other");
+        assert_eq!(next(), Value::Null);
+        for (result, position) in [
+            (json!({"ok":true,"value":{"cursor":41}}), 41),
+            (json!({"ok":false,"error":{"message":"gone"}}), u64::MAX),
+        ] {
+            ask("open");
+            let mut state = connection();
+            let (path, body) = request(&state);
+            assert_eq!(path, "/api/session/state");
+            assert_eq!(body["payload"]["args"]["request"]["sessionId"], "open");
+            // Another session can be opened meanwhile.
+            drop(opened.try_lock().unwrap());
+            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
+            let reply = reply.to_string();
+            let reply = head(reply.len()) + &reply;
+            state.write_all(reply.as_bytes()).unwrap();
+            assert_eq!(next(), position);
+        }
+        // There is no room for the second one.
+        ask("other");
+        ask("other");
+        let mut locked = 0;
+        soon(|| {
+            let free = opened.try_lock().is_ok();
+            locked = if free { 0 } else { locked + 1 };
+            (locked == 20).then_some(())
+        });
+        assert_eq!([next(), next()], [Value::Null, Value::Null]);
     }
     /// A terminal gets its size as soon as it is attached, and the Harness
     /// ends one that gets more than its settings allow.

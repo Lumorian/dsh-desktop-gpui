@@ -359,6 +359,15 @@ pub fn record(seq: u64, kind: &str, data: serde_json::Value) -> Update {
     let batch = crate::timeline::Batch::read(&event);
     Update::Event(0, seq, kind.into(), batch, serde_json::Value::Null)
 }
+/// The same request, for a session that is open. It says up to where the
+/// history has to be read.
+pub fn placed(request: Update, position: u64) -> Update {
+    let Update::Interaction(mut v) = request else {
+        unreachable!()
+    };
+    v["position"] = serde_json::json!(position);
+    Update::Interaction(v)
+}
 /// A call that `c` makes, which changes `c` as well.
 pub fn nested() -> Update {
     let child = serde_json::json!({"parentCallId":"c","subCallId":"d","name":"read","content":[]});

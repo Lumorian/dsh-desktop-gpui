@@ -7,7 +7,7 @@ use crate::{
     drafts::Draft,
     harness::{Job, Update},
     pictures::Attached,
-    screens::{Stage, record, result},
+    screens::{Stage, placed, record, result},
     timeline::{Batch, Timeline},
     trace::Entry,
 };
@@ -86,13 +86,18 @@ fn request(event: &str, call: &str, tool: &str) -> Update {
         "agentId":"test","request":{"callId":call,"toolName":tool}}),
     )
 }
+/// The number of the last record that was read.
+fn last(stage: &mut Stage) -> u64 {
+    stage.act(|app, _, _| app.timeline.last.unwrap())
+}
 /// A tool call, and the approval that it waits for.
 fn guarded(stage: &mut Stage, event: &str, name: &str, args: Value) {
     let id = format!("call-{event}");
     let call = json!({"turn":90,"step":1,"callId":id,"name":name,"arguments":args.to_string()});
     next(stage, ("tool/call", call));
     next(stage, asks(event, &id, name));
-    stage.tell(request(event, &id, name));
+    let position = last(stage);
+    stage.tell(placed(request(event, &id, name), position));
 }
 
 /// A reason is not what runs. When the request does not say which call it is
@@ -151,8 +156,8 @@ fn decided_on(id: &str) -> (&'static str, Value) {
 /// request shows the call that asks, or none.
 #[test]
 fn a_request_shows_no_other_call() {
-    let (first, asks) = (runs("bash", "ls"), asks("q", "c", "bash"));
-    let second = runs("bash", "rm -r build");
+    let (first, other) = (runs("bash", "ls"), asks("p", "c", "bash"));
+    let (second, asks) = (runs("bash", "rm -r build"), asks("q", "c", "bash"));
     let named = [&first, &second].map(|(_, call)| {
         json!({"type":"tool-call","id":"c","name":"bash","arguments":call["arguments"]})
     });
@@ -165,6 +170,8 @@ fn a_request_shows_no_other_call() {
         (vec![first.clone(), asks.clone()], true),
         (vec![runs("read", "ls"), asks.clone()], false),
         (vec![first.clone(), ends(), asks.clone()], false),
+        // One of these is about another call, and nothing says which.
+        (vec![first.clone(), other, asks.clone()], false),
         // Both can also run at once. Until the second one starts, it is the
         // first that asks. Read twice, it is still one call.
         (vec![both.clone(), first.clone(), asks.clone()], true),
@@ -179,7 +186,8 @@ fn a_request_shows_no_other_call() {
         for data in records {
             next(&mut stage, data);
         }
-        stage.tell(request("a", "c", "bash"));
+        let position = last(&mut stage);
+        stage.tell(placed(request("a", "c", "bash"), position));
         assert_eq!(stage.shows("approval-lines"), fits);
         assert_eq!(stage.shows("unread-call"), !fits);
         assert_eq!(stage.shows("request-web"), !fits);
@@ -232,23 +240,27 @@ fn a_request_shows_no_other_call() {
 }
 
 /// Requests and the history come over different connections. While the history
-/// is behind, an earlier call with the same id seems to run. Only the record
-/// of the request itself shows that all before it was read.
+/// is behind, an earlier call with the same id seems to run, and even to wait
+/// for an approval.
 #[test]
-fn a_request_waits_for_its_own_record() {
+fn a_request_waits_for_the_history() {
     let over = || Update::Interaction(json!({"type":"cancel","eventId":"first"}));
     for way in [
         "not asked",
         "another call",
+        "by a rule",
         "elsewhere",
         "elsewhere at once",
         "here",
     ] {
         let (mut stage, jobs) = Stage::alone();
         next(&mut stage, runs("bash", "echo old"));
-        let (record, first) = (asks("q1", "c", "bash"), request("first", "c", "bash"));
+        let record = asks("q1", "c", "bash");
+        let first = placed(request("first", "c", "bash"), 900_002);
         match way {
             "another call" => next(&mut stage, asks("q1", "b", "bash")),
+            // Nobody was asked about that one.
+            "by a rule" => next(&mut stage, record),
             "elsewhere" => {
                 next(&mut stage, record);
                 stage.tell(first);
@@ -269,7 +281,9 @@ fn a_request_waits_for_its_own_record() {
             _ => (),
         }
         requests(&jobs);
-        stage.tell(request("second", "c", "bash"));
+        let missing = 4;
+        let position = last(&mut stage) + missing;
+        stage.tell(placed(request("second", "c", "bash"), position));
         let blocked = |stage: &mut Stage, hint: &str| {
             assert!(stage.shows(hint), "{way}");
             assert!(!stage.shows("approval-lines"), "{way}");
@@ -289,20 +303,65 @@ fn a_request_waits_for_its_own_record() {
     }
 }
 
-/// The record can come last. A call inside of one that is on an older page has
-/// no row of its own that would change with it.
+/// The Harness can decide without asking anybody, and writes that down as
+/// well. The next request of the same call can come before any of it is read.
 #[test]
-fn a_request_is_drawn_when_its_record_comes() {
-    let (mut stage, _jobs) = Stage::alone();
-    stage.tell(request("a", "d", "read"));
+fn a_decision_without_a_request_is_not_about_the_next_one() {
+    let refused = json!({"id":"q1","outcome":"rejected"});
+    let records = [
+        runs("bash", "ls"),
+        asks("q1", "c", "bash"),
+        ("approval/decided", refused),
+        asks("q2", "c", "bash"),
+    ];
+    for (read, key) in (0..=4).flat_map(|read| [(read, false), (read, true)]) {
+        let (mut stage, jobs) = Stage::alone();
+        let (known, rest) = records.split_at(read);
+        for record in known {
+            next(&mut stage, record.clone());
+        }
+        stage.tell(placed(request("second", "c", "bash"), 900_004));
+        let allow = |stage: &mut Stage| {
+            if key {
+                stage.click("approval");
+                stage.key("enter");
+            } else {
+                stage.click("allow");
+            }
+            answers(&jobs)
+        };
+        for record in rest {
+            assert!(allow(&mut stage).is_empty(), "{read} {key}");
+            next(&mut stage, record.clone());
+        }
+        let sent = allow(&mut stage);
+        assert_eq!(sent.len(), 1, "{read} {key}");
+        assert_eq!(sent[0]["eventId"], "second");
+    }
+}
+
+/// The last record that a request waits for does not have to draw anything. A
+/// call inside of one that is on an older page has no row of its own.
+#[test]
+fn a_request_is_drawn_when_the_history_is_read() {
     let args = json!({"file_path":"a.rs"});
     let call = json!({"turn":90,"step":1,"parentCallId":"older","subCallId":"d",
         "name":"read","arguments":args});
-    next(&mut stage, ("tool/ptc-dispatch-start", call));
-    assert!(stage.act(|app, _, _| app.desk.request.is_none()));
-    let (kind, data) = asks("q", "d", "read");
-    stage.hear(record(900_002, kind, data));
-    assert!(stage.act(|app, _, _| app.desk.request.is_some()));
+    let records = [
+        ("tool/ptc-dispatch-start", call),
+        asks("q", "d", "read"),
+        ("step/start", json!({"turn":90,"step":1})),
+    ];
+    for count in [2, 3] {
+        let (mut stage, _jobs) = Stage::alone();
+        let position = 900_000 + count;
+        stage.tell(placed(request("a", "d", "read"), position));
+        for (seq, (kind, data)) in (900_001..=position).zip(records.clone()) {
+            assert!(stage.act(|app, _, _| app.desk.request.is_none()));
+            stage.hear(record(seq, kind, data));
+        }
+        assert!(stage.act(|app, _, _| app.desk.request.is_some()), "{count}");
+    }
 }
 
 /// A request comes, and its session is opened right before or after that.
@@ -319,30 +378,104 @@ fn requested(event: &str, opened: bool) -> (Stage, Receiver<Job>, u64) {
     let epoch = stage.act(|app, _, _| app.epoch);
     (stage, jobs, epoch)
 }
+/// For an open session, the request also says up to where its history has to
+/// be read.
+fn read_to(stage: &mut Stage, position: u64) {
+    stage.act(|app, _, _| app.approvals.items[0]["position"] = json!(position));
+}
 /// Records that are read at once.
 fn page(records: &[(&str, Value)]) -> Timeline {
+    page_from(900_001, records)
+}
+fn page_from(first: u64, records: &[(&str, Value)]) -> Timeline {
     let record = |(seq, (kind, data)): (u64, &(&str, Value))| json!({"event":{"seq":seq,"time":seq,"type":kind,"data":data}});
-    let records: Vec<_> = (900_001..).zip(records).map(record).collect();
+    let records: Vec<_> = (first..).zip(records).map(record).collect();
     Timeline::snapshot(&json!({"records":records}))
 }
 
-/// What a request is for can also be on an older page.
+/// What a request is for can also be on an older page, or not be read yet.
 #[test]
 fn a_request_can_come_before_the_history() {
+    let records = [runs("bash", "ls"), asks("q", "c", "bash")];
+    let snapshot = |stage: &mut Stage, epoch, read: &[_]| {
+        stage.tell(Update::Snapshot(epoch, page(read), json!({"asOf":0})));
+    };
+    // This one only names the call.
+    let inner = json!({"parentCallId":"c","subCallId":"d","name":"read","arguments":{}});
+    let inner = [("tool/ptc-dispatch-start", inner)];
     for (opened, older) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut stage, jobs, epoch) = requested("a", opened);
-        let records = [runs("bash", "ls"), asks("q", "c", "bash")];
-        let read = if older { &[] } else { &records[..] };
-        stage.tell(Update::Snapshot(epoch, page(read), json!({"asOf":0})));
+        if opened {
+            read_to(&mut stage, 900_002);
+        }
         if older {
+            let newest = page_from(900_003, &inner);
+            stage.tell(Update::Snapshot(epoch, newest, json!({"asOf":0})));
+            assert!(stage.shows("laying-out") && !stage.shows("unread-call"));
             assert!(!stage.shows("approval-lines"));
             stage.tell(Update::Older(epoch, Ok(page(&records))));
+        } else {
+            snapshot(&mut stage, epoch, &records);
         }
         requests(&jobs);
         assert!(stage.shows("approval-lines"), "{opened} {older}");
         stage.click("allow");
         assert_eq!(requests(&jobs).len(), 1, "{opened} {older}");
     }
+    // A question alone does not tell what is called, and a call alone does not
+    // tell that it is the one.
+    for read in [&records[..1], &records[1..]] {
+        let (mut stage, jobs, epoch) = requested("a", false);
+        snapshot(&mut stage, epoch, read);
+        requests(&jobs);
+        assert!(!stage.shows("approval-lines"));
+        stage.click("allow");
+        assert_eq!(requests(&jobs), []);
+    }
+    // The request was made while the history was on its way. That ends in front
+    // of the request, or even of the decision about an earlier one.
+    let second = [decided_on("q"), asks("q2", "c", "bash")];
+    let records = [records, second].concat();
+    for read in 1..=3 {
+        let (mut stage, jobs, epoch) = requested("a", true);
+        read_to(&mut stage, 900_004);
+        snapshot(&mut stage, epoch, &records[..read]);
+        requests(&jobs);
+        for record in &records[read..] {
+            stage.click("allow");
+            assert_eq!(requests(&jobs), [], "{read}");
+            next(&mut stage, record.clone());
+        }
+        stage.click("allow");
+        assert_eq!(requests(&jobs).len(), 1, "{read}");
+    }
+}
+/// Where the history was is only known for a session that is open. Without
+/// that, nothing tells whether it has all that came before the request.
+#[test]
+fn a_request_without_a_position_waits_until_its_session_is_opened() {
+    let (mut stage, jobs) = Stage::alone();
+    let records = [runs("bash", "ls"), asks("q", "c", "bash")];
+    for record in records.clone() {
+        next(&mut stage, record);
+    }
+    stage.tell(request("a", "c", "bash"));
+    assert!(!stage.shows("approval-lines"));
+    stage.click("allow");
+    assert_eq!(requests(&jobs), []);
+    // The history of another session tells nothing about it.
+    for (session, known) in [("other", false), ("test", true)] {
+        let epoch = stage.act(|app, w, cx| {
+            app.select(session.into(), w, cx);
+            app.epoch
+        });
+        requests(&jobs);
+        stage.tell(Update::Snapshot(epoch, page(&records), json!({"asOf":0})));
+        let position = stage.act(|app, _, _| app.approvals.items[0]["position"].clone());
+        assert_eq!(position.is_u64(), known);
+    }
+    stage.click("allow");
+    assert_eq!(requests(&jobs).len(), 1);
 }
 /// A request can also end before its records are there. The next one of the
 /// same call waits for its own question.
@@ -353,7 +486,11 @@ fn a_request_can_end_before_the_history() {
     // Which question of the call it was, and how many records are read at once.
     for (number, read) in [(1, 1), (1, 2), (1, 3), (2, 3)] {
         for opened in [false, true] {
+            let asked = 900_000 + 2 * number as u64;
             let (mut stage, jobs, epoch) = requested("first", opened);
+            if opened {
+                read_to(&mut stage, asked);
+            }
             let (history, rest) = records[..=2 * number].split_at(read);
             let over = json!({"type":"cancel","eventId":"first"});
             let mut news = [
@@ -365,7 +502,7 @@ fn a_request_can_end_before_the_history() {
                 news.reverse();
             }
             news.into_iter().for_each(|news| stage.tell(news));
-            stage.tell(request("a", "c", "bash"));
+            stage.tell(placed(request("a", "c", "bash"), asked + 2));
             requests(&jobs);
             for record in rest.iter().chain([&asks("q", "c", "bash")]) {
                 stage.click("allow");
@@ -375,6 +512,32 @@ fn a_request_can_end_before_the_history() {
             stage.click("allow");
             assert_eq!(requests(&jobs).len(), 1, "{number} {read} {opened}");
         }
+    }
+    // Both requests were there before the history, which has all about them.
+    let history = [
+        &records[..],
+        &[
+            asks("q3", "c", "bash"),
+            decided_on("q3"),
+            asks("q", "c", "bash"),
+        ],
+    ]
+    .concat();
+    for opened in [false, true] {
+        let (mut stage, jobs, epoch) = requested("first", opened);
+        stage.tell(Update::Interaction(
+            json!({"type":"cancel","eventId":"first"}),
+        ));
+        stage.tell(request("second", "c", "bash"));
+        if opened {
+            read_to(&mut stage, 900_008);
+        }
+        stage.tell(Update::Snapshot(epoch, page(&history), json!({"asOf":0})));
+        requests(&jobs);
+        stage.click("allow");
+        let sent = answers(&jobs);
+        assert_eq!(sent.len(), 1, "{opened}");
+        assert_eq!(sent[0]["eventId"], "second");
     }
 }
 
@@ -405,7 +568,7 @@ fn a_call_can_ask_twice() {
         let (mut stage, jobs) = Stage::alone();
         next(&mut stage, runs("bash", "ls"));
         next(&mut stage, asks("q1", "c", "bash"));
-        stage.tell(request("first", "c", "bash"));
+        stage.tell(placed(request("first", "c", "bash"), 900_002));
         if here {
             stage.click("allow");
             assert_eq!(requests(&jobs)[0].1["eventId"], "first");
@@ -422,7 +585,7 @@ fn a_call_can_ask_twice() {
                 )),
                 "decided" => next(&mut stage, decided_on("q1")),
                 "asked" => next(&mut stage, asks("q2", "c", "bash")),
-                _ => stage.tell(request("second", "c", "bash")),
+                _ => stage.tell(placed(request("second", "c", "bash"), 900_004)),
             }
         }
         assert!(stage.shows("approval-lines"), "{order:?} {here}");
@@ -5441,7 +5604,7 @@ fn enter_is_for_what_is_on_screen() {
     }
     // The content of a request, which comes from another stream.
     let (mut stage, jobs) = Stage::alone();
-    stage.tell(request("a", "c", "bash"));
+    stage.tell(placed(request("a", "c", "bash"), 900_002));
     stage.click("approval");
     next(&mut stage, runs("bash", "ls"));
     let (kind, data) = asks("q", "c", "bash");
