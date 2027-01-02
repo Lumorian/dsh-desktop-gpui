@@ -313,8 +313,12 @@ impl Desktop {
                                     i.set_value("", w, cx)
                                 }
                             });
-                            // Setting a value reports no change.
-                            this.filter(cx);
+                            // Programmatic set_value suppresses InputEvent::Change.
+                            if !this.searching {
+                                this.search_sessions(false, cx);
+                            } else {
+                                this.filter();
+                            }
                             cx.notify();
                         },
                     )))
@@ -323,7 +327,7 @@ impl Desktop {
                             .when(self.registry.flat, |x| x.bg(rgb(TINT)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.registry.flat = !this.registry.flat;
-                                this.filter(cx);
+                                this.filter();
                                 cx.notify();
                             })),
                     )
@@ -333,6 +337,28 @@ impl Desktop {
                     ),
             )
             .when(self.searching, |x| x.child(Input::new(&self.search)))
+            .when(self.searching && !self.results.query.is_empty(), |x| {
+                let note = if self.results.note.is_empty() && self.filtered.is_empty() {
+                    "没有匹配的会话"
+                } else {
+                    self.results.note
+                };
+                x.when(!note.is_empty() || self.results.more, |x| {
+                    x.child(row().pl_2().child(small(note)).child(fill()).when(
+                        self.results.more,
+                        |r| {
+                            r.child(
+                                button("more-matches", "chevron-down", "更多结果")
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_sessions(true, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ))
+                })
+            })
             .child(
                 uniform_list(
                     "sessions",
@@ -347,13 +373,14 @@ impl Desktop {
             .child(self.nav("options", "ellipsis", "更多", Panel::Settings, cx))
     }
     fn entry(&self, i: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let excerpts = !self.results.hits.is_empty();
         // Rows move, so each is known by what it is for.
         let base = |id: String| {
             row()
                 .id(SharedString::from(id.clone()))
                 .mark(id)
                 .w_full()
-                .h(px(34.))
+                .h(px(if excerpts { 50. } else { 34. }))
                 .gap(px(6.))
                 .rounded(px(8.))
                 .cursor_pointer()
@@ -380,9 +407,9 @@ impl Desktop {
                         this.registry.collapsed.insert(id.clone());
                     }
                     if !id.is_empty() && id != "pins" {
-                        this.registry.selected = id.clone();
+                        this.choose_workspace(&id);
                     }
-                    this.filter(cx);
+                    this.filter();
                     cx.notify();
                 }))
             }
@@ -399,7 +426,20 @@ impl Desktop {
                 let base = base(format!("session-{sid}"));
                 base.pl(px(if self.registry.flat { 8. } else { 30. }))
                     .when(active, |x| x.bg(rgb(TINT)))
-                    .child(fill().truncate().child(title(v)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(title(v)))
+                            .when(excerpts, |x| {
+                                let excerpt = self
+                                    .results
+                                    .hits
+                                    .get(&sid)
+                                    .map_or(s(&v["cwd"]), String::as_str);
+                                x.child(small(excerpt.to_owned()))
+                            }),
+                    )
                     .map(|x| match self.waiting_for(&sid) {
                         Some(label) => {
                             x.child(small(label).text_color(rgb(ORANGE)).flex_shrink_0())
@@ -621,11 +661,12 @@ impl Desktop {
         }))
     }
     fn inspector(&self, cx: &mut Context<Self>) -> Div {
-        let path = self
-            .current()
-            .and_then(|v| v["cwd"].as_str())
-            .or_else(|| self.registry.current()?.get("path")?.as_str())
-            .unwrap_or("未选择工作区");
+        let folder = if self.session.is_empty() {
+            self.registry.current()
+        } else {
+            self.registry.for_session(&self.session)
+        };
+        let cwd = self.current().and_then(|v| v["cwd"].as_str());
         col()
             .w(px(240.))
             .h_full()
@@ -644,7 +685,32 @@ impl Desktop {
                         })),
                     ),
             )
-            .child(div().text_sm().child(path.to_owned()))
+            .child(
+                col()
+                    .id("workspace-paths")
+                    .max_h(relative(0.45))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .when_some(cwd, |x, path| {
+                        x.child(small("会话目录"))
+                            .child(div().text_sm().child(path.to_owned()))
+                    })
+                    .when_some(folder, |x, f| {
+                        x.child(small(format!(
+                            "{} · 工作区目录",
+                            folder_title(s(&f["title"]))
+                        )))
+                        .children(
+                            self.registry
+                                .directories(f)
+                                .into_iter()
+                                .map(|path| div().text_sm().child(path.to_owned())),
+                        )
+                    })
+                    .when(folder.is_none() && cwd.is_none(), |x| {
+                        x.child(small("未选择工作区"))
+                    }),
+            )
             .child(small("模型"))
             .child(div().text_sm().child(self.model_label()))
             .child(small("会话 ID"))
@@ -751,6 +817,7 @@ impl Desktop {
         } else {
             &self.permission
         };
+        let resume = self.can_resume(cx);
         let disabled = self.blocked()
             || (self.composer.read(cx).text().len() == 0 && self.attachment.is_none());
         // A press for one draft is no click for the next, which can also be
@@ -980,7 +1047,18 @@ impl Desktop {
                                                     ))),
                                             )
                                         })
-                                        .child(send),
+                                        .when(resume, |x| {
+                                            x.child(
+                                                primary("send", "send", "继续队列")
+                                                    .mark("send")
+                                                    .rounded_full()
+                                                    .when(self.blocked(), |x| x.bg(rgb(0xb1c9fb)))
+                                                    .on_click(once(cx.listener(
+                                                        |this, _, _, cx| this.resume_queue(cx),
+                                                    ))),
+                                            )
+                                        })
+                                        .when(!resume, |x| x.child(send)),
                                 ),
                         ),
                     ),
@@ -1011,10 +1089,19 @@ impl Desktop {
             )
     }
     fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let error = match &self.directory_edit {
+            Some(edit) => &edit.error,
+            None if self.panel == Panel::Workspaces && self.error.is_empty() => self
+                .registry
+                .rejection()
+                .unwrap_or(&self.directory_check_error),
+            None => &self.error,
+        };
         let (label, sections) = match self.panel {
             Panel::Models => ("模型", true),
             Panel::Modes => ("Agent 预设", true),
             Panel::Permissions => ("访问模式", true),
+            Panel::Workspaces if self.directory_edit.is_some() => ("编辑工作区目录", false),
             Panel::Workspaces => ("选择工作区", false),
             _ => ("通用设置", true),
         };
@@ -1111,7 +1198,7 @@ impl Desktop {
                                         .child(label),
                                 )
                             })
-                            .when(!self.error.is_empty(), |x| {
+                            .when(!error.is_empty(), |x| {
                                 x.child(
                                     div()
                                         .mx_4()
@@ -1120,7 +1207,7 @@ impl Desktop {
                                         .bg(rgb(0xffeeee))
                                         .text_sm()
                                         .line_clamp(2)
-                                        .child(self.error.clone()),
+                                        .child(error.clone()),
                                 )
                             })
                             .child(self.inventory(cx)),
@@ -1137,6 +1224,91 @@ impl Desktop {
             .items_center()
             .child(card)
     }
+    fn directory_editor(&self, edit: &workspace::DirectoryEdit, cx: &mut Context<Self>) -> Div {
+        let saving = self.registry.saving();
+        let mut paths = col()
+            .id("workspace-directories")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (i, path) in edit.paths.iter().enumerate() {
+            paths = paths.child(
+                row()
+                    .id(("dir", i))
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(LINE_COLOR))
+                    .child(icon("folder-open"))
+                    .child(fill().text_sm().child(path.clone()))
+                    .when(i == 0, |r| r.child(small("主目录").text_color(rgb(BLUE))))
+                    .when(!saving && i != 0, |r| {
+                        r.child(
+                            button("main-dir", "pin", "设为主目录").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(edit) = &mut this.directory_edit
+                                        && !this.registry.saving()
+                                        && i < edit.paths.len()
+                                    {
+                                        edit.paths[..=i].rotate_right(1);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    })
+                    .when(!saving && edit.paths.len() > 1, |r| {
+                        r.child(button("remove-dir", "close", "移除").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Some(edit) = &mut this.directory_edit
+                                    && !this.registry.saving()
+                                    && edit.paths.len() > 1
+                                    && i < edit.paths.len()
+                                {
+                                    edit.paths.remove(i);
+                                    cx.notify();
+                                }
+                            },
+                        )))
+                    }),
+            );
+        }
+        col()
+            .flex_1()
+            .min_h_0()
+            .px_4()
+            .pb_4()
+            .gap_3()
+            .child(div().truncate().child(folder_title(&edit.title).to_owned()))
+            .child(div().text_sm().text_color(rgb(MUTED)).child(
+                "保存后，工作区会话可使用下列目录。新会话从主目录启动。移除目录会保留磁盘文件。",
+            ))
+            .child(paths)
+            .child(
+                row()
+                    .when(!saving, |r| {
+                        r.child(
+                            button("add-dir", "plus", "添加目录")
+                                .on_click(cx.listener(|this, _, _, cx| this.add_directories(cx))),
+                        )
+                        .child(fill())
+                        .child(button("back-dirs", "close", "取消").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.directory_edit = None;
+                                cx.notify();
+                            },
+                        )))
+                        .when(self.registry.ready, |r| {
+                            r.child(
+                                primary("apply", "check", "保存").on_click(
+                                    cx.listener(|this, _, _, cx| this.save_directories(cx)),
+                                ),
+                            )
+                        })
+                        .when(!self.registry.ready, |r| r.child(small("正在同步工作区")))
+                    })
+                    .when(saving, |r| r.child(small("正在保存…"))),
+            )
+    }
     pub(crate) fn inventory(&self, cx: &mut Context<Self>) -> Div {
         if let Some(form) = self.form.as_ref().filter(|_| self.panel == Panel::Settings) {
             return col()
@@ -1144,6 +1316,11 @@ impl Desktop {
                 .min_h_0()
                 .px_4()
                 .child(self.form_view(form, cx));
+        }
+        if self.panel == Panel::Workspaces
+            && let Some(edit) = &self.directory_edit
+        {
+            return self.directory_editor(edit, cx);
         }
         let (name, count) = match self.panel {
             Panel::Models => ("models-list", self.models.len()),
@@ -1314,19 +1491,56 @@ impl Desktop {
         if self.panel == Panel::Workspaces {
             let f = &self.registry.folders[i];
             let id = s(&f["workspaceId"]).to_owned();
+            let edit_id = id.clone();
+            let missing = self.registry.unavailable(f);
             return item(format!("workspace-{id}"))
-                .cursor_pointer()
-                .hover(|x| x.bg(rgb(PAPER)))
+                .when(!missing, |r| r.cursor_pointer().hover(|x| x.bg(rgb(PAPER))))
+                .when(missing, |r| r.text_color(rgb(MUTED)))
                 .child(icon("folder-open"))
                 .child(
                     col()
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().child(s(&f["title"]).to_owned()))
-                        .child(small(s(&f["path"]).to_owned())),
+                        .child(small(self.registry.directories(f).join("  ·  "))),
                 )
+                .when(
+                    self.registry.environment(f).is_some()
+                        && !self.registry.saving()
+                        && self.registry.ready
+                        && !self.registry.syncing(f),
+                    |r| {
+                        r.child(
+                            button("edit-dirs", "settings", "目录").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.directory_edit = this.registry.edit(&edit_id);
+                                    if this.directory_edit.is_none() {
+                                        this.error = "请在 Harness 中编辑此工作区".into();
+                                    } else if this.error == harness::DirectorySaveUnknown::MESSAGE {
+                                        this.error.clear();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    },
+                )
+                .when(missing, |r| r.child(small("已不可用，请重新选择")))
+                .when(self.registry.syncing(f), |r| {
+                    r.child(if self.registry.checking() {
+                        small("正在确认目录…")
+                    } else if self.registry.saving() || !self.registry.ready {
+                        small("目录待确认")
+                    } else {
+                        small("目录未确认，请刷新").text_color(rgb(0xb42318))
+                    })
+                })
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    this.registry.selected = id.clone();
+                    if !this.choose_workspace(&id) {
+                        cx.notify();
+                        return;
+                    }
                     if this.session.is_empty() {
                         this.panel(Panel::Chat, cx);
                     } else {
@@ -1548,6 +1762,11 @@ impl Render for Desktop {
             }
         }
         let wide = !self.sidebar || w.viewport_size().width >= px(860.);
+        let error = if self.error.is_empty() {
+            self.registry.rejection().cloned().unwrap_or_default()
+        } else {
+            self.error.clone()
+        };
         let dock = self.inspector && wide && matches!(self.panel, Panel::Chat | Panel::Trace);
         self.terminal_seen(dock && self.terminal, cx);
         let decision = if chat && !self.session.is_empty() {
@@ -1594,7 +1813,7 @@ impl Render for Desktop {
                         )
                     })
                     .when(
-                        !self.workspace_ready && !self.client.is_empty() && !self.demo,
+                        !self.registry.ready && !self.client.is_empty() && !self.demo,
                         |x| x.child(small("正在重新同步工作区，暂不可新建会话").mx_4()),
                     )
                     .when(self.options.pending(), |x| {
@@ -1644,7 +1863,7 @@ impl Render for Desktop {
                             )
                         },
                     )
-                    .when(!self.error.is_empty() && !self.panel.dialog(), |x| {
+                    .when(!error.is_empty() && !self.panel.dialog(), |x| {
                         x.child(
                             row()
                                 .m_3()
@@ -1652,16 +1871,14 @@ impl Render for Desktop {
                                 .rounded_md()
                                 .bg(rgb(0xffeeee))
                                 .text_sm()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .line_clamp(3)
-                                        .child(self.error.clone()),
-                                )
+                                .child(div().flex_1().min_w_0().line_clamp(3).child(error.clone()))
                                 .child(button("clear", "x", "").on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.error.clear();
+                                        if this.error.is_empty() {
+                                            this.registry.dismiss_rejection();
+                                        } else {
+                                            this.error.clear();
+                                        }
                                         cx.notify()
                                     },
                                 ))),

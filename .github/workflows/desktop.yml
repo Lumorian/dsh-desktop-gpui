@@ -31,12 +31,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libssl-dev pkg-config libasound2-dev
+          sudo apt-get install -y xvfb fonts-noto-core fonts-noto-cjk libegl1 libgl1-mesa-dri mesa-vulkan-drivers
+          python -m pip install python-xlib==0.33 Pillow
       - name: Test
         run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked
       - name: Package application and runtime
         run: python packaging/bundle.py
+      - name: Exercise sidebar and directory editing on a private X server
+        if: runner.os == 'Linux'
+        run: |
+          python tests/benchmark/test_display.py -v
+          python tests/benchmark/test_sidebar.py -v
       - name: Exercise extracted Harness and large session recovery
         run: python tests/release.py
       - uses: actions/upload-artifact@v4

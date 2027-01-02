@@ -70,7 +70,7 @@ pub fn setup(
     app.sessions
         .push(json!({"sessionId":"test","title":"长会话滚动测试","cwd":"/demo/workspace"}));
     app.selected_row = Some(0);
-    app.filter(cx);
+    app.filter();
     for number in 1.. {
         if app.timeline.rows.len() >= count {
             break;

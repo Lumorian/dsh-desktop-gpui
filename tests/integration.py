@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import subprocess
 import tempfile
@@ -14,7 +15,12 @@ class Model(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        # Keep the first turn open until the host cancels it. Its history can
+        # still appear in the request that processes the next queued prompt.
+        if b"hold-for-cancel" in body and b"resume-after-stop" not in body:
+            select.select([self.connection], [], [], 20)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -25,7 +31,7 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
-with tempfile.TemporaryDirectory() as home, http.server.HTTPServer(("127.0.0.1", 0), Model) as mock:
+with tempfile.TemporaryDirectory() as home, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as mock:
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     env = dict(os.environ, DSH_HOME=home, DSH_PROFILE="web", MOCK_DSH_KEY="test")
     for name in ["DSH_BIN", "NODE_PATH", "NODE_OPTIONS", "DSH_WEB_URL", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]:

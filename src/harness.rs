@@ -299,25 +299,54 @@ fn endpoint(raw: &str) -> Result<(String, String)> {
 }
 
 impl Api {
-    fn connect(raw: &str) -> Result<Self> {
-        Self::login(raw, "answer")
-    }
-    pub(crate) fn login(raw: &str, interactions: &str) -> Result<Self> {
-        let (origin, token) = endpoint(raw)?;
-        let client = Client::builder()
+    const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+
+    fn http() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(45))
+    }
+    /// Login as a client that can answer approvals and questions.
+    pub(crate) fn login(raw: &str, interactions: &str) -> Result<Self> {
+        let client = reqwest::blocking::ClientBuilder::from(Self::http())
+            .timeout(Self::HTTP_TIMEOUT)
             .build()?;
+        Self::login_with(raw, interactions, &Cancel::default(), client)
+    }
+    fn connect(raw: &str) -> Result<Self> {
+        let client = reqwest::blocking::ClientBuilder::from(Self::http())
+            .timeout(Self::HTTP_TIMEOUT)
+            .build()?;
+        Self::login_with(raw, "answer", &Cancel::default(), client)
+    }
+    fn passive(&self, raw: &str, cancel: &Cancel) -> Result<Self> {
+        // Each peer gets its own cookie and mux, without spawning another
+        // blocking RPC client thread for every keystroke or index retry.
+        Self::login_with(raw, "none", cancel, self.client.clone())
+    }
+    fn login_with(raw: &str, interactions: &str, cancel: &Cancel, client: Client) -> Result<Self> {
+        let (origin, token) = endpoint(raw)?;
         let mut url = Url::parse(&format!("{origin}/connect"))?;
         url.query_pairs_mut()
             .append_pair("token", &token)
             .append_pair("interactions", interactions);
-        let r = client
-            .get(url)
-            .header("origin", &origin)
-            .send()
-            .map_err(|e| e.without_url())?;
+        // The blocking client cannot interrupt /connect. Drive just this request
+        // on the calling worker so cancellation drops both the future and its
+        // HTTP connection before the worker starts the next passive login.
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(cancel.stopped.run_until_cancelled(async {
+                Self::http()
+                    .timeout(Self::HTTP_TIMEOUT)
+                    .build()?
+                    .get(url)
+                    .header("origin", &origin)
+                    .send()
+                    .await
+                    .map_err(|e| e.without_url())
+            }))
+            .context("登录已取消")??;
         ensure!(r.status() == 302, "Harness 登录失败 HTTP {}", r.status());
         let cookie = r
             .headers()
@@ -338,6 +367,22 @@ impl Api {
         self.rpc_bounded(method, args, None)
     }
     fn rpc_bounded(&self, method: &str, args: Value, limit: Option<usize>) -> Result<Value> {
+        let reply = self.rpc_reply(method, args, limit);
+        // Only a matched RPC rejection proves the host declined the write.
+        // Pre-dispatch failures never reach this method.
+        let mut result = if method == "workspace/updateEnvironment" {
+            reply.context(DirectorySaveUnknown)?
+        } else {
+            reply?
+        };
+        ensure!(
+            result["ok"] == true,
+            "{method} · {}",
+            s(&result["error"]["message"])
+        );
+        Ok(result["value"].take())
+    }
+    fn rpc_reply(&self, method: &str, args: Value, limit: Option<usize>) -> Result<Value> {
         let id = Uuid::new_v4().to_string();
         let envelope = json!({
             "type": "client-request", "rpcId": id, "method": method,
@@ -367,16 +412,12 @@ impl Api {
             parse(&r.text()?)?
         };
         ensure!(
-            response["rpcId"] == id && response["type"] == "server-response",
+            response["rpcId"] == id
+                && response["type"] == "server-response"
+                && response["result"]["ok"].is_boolean(),
             "RPC 响应不匹配"
         );
-        let result = &mut response["result"];
-        ensure!(
-            result["ok"] == true,
-            "{method} · {}",
-            s(&result["error"]["message"])
-        );
-        Ok(result["value"].take())
+        Ok(response["result"].take())
     }
     // A follow snapshot can be delivered before the host finishes activating
     // the persisted session. Only poll the read-only state, never replay writes.
@@ -421,7 +462,7 @@ impl Api {
         loop {
             let request = json!({"address":address(id),"beforeSeq":before,"maxMessages":budget});
             match self.rpc_bounded(
-                "session/page",
+                "session/events",
                 json!({"request":request}),
                 Some(byte_limit(budget)),
             ) {
@@ -519,7 +560,7 @@ impl Api {
         Ok(json!({"path":path.to_string_lossy()}))
     }
     /// Open the authenticated mux. `None` means the caller was cancelled.
-    pub(crate) fn socket(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
+    fn mux(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
         let mut req = format!("ws{}/api/remote.mux", &self.origin[4..]).into_client_request()?;
         req.headers_mut().insert("cookie", self.cookie.parse()?);
         req.headers_mut().insert("origin", self.origin.parse()?);
@@ -533,8 +574,56 @@ impl Api {
         let config = tungstenite::protocol::WebSocketConfig::default()
             .max_frame_size(Some(limit))
             .max_message_size(Some(limit));
-        let (mut ws, _) = tungstenite::client::client_with_config(req, socket, Some(config))
+        let (ws, _) = tungstenite::client::client_with_config(req, socket, Some(config))
             .map_err(|_| anyhow::anyhow!("Harness WebSocket 握手失败"))?;
+        Ok(Some(ws))
+    }
+    fn search(&self, request: &Value, cancel: &mut Cancel) -> Result<crate::search::Page> {
+        // Search is a finite stream. Keep the read deadline and a small frame
+        // limit, independently of the active conversation and approval peer.
+        let mut page = crate::search::Page::default();
+        let mut ws = self.mux(2 << 20, cancel)?.context("搜索已取消")?;
+        ws.send(open(
+            "search",
+            "session/searchStream",
+            json!({"request":request}),
+        ))?;
+        loop {
+            if page.push(&next_item(&mut ws, "search")?)? {
+                return Ok(page);
+            }
+        }
+    }
+    // A separate passive peer provides a read-after-write baseline without
+    // disturbing the active approval peer or restarting the session stream.
+    fn workspace_snapshot(&self, cancel: &mut Cancel) -> Result<Value> {
+        let mut ws = self
+            .mux(byte_limit(PAGE), cancel)?
+            .context("已取消工作区同步")?;
+        ws.send(open("snapshot", "workspace/follow", json!({})))?;
+        let mut frame = next_item(&mut ws, "snapshot")?;
+        let value = &frame["value"];
+        // An incomplete response must not be mistaken for a deletion.
+        let items = value["items"].as_array().context("缺少工作区列表")?;
+        let envs = value["environments"].as_array().context("缺少工作区环境")?;
+        ensure!(
+            frame["type"] == "baseline"
+                && items.len() == envs.len()
+                && items.iter().zip(envs).all(|(item, env)| {
+                    env["environmentId"].is_string()
+                        && item["defaultEnvironmentId"] == env["environmentId"]
+                        && env["resources"]
+                            .as_array()
+                            .is_some_and(|dirs| !dirs.is_empty())
+                }),
+            "工作区快照无效"
+        );
+        Ok(frame["value"].take())
+    }
+    pub(crate) fn socket(&self, limit: usize, cancel: &mut Cancel) -> Result<Option<Socket>> {
+        let Some(mut ws) = self.mux(limit, cancel)? else {
+            return Ok(None);
+        };
         ws.get_mut().set_read_timeout(None)?;
         Ok(Some(ws))
     }
@@ -606,9 +695,10 @@ impl Api {
         tx: &Sender<Update>,
         opened: &Opened,
     ) -> Result<()> {
-        let Some(mut ws) = self.socket(byte_limit(budget), cancel)? else {
+        let Some(mut ws) = self.mux(byte_limit(budget), cancel)? else {
             return Ok(());
         };
+        ws.get_mut().set_read_timeout(None)?;
         if epoch == 0 {
             ws.send(open("events", "$events", json!({})))?;
             ws.send(open("workspaces", "workspace/follow", json!({})))?;
@@ -797,6 +887,36 @@ pub(crate) fn open(stream: &str, method: &str, args: Value) -> Message {
             .to_string(),
     )
 }
+
+// Finite reads on a dedicated passive connection keep the socket deadline.
+fn next_item(ws: &mut tungstenite::WebSocket<TcpStream>, stream: &str) -> Result<Value> {
+    loop {
+        let msg = ws.read()?;
+        ensure!(!msg.is_close(), "Harness 连接已关闭");
+        if !msg.is_text() {
+            continue;
+        }
+        let mut packet = parse(msg.to_text()?)?;
+        if packet["streamId"] == stream {
+            match s(&packet["type"]) {
+                "item" => return Ok(packet["value"].take()),
+                "end" | "error" => bail!("Harness 订阅提前结束"),
+                _ => (),
+            }
+        }
+    }
+}
+#[derive(Debug)]
+pub struct DirectorySaveUnknown;
+impl DirectorySaveUnknown {
+    pub const MESSAGE: &str = "工作区目录保存结果未知，请核对目录后再编辑";
+}
+impl std::fmt::Display for DirectorySaveUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
 /// Nothing was sent, for this reason. A draft can go again as it is.
 #[derive(Debug)]
 pub struct NotSent(pub String);
@@ -835,23 +955,25 @@ pub fn address(id: &str) -> Value {
 
 // Cancelling shuts down the blocking socket, including one still in a handshake.
 #[derive(Default, Clone)]
-pub(crate) struct Cancel(Arc<Mutex<(bool, Option<TcpStream>)>>);
+pub(crate) struct Cancel {
+    stopped: tokio_util::sync::CancellationToken,
+    socket: Arc<Mutex<Option<TcpStream>>>,
+}
 impl Cancel {
     fn bind(&mut self, socket: TcpStream) -> bool {
-        let mut guard = self.0.lock().unwrap();
-        if guard.0 {
+        let mut guard = self.socket.lock().unwrap();
+        if self.stopped.is_cancelled() {
             return false;
         }
-        guard.1 = Some(socket);
+        *guard = Some(socket);
         true
     }
     pub(crate) fn stopped(&self) -> bool {
-        self.0.lock().unwrap().0
+        self.stopped.is_cancelled()
     }
     pub(crate) fn stop(&self) {
-        let mut guard = self.0.lock().unwrap();
-        guard.0 = true;
-        if let Some(socket) = guard.1.take() {
+        self.stopped.cancel();
+        if let Some(socket) = self.socket.lock().unwrap().take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
@@ -863,6 +985,7 @@ pub enum Update {
     Disconnected(u64, String),
     Response(&'static str, u64, Result<Value>),
     Older(u64, u64, Result<Page>),
+    Search(u64, Result<crate::search::Page>),
     Snapshot(u64, Timeline, Value),
     Event(u64, u64, String, Batch, Value),
     /// Changed state of plugins, with the record that changed it.
@@ -878,11 +1001,16 @@ pub enum Update {
     Interaction(Value),
     Workspace(Value),
     WorkspaceOffline,
+    WorkspaceSnapshot(u64, Result<Value>),
+    WorkspaceBarrier(mpsc::Sender<()>),
     Answered(String, String, Result<Value>),
 }
 pub enum Job {
     Call(&'static str, u64, Value),
+    CheckWorkspace(u64),
+    Directories(crate::workspace::DirectoryWrite),
     Older(u64, String, u64),
+    Search(u64, Value),
     Follow(u64, String),
     Begin(u64, Value, Option<(String, String)>, String),
     Prompt(u64, String, String, Option<Attached>, Uuid),
@@ -991,11 +1119,21 @@ mod plugins;
 mod worker;
 pub use worker::{setting, start};
 
-fn execute(api: &Api, job: Job) -> Update {
+fn execute(api: &Api, job: Job, tx: &Sender<Update>) -> Update {
     match job {
-        Job::Follow(..) | Job::Watch(..) | Job::Unwatch(..) => {
-            unreachable!("subscriptions are handled by the dispatcher")
+        Job::Follow(..)
+        | Job::Search(..)
+        | Job::CheckWorkspace(..)
+        | Job::Watch(..)
+        | Job::Unwatch(..) => {
+            unreachable!("streams are handled by the dispatcher")
         }
+        Job::Directories(write) => Update::Response(
+            "workspace/updateEnvironment",
+            0,
+            worker::directory_request(write, tx)
+                .and_then(|args| api.rpc("workspace/updateEnvironment", args)),
+        ),
         Job::Picture(session, picture) => {
             let result = api.picture(&session, &picture);
             Update::Picture(picture.id, result)
@@ -1075,6 +1213,11 @@ fn execute(api: &Api, job: Job) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execute(api: &Api, job: Job) -> Update {
+        let (tx, _rx) = async_channel::unbounded();
+        super::execute(api, job, &tx)
+    }
     use crate::{
         slash::{Line, What},
         terminal::{Link, Signal},
@@ -1567,9 +1710,12 @@ mod tests {
             }
         };
         assert_eq!(asked("a"), Value::Null);
+        // Keep each connection open: closing one tells the worker that the
+        // subscription ended, and that update could arrive during the next ask.
+        let mut histories = Vec::new();
         for (open, other) in [("a", "b"), ("b", "a")] {
             jobs.send(Job::Follow(1, open.into())).unwrap();
-            let _history = mux();
+            histories.push(mux());
             assert_eq!((asked(open), asked(other)), (json!(41), Value::Null));
         }
     }

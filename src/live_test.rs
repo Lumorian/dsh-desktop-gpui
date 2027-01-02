@@ -66,7 +66,7 @@ fn live_harness() {
         let (tx, rx) = async_channel::bounded(64);
         let mut cancel = Cancel::default();
         let sid = s(&id).to_owned();
-        let a = Api::login(&url, "none").unwrap();
+        let a = api.passive(&url, &cancel).unwrap();
         let (events, read) = async_channel::bounded(128);
         let interactive = api.clone();
         thread::spawn(move || {
@@ -80,11 +80,13 @@ fn live_harness() {
             )
         });
         let mut ready = false;
-        let mut baseline = false;
-        while !ready || !baseline {
+        let mut registry = crate::workspace::Registry::default();
+        while !ready || !registry.ready {
             match read.recv_blocking().unwrap() {
                 Update::Interaction(v) if v["type"] == "ready" => ready = true,
-                Update::Workspace(v) if v["type"] == "baseline" => baseline = true,
+                Update::Workspace(v) => {
+                    registry.apply(v);
+                }
                 _ => (),
             }
         }
@@ -92,6 +94,48 @@ fn live_harness() {
             .rpc("workspace/create", json!({"request":{"path":home}}))
             .unwrap();
         assert!(folder["workspace"]["workspaceId"].is_string());
+        let extra = std::path::Path::new(&home).join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let mut edit = loop {
+            if let Update::Workspace(frame) = read.recv_blocking().unwrap() {
+                registry.apply(frame);
+                if let Some(edit) = registry.edit(s(&folder["workspace"]["workspaceId"])) {
+                    break edit;
+                }
+            }
+        };
+        edit.paths.push(extra.to_str().unwrap().to_owned());
+        let environment = other
+            .rpc(
+                "workspace/updateEnvironment",
+                edit.request(&registry).unwrap(),
+            )
+            .unwrap();
+        let mut check = Cancel::default();
+        let snapshot = api
+            .passive(&url, &check)
+            .unwrap()
+            .workspace_snapshot(&mut check)
+            .unwrap();
+        assert!(
+            snapshot["environments"]
+                .as_array()
+                .unwrap()
+                .contains(&environment["environment"])
+        );
+        check.stop();
+        loop {
+            if let Update::Workspace(frame) = read.recv_blocking().unwrap() {
+                registry.apply(frame);
+                if registry.environment(&folder["workspace"]) == Some(&environment["environment"]) {
+                    let dirs = registry.directories(&folder["workspace"]);
+                    assert_eq!(dirs.len(), 2);
+                    assert_eq!(dirs[0], folder["workspace"]["path"]);
+                    assert!(dirs[1].ends_with("extra"));
+                    break;
+                }
+            }
+        }
         for (method, args, key) in [
             ("agentPresets/list", json!({}), "presets"),
             ("permissionPresets/catalog", json!({}), "options"),
@@ -145,7 +189,7 @@ fn live_harness() {
         let page = Page::read(
             &other
                 .rpc(
-                    "session/page",
+                    "session/events",
                     json!({"request":{"address":address(s(&id)),"maxMessages":1}}),
                 )
                 .unwrap(),
@@ -155,7 +199,7 @@ fn live_harness() {
             "address":address(s(&id)),"maxMessages":PAGE,"beforeSeq":page.before.unwrap()
         });
         let older = Page::read(
-            &api.rpc("session/page", json!({"request":older_request}))
+            &api.rpc("session/events", json!({"request":older_request}))
                 .unwrap(),
         );
         assert_eq!(older.rows.len(), 1);
@@ -265,7 +309,7 @@ fn live_harness() {
         if large {
             let page = api
                 .rpc(
-                    "session/page",
+                    "session/events",
                     json!({"request":{"address":address(s(&id)),"maxMessages":PAGE}}),
                 )
                 .unwrap();
@@ -473,13 +517,36 @@ fn live_harness() {
             .unwrap();
         let history = verify
             .rpc(
-                "session/page",
+                "session/events",
                 json!({"request":{"address":address(&sid),"maxMessages":6}}),
             )
             .unwrap();
         let rows = Page::read(&history).rows;
         assert_eq!(rows.iter().filter(|r| r.body == "continue").count(), 1);
         assert!(!rows.iter().any(|r| r.body == "must not run"));
+        // Only a user message contains this query. A cold index may need
+        // several passes while the same connection continues servicing chat.
+        let mut search = crate::search::Search::default();
+        let request = search.start("continue", false);
+        jobs.send(Job::Search(search.revision, request)).unwrap();
+        loop {
+            if let Update::Search(revision, result) = recv() {
+                let page = result.unwrap();
+                let indexing = page.indexing;
+                assert!(search.apply(revision, Ok(page)));
+                if !indexing || search.hits.contains_key(&sid) {
+                    break;
+                }
+            }
+        }
+        assert!(
+            search
+                .hits
+                .get(&sid)
+                .is_some_and(|text| text.contains("continue"))
+        );
+        let clear = search.start("", false);
+        jobs.send(Job::Search(search.revision, clear)).unwrap();
         jobs.send(Job::Begin(
             3,
             json!({
@@ -495,7 +562,7 @@ fn live_harness() {
             }
         };
         assert_ne!(fresh, sid);
-        jobs.send(Job::Follow(3, fresh)).unwrap();
+        jobs.send(Job::Follow(3, fresh.clone())).unwrap();
         loop {
             if let Update::Snapshot(3, _, state) = recv() {
                 assert_eq!(state["model"]["model"], "echo");
@@ -505,6 +572,55 @@ fn live_harness() {
                 break;
             }
         }
+        // Stop the active turn, then wake the pending inbox without submitting
+        // a second copy of its prompt or consuming a draft.
+        for text in ["hold-for-cancel", "resume-after-stop"] {
+            verify
+                .prompt(&fresh, text.into(), None, Uuid::new_v4())
+                .unwrap();
+            if text == "hold-for-cancel" {
+                while !matches!(recv(), Update::Event(3, _, kind, _, _) if kind == "user/message") {
+                }
+            }
+        }
+        let args = json!({"request":{"sessionId":fresh}});
+        verify.rpc("session/cancel", args.clone()).unwrap();
+        let wait = || {
+            verify
+                .rpc(
+                    "session/wait",
+                    json!({"request":{"sessionId":fresh,"timeoutMs":10000}}),
+                )
+                .unwrap()
+        };
+        let paused = wait();
+        assert_eq!(paused["reason"], "idle");
+        assert_eq!(paused["state"]["queue"].as_array().unwrap().len(), 1);
+        jobs.send(Job::Call("session/resumeQueue", 3, args))
+            .unwrap();
+        loop {
+            if let Update::Response("session/resumeQueue", 3, Ok(value)) = recv() {
+                assert_eq!(value["accepted"], true);
+                break;
+            }
+        }
+        let resumed = wait();
+        assert_eq!(resumed["reason"], "idle");
+        assert_eq!(resumed["state"]["queue"], json!([]));
+        let page = verify
+            .rpc(
+                "session/events",
+                json!({"request":{"address":address(&fresh),"maxMessages":8}}),
+            )
+            .unwrap();
+        let rows = Page::read(&page).rows;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.body == "resume-after-stop")
+                .count(),
+            1
+        );
+        assert_eq!(rows.back().unwrap().body, "pong 中文");
     });
     host.stop();
     result.unwrap();

@@ -5365,7 +5365,7 @@ fn an_export_goes_where_the_user_wants_it() {
     let list = json!([{"name":"export","definitionId":"@deepseek-ai/dsh-session-log-export"}]);
     app.update_in(cx, |app, w, cx| {
         app.demo = false;
-        app.workspace_ready = true;
+        app.registry.ready = true;
         app.client = "window".into();
         app.jobs = Some(jobs);
         app.apply(Update::Response("commands/list", 0, Ok(list)), w, cx);
@@ -7104,7 +7104,8 @@ fn enter_is_for_what_is_on_screen() {
     assert!(messages(&jobs).is_empty());
     stage.key("enter");
     assert_eq!(messages(&jobs)[0].0.trim(), text);
-    // The folder of a new session.
+    // The folder of a new session. A removed folder keeps the draft; the user
+    // has to choose another one before it can be sent.
     let (mut stage, jobs) = Stage::alone();
     home(&mut stage);
     let other = json!({"type":"upsert","workspace":{"workspaceId":"other"}});
@@ -7122,6 +7123,13 @@ fn enter_is_for_what_is_on_screen() {
     stage.hear(Update::Workspace(gone));
     stage.early_key("enter");
     assert!(folders().is_empty());
+    stage.key("enter");
+    assert!(folders().is_empty());
+    stage.act(|app, _, _| {
+        assert_eq!(app.error, crate::workspace::RESELECT);
+        assert!(app.registry.select("other"));
+        app.error.clear();
+    });
     stage.key("enter");
     assert_eq!(folders(), ["other"]);
     // The file that goes along, once it is read.
@@ -7201,7 +7209,11 @@ fn a_click_sends_what_is_on_screen() {
         }
         assert_eq!(sends(&jobs), 0, "{folder} {held}");
         stage.click("send");
-        assert_eq!(sends(&jobs), 1, "{folder} {held}");
+        if folder {
+            assert_eq!(sends(&jobs), 0, "{folder} {held}");
+        } else {
+            assert_eq!(sends(&jobs), 1, "{folder} {held}");
+        }
     }
 }
 

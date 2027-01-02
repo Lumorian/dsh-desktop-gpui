@@ -48,7 +48,7 @@ impl Stage {
         let (jobs, requests) = mpsc::channel();
         stage.act(|app, _, _| {
             app.demo = false;
-            app.workspace_ready = true;
+            app.registry.ready = true;
             app.client = "window".into();
             app.jobs = Some(jobs);
         });
