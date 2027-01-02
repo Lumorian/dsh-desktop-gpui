@@ -1,4 +1,5 @@
 use super::*;
+use crate::aim::Target;
 use gpui_component::input::{Input, Textarea};
 
 pub(crate) const INK: u32 = 0x101318;
@@ -1477,8 +1478,16 @@ impl Render for Desktop {
             None
         };
         let (target, decision) = decision.unzip();
-        let target = target.unwrap_or_else(|| self.draft_target(w, cx));
+        let target = match target {
+            // What is behind it can still have the focus.
+            _ if self.panel.dialog() => Target::Dialog,
+            Some(target) => target,
+            None => self.draft_target(w, cx),
+        };
         self.take_aim(target, w, cx);
+        if self.panel != Panel::Chat {
+            self.desk.covered();
+        }
         self.watch_enter(row(), cx)
             .size_full()
             .gap_0()

@@ -84,6 +84,10 @@ impl Desk {
     pub fn waiting(&self) -> usize {
         self.answered.len()
     }
+    /// The cards are covered, or not on screen at all.
+    pub fn covered(&mut self) {
+        self.selected = None;
+    }
     /// Another session is opened. Its history has to be read first.
     pub fn leave(&mut self) {
         self.unread = None;

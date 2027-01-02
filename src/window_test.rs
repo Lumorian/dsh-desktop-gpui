@@ -28,23 +28,63 @@ fn requests(jobs: &Receiver<Job>) -> Vec<(&'static str, Value)> {
         })
         .collect()
 }
-/// A card can go and come back, for example with the connection. That is not
-/// the user's choice.
+/// A card can go and come back, for example with the connection, or behind
+/// another view. That is not the user's choice.
 #[test]
 fn an_approval_that_was_gone_has_to_be_selected_again() {
-    let (mut stage, jobs) = Stage::alone();
-    guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
-    stage.click("approval");
-    let request = stage.act(|app, _, _| app.approvals.items.clone());
-    stage.act(|app, _, _| app.approvals.items.clear());
-    assert!(!stage.shows("approval"));
-    stage.act(|app, _, _| app.approvals.items = request);
-    assert!(stage.shows("approval"));
-    stage.key("enter");
-    assert!(requests(&jobs).is_empty(), "nobody chose it again");
-    stage.click("approval");
-    stage.key("enter");
-    assert_eq!(requests(&jobs).len(), 1);
+    for view in [false, true] {
+        let (mut stage, jobs) = Stage::alone();
+        guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+        stage.click("approval");
+        if view {
+            stage.click("full-request");
+        }
+        let request = stage.act(|app, _, _| app.approvals.items.clone());
+        if !view {
+            stage.act(|app, _, _| app.approvals.items.clear());
+        }
+        assert!(!stage.shows("approval"));
+        stage.act(|app, _, _| app.approvals.items = request);
+        stage.act(|app, _, cx| app.panel(crate::Panel::Chat, cx));
+        assert!(stage.shows("approval"));
+        stage.key("enter");
+        assert!(requests(&jobs).is_empty(), "nobody chose it again");
+        stage.click("approval");
+        stage.key("enter");
+        assert_eq!(requests(&jobs).len(), 1);
+    }
+}
+
+/// A dialog leaves the focus where it was. What the keys would do there is
+/// not what the user sees.
+#[test]
+fn keys_decide_nothing_behind_a_dialog() {
+    for behind in ["approval", "answer-text", "composer"] {
+        for key in ["enter", "escape"] {
+            let (mut stage, jobs) = Stage::alone();
+            match behind {
+                "approval" => guarded(&mut stage, "a", "bash", json!({"command":"ls"})),
+                "answer-text" => stage.tell(question("e", "c", "?")),
+                _ => focus(&mut stage),
+            }
+            if behind != "composer" {
+                stage.click(behind);
+            }
+            if behind != "approval" {
+                stage.write("typed");
+            }
+            stage.act(|app, _, cx| app.panel(crate::Panel::Settings, cx));
+            assert!(stage.shows(behind) || behind == "composer");
+            requests(&jobs);
+            stage.key(key);
+            assert_eq!(jobs.try_iter().count(), 0, "{key} went to {behind}");
+            // What had the focus is there again, but a card has to be chosen.
+            stage.act(|app, _, cx| app.panel(crate::Panel::Chat, cx));
+            stage.key(key);
+            let sent = key == "enter" && behind != "approval";
+            assert_eq!(jobs.try_iter().count() > 0, sent, "{key} on {behind}");
+        }
+    }
 }
 
 /// An approval that does not say which call it is for.

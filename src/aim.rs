@@ -16,6 +16,8 @@ pub enum Target {
     Question(String, usize, bool),
     /// A request, and whether its content can be read.
     Approval(String, bool),
+    /// None of them, because a dialog is in front of all.
+    Dialog,
 }
 
 /// The target in the last frame that was drawn.
@@ -48,7 +50,7 @@ impl Default for Aim {
 impl Aim {
     /// Whether the user has pressed Enter for what is on screen.
     pub fn meant(&self) -> bool {
-        self.seen && !self.held
+        self.seen && !self.held && self.target != Some(Target::Dialog)
     }
     /// Goes in front of everything that a key does.
     pub fn pressed(&mut self, key: &str) {
