@@ -2918,6 +2918,63 @@ fn documentation_belongs_to_the_open_page() {
     assert_eq!(shown(&mut stage).unwrap(), "of version 2");
 }
 
+/// The list can name another version while the page is open, and while its text
+/// is still on its way.
+#[test]
+fn documentation_belongs_to_the_listed_version() {
+    let read = "pluginManager/readBundleDetail";
+    let text = |code: &str| json!({"markdown":format!("```\n{code}\n```")});
+    let shown = |stage: &mut Stage| stage.act(|app, _, _| app.bundles.documentation());
+    let listed = |stage: &mut Stage, entry: Option<&Value>| {
+        let list = json!(entry.into_iter().collect::<Vec<_>>());
+        stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
+    };
+    let first = json!({"name":"one","installed":true,"version":"1","source":"one@1"});
+    for (key, value) in [
+        ("version", json!("2")),
+        ("source", json!("git+https://git.example/one.git#2")),
+        ("installTarget", json!({"spec":"one@2","version":"2"})),
+        ("availability", json!("profile")),
+    ] {
+        for (loaded, gone) in [(false, false), (true, false), (true, true)] {
+            let (mut stage, jobs) = Stage::alone();
+            let asked = || {
+                let read = jobs.try_iter().filter_map(|job| match job {
+                    Job::Long(id, method, args, _) if method == read => {
+                        assert_eq!(args["name"], "one");
+                        Some(id)
+                    }
+                    _ => None,
+                });
+                read.last()
+            };
+            open_plugins(&mut stage);
+            listed(&mut stage, Some(&first));
+            stage.click("bundle-one");
+            let old = asked().unwrap();
+            // The same one again changes nothing.
+            listed(&mut stage, Some(&first));
+            assert_eq!(asked(), None);
+            if loaded {
+                plugins(&mut stage, (&old, read, text("old")));
+                listed(&mut stage, Some(&first));
+                assert_eq!(shown(&mut stage).unwrap(), "old");
+            }
+            if gone {
+                listed(&mut stage, None);
+            }
+            let mut next = first.clone();
+            next[key] = value.clone();
+            listed(&mut stage, Some(&next));
+            let new = asked().expect(key);
+            plugins(&mut stage, (&old, read, text("late")));
+            assert_eq!(shown(&mut stage), None, "{key}");
+            plugins(&mut stage, (&new, read, text("new")));
+            assert_eq!(shown(&mut stage).unwrap(), "new", "{key}");
+        }
+    }
+}
+
 /// A terminal is only connected while it can be seen.
 #[test]
 fn terminals_follow_what_is_on_screen() {

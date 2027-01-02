@@ -280,13 +280,29 @@ impl Desktop {
     }
     pub fn open_bundle(&mut self, name: &str, cx: &mut Context<Self>) {
         self.bundles.open = Some(name.into());
-        self.bundles.detail = None;
         self.bundles.confirm = None;
+        self.read_bundle();
+        cx.notify();
+    }
+    /// Read the documentation of the open page. What was asked for before no
+    /// longer counts.
+    fn read_bundle(&mut self) {
+        self.bundles.detail = None;
         self.bundles.reading = uuid::Uuid::new_v4().to_string();
-        let args = json!({"name":name,"language":"zh"});
+        let args = json!({"name":self.bundles.open,"language":"zh"});
         let id = self.bundles.reading.clone();
         self.start(id, "pluginManager/readBundleDetail", args, None);
-        cx.notify();
+    }
+    /// The files that the open page is about.
+    fn edition(&self) -> Option<[Value; 4]> {
+        let name = self.bundles.open.as_deref()?;
+        let found = self
+            .bundles
+            .items
+            .iter()
+            .find(|item| item["name"] == name)?;
+        let keys = ["version", "source", "installTarget", "availability"];
+        Some(keys.map(|key| found[key].clone()))
     }
     /// Start a change, and lock the others until its reply.
     fn bundle_job(&mut self, busy: String, subject: String, method: &'static str, args: Value) {
@@ -383,8 +399,13 @@ impl Desktop {
     ) -> bool {
         match (method, result) {
             ("pluginManager/listBundles", Ok(list)) => {
+                let before = self.edition();
                 self.bundles.items = list.as_array().cloned().unwrap_or_default();
                 self.bundles.loaded = true;
+                // Other files have another text.
+                if self.edition() != before {
+                    self.read_bundle();
+                }
             }
             ("pluginManager/readBundleDetail", Ok(detail)) => {
                 if self.bundles.reading == subject
