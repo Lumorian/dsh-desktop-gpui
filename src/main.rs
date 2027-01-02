@@ -225,8 +225,12 @@ impl Desktop {
                 this.slash_typed(cx);
                 cx.notify();
             }
-            if let InputEvent::PressEnter { shift: false, .. } = e {
-                this.send(w, cx)
+            if let InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } = e
+            {
+                this.draft_enter(*secondary, w, cx)
             }
         })
         .detach();
@@ -283,8 +287,13 @@ impl Desktop {
                 this.bundles.spec_changed();
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } => this.inspect_spec(cx),
+            InputEvent::PressEnter { .. } if this.aim.meant() => this.inspect_spec(cx),
             _ => (),
+        })
+        .detach();
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, _, cx| {
+            let _ = view.update(cx, |this, _| this.aim.pressed(&event.keystroke.key));
         })
         .detach();
         let mut app = Self {

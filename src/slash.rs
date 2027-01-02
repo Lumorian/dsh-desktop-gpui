@@ -2,7 +2,7 @@
 //! it and never reaches the model.
 use super::*;
 use crate::{aim::Target, place::Place, view::*};
-use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+use gpui_component::input::{Escape, IndentInline, MoveDown, MoveUp};
 
 /// First-party commands: definition, Chinese spelling, title, description and
 /// icon, in the order in which dsh web lists them.
@@ -587,17 +587,19 @@ impl Desktop {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, key: &Enter, w, cx| {
-                if key.shift {
-                    return;
-                }
-                if !this.aim.seen {
-                    cx.stop_propagation();
-                } else if !key.secondary {
-                    this.slash_pick(true, w, cx);
-                }
-            }))
             .children(self.slash_menu(w, cx))
+    }
+    /// Enter takes the highlighted entry of an open menu, or sends the draft.
+    /// With Ctrl or Cmd, it always sends that.
+    pub fn draft_enter(&mut self, secondary: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.aim.meant() {
+            return;
+        }
+        if secondary || self.slash_entries(w, cx).is_empty() {
+            self.send(w, cx);
+        } else {
+            self.slash_pick(true, w, cx);
+        }
     }
     /// The entry that is highlighted, which Enter takes. The list can be read
     /// again while it is open.

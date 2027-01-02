@@ -414,7 +414,7 @@ impl Desktop {
         }
     }
     pub fn ask_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(at) = self.ask_index().filter(|_| self.aim.seen) {
+        if let Some(at) = self.ask_index().filter(|_| self.aim.meant()) {
             self.submit_ask(at, cx);
             self.sync_ask(w, cx);
         }
@@ -1409,9 +1409,13 @@ impl Desktop {
                     .id("approval-body")
                     .mark("approval")
                     .track_focus(&self.decision_focus)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.desk.selected = Some(picked.clone());
-                        w.focus(&this.decision_focus, cx);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                        // Releasing Enter is a click on what has the focus. That
+                        // can be the next card by now.
+                        if !event.is_keyboard() {
+                            this.desk.selected = Some(picked.clone());
+                            w.focus(&this.decision_focus, cx);
+                        }
                     }))
                     // Enter only counts after the card was selected, never
                     // while the user is still typing a message.
@@ -1423,7 +1427,7 @@ impl Desktop {
                             return;
                         }
                         match event.keystroke.key.as_str() {
-                            "enter" if waiting || !this.aim.seen => (),
+                            "enter" if waiting || !this.aim.meant() => (),
                             "enter" => this.decide_approval(&keyed, true, cx),
                             "escape" => this.decide_approval(&keyed, false, cx),
                             _ => return,

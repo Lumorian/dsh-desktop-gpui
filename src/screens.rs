@@ -310,11 +310,20 @@ impl Stage {
     }
     /// The same, before the next frame is on screen.
     pub fn early_key(&mut self, key: &'static str) {
-        let key = Keystroke::parse(key).unwrap();
-        self.cx
-            .update_window(self.window, |_, w, cx| w.dispatch_keystroke(key, cx))
-            .unwrap();
-        self.cx.run_until_parked();
+        self.key_down(key, false);
+        self.key_up(key);
+    }
+    /// A key that stays down is pressed again and again.
+    pub fn key_down(&mut self, key: &'static str, is_held: bool) {
+        self.send(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+            is_held,
+            prefer_character_input: false,
+        }));
+    }
+    pub fn key_up(&mut self, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        self.send(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
     }
     pub fn write(&mut self, text: &str) {
         for c in text.chars() {

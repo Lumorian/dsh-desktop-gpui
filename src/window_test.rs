@@ -713,6 +713,139 @@ fn the_next_question_has_to_be_selected_again() {
     assert_eq!(answers(&jobs).len(), 1);
 }
 
+/// A key that stays down is repeated. The first Enter was for what the user
+/// saw, and the others are for nothing, whatever has taken its place. X11 does
+/// not mark them, it only leaves out the release.
+#[test]
+fn enter_counts_once_while_it_is_held() {
+    for marked in [true, false] {
+        let alone = || {
+            let (mut stage, jobs) = Stage::alone();
+            stage.act(|app, _, _| app.aim.marked = marked);
+            (stage, jobs)
+        };
+        let hold = |stage: &mut Stage| {
+            for _ in 0..3 {
+                // By then, all of it is ready and on screen.
+                stage.act(|_, _, _| ());
+                stage.draw();
+                stage.key_down("enter", marked);
+            }
+        };
+        // The next one comes with a choice.
+        let (mut stage, jobs) = alone();
+        let steps = ["one", "two"].map(|id| {
+            let mut step = choices(id)[0].clone();
+            step["id"] = json!(id);
+            step
+        });
+        stage.tell(Update::Interaction(
+            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+            "agentId":"test","request":{"questions":steps}}),
+        ));
+        stage.click("answer-text");
+        stage.key_down("enter", false);
+        hold(&mut stage);
+        assert_eq!(asked(&mut stage), Some(("two".into(), false)));
+        assert!(answers(&jobs).is_empty(), "it was answered unseen");
+        stage.key_up("enter");
+        stage.key("enter");
+        assert_eq!(answers(&jobs).len(), 1);
+        // A command that reads more is only completed.
+        let (mut stage, jobs) = alone();
+        commands(&mut stage);
+        skills(&mut stage, json!([]));
+        focus(&mut stage);
+        stage.write("/no");
+        stage.draw();
+        stage.key_down("enter", false);
+        hold(&mut stage);
+        assert!(executed(&jobs).is_empty());
+        assert_eq!(composed(&mut stage).0, "/note ");
+        stage.key_up("enter");
+        stage.key("enter");
+        assert_eq!(executed(&jobs).len(), 1);
+        // Nothing had the focus when it was pressed. Now a menu is open.
+        let (mut stage, jobs) = alone();
+        commands(&mut stage);
+        skills(&mut stage, json!([]));
+        stage.key_down("enter", false);
+        focus(&mut stage);
+        stage.act(|app, w, cx| {
+            app.composer
+                .update(cx, |input, cx| input.insert("/co", w, cx))
+        });
+        assert!(stage.shows("slash-compact"));
+        hold(&mut stage);
+        assert_eq!(composed(&mut stage).0, "/co");
+        stage.key_up("enter");
+        // Shift is released before Enter.
+        stage.key("escape");
+        stage.key_down("shift-enter", false);
+        hold(&mut stage);
+        assert!(executed(&jobs).is_empty());
+        // The content of a request was not there when Enter was pressed.
+        let (mut stage, jobs) = alone();
+        guarded(&mut stage, "a", "bash", json!({"command":"ls"}));
+        stage.click("approval");
+        stage.slow();
+        stage.poke(|app, _, _| app.desk.request = None);
+        stage.key_down("enter", false);
+        hold(&mut stage);
+        assert!(!stage.shows("laying-out"));
+        assert!(requests(&jobs).is_empty());
+        stage.key_up("enter");
+        stage.key("enter");
+        assert_eq!(requests(&jobs).len(), 1);
+        // A source is only checked once.
+        let (mut stage, jobs) = alone();
+        open_plugins(&mut stage);
+        stage.click("add-bundle");
+        stage.write("mine");
+        requests(&jobs);
+        stage.key_down("enter", false);
+        assert_eq!(requests(&jobs).len(), 1);
+        plugins(
+            &mut stage,
+            ("mine", "pluginManager/inspect", json!({"ok":false})),
+        );
+        hold(&mut stage);
+        assert!(requests(&jobs).is_empty());
+    }
+}
+/// On X11, only a release tells that Enter is pressed again. Nobody gets that
+/// when nothing has the focus.
+#[test]
+fn a_lost_release_does_not_take_the_next_enter() {
+    for way in ["click", "key", "time", "held"] {
+        let (mut stage, jobs) = Stage::alone();
+        stage.act(|app, _, _| app.aim.marked = false);
+        stage.tell(question("e", "c", "?"));
+        stage.click("answer-text");
+        stage.key_down("enter", false);
+        assert_eq!(answers(&jobs).len(), 1);
+        stage.tell(taken("e"));
+        compose(&mut stage, "typed");
+        focus(&mut stage);
+        match way {
+            "click" => {
+                let mut composer = stage.place("send").center();
+                composer.y -= gpui::px(40.);
+                stage.click_at(composer);
+            }
+            "key" => stage.write("x"),
+            "time" => stage.act(|app, _, _| {
+                let down = app.aim.down.as_mut().unwrap();
+                *down = down.checked_sub(Duration::from_secs(3)).unwrap();
+            }),
+            _ => (),
+        }
+        stage.key("enter");
+        let sent = jobs.try_iter().any(|job| matches!(job, Job::Prompt(..)));
+        assert_eq!(sent, way != "held", "{way}");
+    }
+}
+
 /// Calls are only unique within a session.
 #[test]
 fn questions_of_two_sessions_stay_apart() {

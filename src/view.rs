@@ -1479,7 +1479,7 @@ impl Render for Desktop {
         let (target, decision) = decision.unzip();
         let target = target.unwrap_or_else(|| self.draft_target(w, cx));
         self.take_aim(target, w, cx);
-        row()
+        self.watch_enter(row(), cx)
             .size_full()
             .gap_0()
             .on_action(cx.listener(|this, _: &shells::Toggle, w, cx| this.toggle_terminal(w, cx)))
