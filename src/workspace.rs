@@ -173,7 +173,16 @@ impl Registry {
         }
         // updatedAt is a wall clock. Never use it to order follow frames.
         if self.verify.contains(id) {
-            // A baseline already in flight may have missed this change.
+            // A baseline already in flight may have missed this change. Keep
+            // the snapshot seen before the first frame visible while the
+            // verification is in progress instead of showing the stale frame.
+            if let Some(seen) = self.before_follow.get(id)
+                && seen != &environment
+            {
+                self.awaiting
+                    .entry(id.to_owned())
+                    .or_insert_with(|| seen.clone());
+            }
             self.require_sync(id);
         } else if let Some(saved) = self.awaiting.get(id) {
             if saved == &environment {
@@ -267,7 +276,7 @@ impl Registry {
 
     pub fn unknown_save(&mut self) {
         if let Some(save) = self.saving.take()
-            && self.environments.contains_key(save.base.id())
+            && self.effective_environment(save.base.id()).is_some()
         {
             // The host may have committed even though the response was lost.
             self.require_sync(save.base.id());
@@ -282,7 +291,7 @@ impl Registry {
         if receipt["environmentId"] == id && receipt["resources"].is_array() {
             self.rejections.retain(|r| !r.matches(&save.base));
         }
-        let Some(current) = self.environments.get(id) else {
+        let Some(current) = self.effective_environment(id).cloned() else {
             return;
         };
         if !self
@@ -298,7 +307,7 @@ impl Registry {
                 .entry(id.into())
                 .or_insert_with(|| save.base.original.clone());
         }
-        if current == receipt
+        if current == *receipt
             && self.versions.get(id) == Some(&save.base.revision)
             && !self.awaiting.contains_key(id)
         {
@@ -1717,6 +1726,74 @@ mod tests {
         // The first stream frame later must not reopen the block.
         reg.apply(json!({"type":"environment","environment":other(&["E"])}));
         assert_eq!(reg.session_workspace(), Ok(Some("y")));
+    }
+
+    #[test]
+    fn refreshed_provisional_environment_saves_without_stream_receipt() {
+        let mut reg = provisional_member();
+        assert!(reg.select("y"));
+        reg.refresh_check();
+        let check = reg.start_check().unwrap();
+        reg.finish_check(
+            check,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E"]))),
+        )
+        .unwrap();
+        let mut edit = reg.edit("y").unwrap();
+        assert_eq!(edit.paths, ["E"]);
+        edit.paths.push("D".into());
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        reg.finish_save(&other(&["E", "D"]));
+        assert_eq!(reg.edit("y").unwrap().paths, ["E", "D"]);
+    }
+
+    #[test]
+    fn lost_save_after_refresh_blocks_until_confirmed() {
+        let mut reg = provisional_member();
+        assert!(reg.select("y"));
+        reg.refresh_check();
+        let check = reg.start_check().unwrap();
+        reg.finish_check(
+            check,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E"]))),
+        )
+        .unwrap();
+        let edit = reg.edit("y").unwrap();
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        reg.unknown_save();
+        assert!(reg.edit("y").is_none());
+        let retry = reg.start_check().unwrap();
+        reg.finish_check(
+            retry,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E", "D"]))),
+        )
+        .unwrap();
+        assert_eq!(reg.edit("y").unwrap().paths, ["E", "D"]);
+    }
+
+    #[test]
+    fn delayed_stream_frame_during_refresh_keeps_snapshot_display() {
+        let mut reg = provisional_member();
+        assert!(reg.select("y"));
+        reg.refresh_check();
+        let check = reg.start_check().unwrap();
+        reg.apply(json!({"type":"environment","environment":other(&["E", "F"])}));
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        reg.finish_check(
+            check,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E"]))),
+        )
+        .unwrap();
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        let retry = reg.start_check().unwrap();
+        reg.finish_check(
+            retry,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E"]))),
+        )
+        .unwrap();
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+        assert!(reg.edit("y").is_some());
     }
 
     #[test]
