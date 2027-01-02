@@ -70,6 +70,11 @@ pub struct Desk {
     /// By session and call, how many questions with that id had an answer when
     /// one of them was last listed as open. The next answer is for that one.
     settled: HashMap<(String, String), usize>,
+    /// Calls of the open session with an answer that came late, and the record
+    /// that took it out of the inbox.
+    replies: HashMap<String, Option<u64>>,
+    /// The record that ended the last turn of the open session.
+    turn: Option<u64>,
     /// The approval that the user selected. The focus alone stays where it
     /// is when the next request takes the place of an answered one.
     selected: Option<Value>,
@@ -90,10 +95,25 @@ impl Desk {
     pub fn covered(&mut self) {
         self.selected = None;
     }
-    /// Another session is opened. Its history has to be read first.
+    /// Another session is opened. Its history has to be read first. When this
+    /// one is opened again, its list tells what became of an answer.
     pub fn leave(&mut self) {
         self.unread = None;
         self.listed.clear();
+        let asks = std::mem::take(&mut self.asks).into_iter();
+        let (replied, asks): (Vec<_>, _) = asks.partition(|ask| self.replied(ask));
+        self.asks = asks;
+        self.lost.extend(replied);
+        self.replies.clear();
+        self.turn = None;
+    }
+    /// An answer that came late waits in the inbox of the session, and then for
+    /// the step that took it to begin. Until then, the question is listed as
+    /// open. It is open again when the turn ended without that step.
+    fn replied(&self, ask: &Ask) -> bool {
+        let reply = self.replies.get(&ask.call);
+        let reply = reply.filter(|_| ask.event.is_none());
+        reply.is_some_and(|taken| taken.is_none() || self.turn < *taken)
     }
 }
 
@@ -204,7 +224,7 @@ impl Desktop {
     /// that the session waits for comes before those it went on without.
     pub fn ask_index(&self) -> Option<usize> {
         let asks = self.desk.asks.iter().enumerate();
-        asks.filter(|(_, ask)| ask.agent == self.session)
+        asks.filter(|(_, ask)| ask.agent == self.session && !self.desk.replied(ask))
             .max_by_key(|(i, ask)| (!ask.folded, ask.engaged, ask.event.is_some(), *i))
             .map(|(i, _)| i)
     }
@@ -398,6 +418,7 @@ impl Desktop {
                     .is_some_and(|jobs| jobs.send(job).is_ok())
             }
             None => {
+                self.desk.replies.remove(&ask.call);
                 let args = json!({"agentId":ask.agent,"callId":ask.call,"answer":outcome["value"]});
                 self.start(key(ask), "userQuestions/answer", args, None)
             }
@@ -605,7 +626,14 @@ impl Desktop {
         let Some(at) = at else { return };
         match result {
             Ok(Value::Bool(true)) => {
-                self.desk.asks.remove(at);
+                let mut ask = self.desk.asks.remove(at);
+                ask.busy = false;
+                if ask.agent == self.session && !ask.over {
+                    self.desk.replies.entry(ask.call.clone()).or_default();
+                    self.desk.asks.insert(at, ask);
+                } else if !ask.over {
+                    self.desk.lost.push(ask);
+                }
                 self.sync_ask(w, cx);
             }
             _ if self.desk.asks[at].over => {
@@ -623,6 +651,32 @@ impl Desktop {
             }
         }
     }
+    /// Follow the answers that wait in the inbox. `seq` is the record that they
+    /// belong to.
+    pub fn inbox_changed(
+        &mut self,
+        seq: u64,
+        inbox: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queues = ["next-step", "next-turn"].map(|queue| inbox[queue].as_array());
+        let sources = queues.into_iter().flatten().flatten().map(|v| &v["source"]);
+        let replies = sources.filter(|source| source["kind"] == "user-question-reply");
+        let calls: HashSet<_> = replies.map(|source| s(&source["callId"])).collect();
+        for (call, taken) in &mut self.desk.replies {
+            if !calls.contains(&**call) {
+                taken.get_or_insert(seq);
+            }
+        }
+        let calls = calls.into_iter().map(|call| (call.to_owned(), None));
+        self.desk.replies.extend(calls);
+        self.sync_ask(w, cx);
+    }
+    pub fn turn_ended(&mut self, seq: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.desk.turn = Some(seq);
+        self.sync_ask(w, cx);
+    }
     /// Follow the questions a session continued without. `seq` is the record
     /// that they belong to.
     pub fn continued_questions(
@@ -636,6 +690,13 @@ impl Desktop {
         let waiting = rows.iter().filter(|row| row["state"] == "open");
         let calls = waiting.map(|row| s(&row["callId"]).to_owned());
         self.desk.listed = calls.collect();
+        // One that was read does not count for the next question with that id.
+        let late = |call: &str| {
+            let mut rows = rows.iter().filter(|row| row["state"] == "continued");
+            rows.any(|row| row["callId"] == *call)
+        };
+        let replies = &mut self.desk.replies;
+        replies.retain(|call, taken| taken.is_none() || late(call));
         let session = self.session.clone();
         // An answer that came after the session went on is only listed here.
         // So are those to earlier calls, and one of them can have the same id.
@@ -684,6 +745,9 @@ impl Desktop {
         });
         self.desk.lost = lost;
         for mut ask in ended {
+            if listed(&ask) {
+                continue;
+            }
             if ask.busy {
                 ask.over = true;
                 self.desk.asks.push(ask);
@@ -858,7 +922,7 @@ impl Desktop {
     }
     /// Each folded question leaves one line above the composer.
     pub fn folded_asks(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
-        let mine = |ask: &&Ask| ask.folded && ask.agent == self.session;
+        let mine = |ask: &&Ask| ask.folded && ask.agent == self.session && !self.desk.replied(ask);
         let folded = self.desk.asks.iter().filter(mine).enumerate();
         let line = |(i, ask): (usize, &Ask)| {
             row()

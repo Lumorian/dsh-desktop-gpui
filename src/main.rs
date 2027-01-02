@@ -1308,6 +1308,9 @@ impl Desktop {
                     return false;
                 }
                 self.timeline.last = Some(seq);
+                if kind == "turn/end" {
+                    self.turn_ended(seq, w, cx);
+                }
                 let metadata_changed = match kind.as_str() {
                     "session/title" | "turn/end" => {
                         self.refresh();
@@ -1402,6 +1405,7 @@ impl Desktop {
             }
             *known = from;
             match key {
+                "inbox" => self.inbox_changed(from.0, value, w, cx),
                 "userQuestions" => self.continued_questions(from.0, value, w, cx),
                 "actionCards" => self.cards_changed(value),
                 // A pending change takes effect with the next step.

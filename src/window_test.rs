@@ -127,9 +127,13 @@ fn the_next_approval_has_to_be_selected_again() {
 }
 
 /// The next record of the history.
-fn next(stage: &mut Stage, (kind, data): (&str, Value)) {
-    let (now, last) = stage.act(|app, _, _| (app.epoch, app.timeline.last));
-    let mut update = record(last.unwrap_or(900_000) + 1, kind, data);
+fn next(stage: &mut Stage, event: (&str, Value)) {
+    let last = stage.act(|app, _, _| app.timeline.last);
+    next_at(stage, last.unwrap_or(900_000) + 1, event);
+}
+fn next_at(stage: &mut Stage, seq: u64, (kind, data): (&str, Value)) {
+    let now = stage.act(|app, _, _| app.epoch);
+    let mut update = record(seq, kind, data);
     if let Update::Event(epoch, ..) = &mut update {
         *epoch = now;
     }
@@ -1202,12 +1206,163 @@ fn late_answers_are_told_apart() {
             asks.map(|ask| (ask.call.clone(), ask.busy))
                 .collect::<Vec<_>>()
         });
-        let mut expected = vec![("1".to_owned(), true)];
-        if failed {
-            expected.push(("2".into(), false));
-        }
-        assert_eq!(left, expected);
+        assert_eq!(left, [("1".to_owned(), true), ("2".into(), false)]);
+        let shown = ["unfold-1", "unfold-2"].map(|line| stage.shows(line));
+        assert_eq!(shown, [true, failed]);
     }
+}
+
+/// What the Harness tells about the question `c`, and about its late answer.
+fn late(stage: &mut Stage, (seq, what): (u64, &str)) {
+    let [reply, other] =
+        ["user-question-reply", "tool"].map(|kind| json!({"source":{"kind":kind,"callId":"c"}}));
+    let answer = json!({"callId":"c","answers":[{"id":"q","selected":[],"custom":what}]});
+    let state = match what {
+        "turn ends" => return next_at(stage, seq, ("turn/end", json!({"turn":90}))),
+        "waits" => json!({"inbox":{"next-step":[reply],"next-turn":[]}}),
+        // Something else about that call can wait there as well.
+        "claimed" => json!({"inbox":{"next-step":[],"next-turn":[other]}}),
+        "listed" => json!({"userQuestions":listed(choices("?"), 0)}),
+        "asked again" => {
+            let row = json!({"callId":"c","state":"open","questions":choices("?")});
+            json!({"userQuestions":{"active":[row]}})
+        }
+        _ => json!({"userQuestions":{"active":[],"settled":[answer]}}),
+    };
+    let epoch = stage.act(|app, _, _| app.epoch);
+    stage.tell(Update::Projections(epoch, seq, state));
+}
+/// A late question with an answer that is not sent yet.
+fn typed_late() -> (Stage, Receiver<Job>) {
+    let (mut stage, jobs) = Stage::alone();
+    late(&mut stage, (1, "listed"));
+    stage.click("answer-text");
+    stage.write("typed");
+    (stage, jobs)
+}
+/// Send it. This is the reply of the Harness, when that took it.
+fn submit_late(stage: &mut Stage, jobs: &Receiver<Job>) -> Update {
+    stage.click("submit-answer");
+    let id = jobs.try_iter().find_map(|job| match job {
+        Job::Long(id, "userQuestions/answer", ..) => Some(id),
+        _ => None,
+    });
+    Update::Long(id.unwrap(), "userQuestions/answer", Ok(json!(true)))
+}
+
+/// A late answer waits in the inbox until a step begins with it. For as long,
+/// the question is listed as before. When the turn ends without such a step,
+/// it is open again. All of that comes in some order.
+#[test]
+fn a_late_answer_waits_until_it_is_read() {
+    let [waits, claimed, ends] = [(2, "waits"), (4, "claimed"), (9, "turn ends")];
+    let listed = [3, 5].map(|seq| (seq, "listed"));
+    let read = [waits, listed[0], claimed, listed[1], (6, "typed"), ends];
+    for steps in [
+        &read[..],
+        &[waits, claimed, ends],
+        &[waits, ends, claimed],
+        &[ends, waits, claimed],
+        // The inbox changes again before that.
+        &[waits, claimed, (12, "claimed"), ends],
+        // It waits for the next turn.
+        &[
+            waits,
+            claimed,
+            (5, "waits"),
+            ends,
+            (12, "claimed"),
+            (14, "turn ends"),
+        ],
+    ] {
+        for place in 0..=steps.len() {
+            let (mut stage, jobs) = typed_late();
+            let mut taken = Some(submit_late(&mut stage, &jobs));
+            for i in 0..=steps.len() {
+                if i == place {
+                    stage.tell(taken.take().unwrap());
+                }
+                let Some(step) = steps.get(i) else { break };
+                late(&mut stage, *step);
+                let sent = taken.is_none() || steps[..=i].contains(&waits);
+                if sent && i + 1 < steps.len() {
+                    assert_eq!(asked(&mut stage), None, "{steps:?} {place} {i}");
+                }
+            }
+            if steps == read {
+                let left = (asked(&mut stage), composed(&mut stage).0);
+                assert_eq!(left, (None, String::new()));
+                continue;
+            }
+            let shown = |stage: &mut Stage| {
+                let text = stage.act(|app, _, cx| app.ask_input.read(cx).value());
+                (asked(stage), text.to_string())
+            };
+            let open = (Some(("?".into(), false)), "typed".into());
+            assert_eq!(shown(&mut stage), open, "{steps:?} {place}");
+            let taken = submit_late(&mut stage, &jobs);
+            stage.tell(taken);
+            let none = (None, String::new());
+            assert_eq!(shown(&mut stage), none, "{steps:?} {place}");
+        }
+    }
+}
+/// The same with another session on screen in between, or no connection, and
+/// with an answer that another client gave.
+#[test]
+fn a_late_answer_waits_in_its_own_session() {
+    let open = Some(("?".to_owned(), false));
+    let [waits, claimed, ends] = [(2, "waits"), (4, "claimed"), (9, "turn ends")];
+    for (offline, early) in [(true, true), (false, true), (false, false)] {
+        let (mut stage, jobs) = typed_late();
+        let mut taken = Some(submit_late(&mut stage, &jobs));
+        if early {
+            late(&mut stage, waits);
+            stage.tell(taken.take().unwrap());
+        }
+        if offline {
+            reconnect(&mut stage);
+        } else {
+            // That one has a question with the same id.
+            enter(&mut stage, "other");
+            late(&mut stage, (1, "listed"));
+            if let Some(taken) = taken {
+                stage.tell(taken);
+            }
+            assert_eq!(asked(&mut stage), open);
+            late(&mut stage, ends);
+            stage.act(|app, w, cx| app.select("test".into(), w, cx));
+        }
+        // Nothing is known about it before the list.
+        assert_eq!(asked(&mut stage), None);
+        for step in [waits, (3, "listed"), claimed] {
+            late(&mut stage, step);
+            assert_eq!(asked(&mut stage), None);
+        }
+        late(&mut stage, ends);
+        assert_eq!(asked(&mut stage), open);
+        let text = stage.act(|app, _, cx| app.ask_input.read(cx).value());
+        assert_eq!(text, "typed");
+    }
+    let (mut stage, _jobs) = typed_late();
+    for step in [waits, claimed] {
+        late(&mut stage, step);
+        assert_eq!(asked(&mut stage), None);
+    }
+    late(&mut stage, (6, "other"));
+    let left = (asked(&mut stage), composed(&mut stage).0);
+    assert_eq!(left, (None, TYPED.to_owned()));
+    // The next question with that id can come within the same turn.
+    late(&mut stage, (7, "listed"));
+    assert_eq!(asked(&mut stage), open);
+    // While the first answer still waits, it counts for the next one.
+    let (mut stage, _jobs) = typed_late();
+    for step in [waits, (3, "asked again"), (5, "listed")] {
+        late(&mut stage, step);
+        assert_eq!(asked(&mut stage), None);
+    }
+    stage.tell(question("e", "c", "!"));
+    assert_eq!(asked(&mut stage), Some(("!".into(), false)));
 }
 
 /// A question can end without the answer that the user is writing: another

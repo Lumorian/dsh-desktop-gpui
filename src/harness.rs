@@ -656,8 +656,8 @@ impl Api {
 }
 /// Time for work that builds, installs or asks a model.
 const LONG: Duration = Duration::from_secs(900);
-/// Session state that plugins publish and this client draws.
-pub const PROJECTIONS: [&str; 3] = ["actionCards", "userQuestions", "plan"];
+/// Session state that plugins publish and this client follows.
+pub const PROJECTIONS: [&str; 4] = ["actionCards", "inbox", "userQuestions", "plan"];
 
 const ATTACHMENT: u64 = 16 * 1024 * 1024;
 pub fn read_file(path: &Path) -> Result<Vec<u8>> {
@@ -1531,12 +1531,12 @@ mod tests {
         for (value, read) in [
             (
                 state,
-                json!({"asOf":41,"plan":plan,"actionCards":null,"userQuestions":null}),
+                json!({"asOf":41,"plan":plan,"actionCards":null,"inbox":null,"userQuestions":null}),
             ),
             // A session that is gone.
             (
                 Value::Null,
-                json!({"asOf":null,"plan":null,"actionCards":null,"userQuestions":null}),
+                json!({"asOf":null,"plan":null,"actionCards":null,"inbox":null,"userQuestions":null}),
             ),
         ] {
             let (api, calls) = answering(move |_| Ok(value.clone()));
