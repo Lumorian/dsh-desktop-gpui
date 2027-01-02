@@ -1,14 +1,36 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod aim;
+mod ask;
+mod bundles;
+mod calls;
+mod cards;
+mod chat;
+mod decisions;
 mod delivery;
 mod drafts;
+mod form;
 mod harness;
+mod highlight;
 mod instance;
+mod ledger;
+mod markdown;
 mod perf;
+mod pictures;
+mod place;
+#[cfg(test)]
+mod screens;
 mod scroll;
+mod sheet;
+mod shells;
+mod slash;
 #[cfg(target_os = "linux")]
 mod supervisor;
+mod terminal;
 mod timeline;
+mod trace;
 mod view;
+#[cfg(test)]
+mod window_test;
 mod workspace;
 
 use drafts::{Draft, Drafts};
@@ -19,7 +41,11 @@ use gpui_component::{
 };
 use harness::{Host, Job, Update};
 use serde_json::{Value, json};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 use timeline::{Timeline, s};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +62,9 @@ enum Panel {
     More,
     Trace,
 }
+
+/// Said about what was sent when the answer is lost.
+const UNKNOWN: &str = "提交结果未知，已保留草稿，请确认会话记录后重试";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Connection {
@@ -73,9 +102,40 @@ impl Change {
     }
 }
 
+/// How new the plugin state of the open session is. It comes from two streams
+/// and from reads that run side by side.
+#[derive(Default)]
+struct Projections {
+    /// The record that each state belongs to, and the read that brought it. A
+    /// stream counts as zero, because a read at the same record is newer.
+    known: HashMap<&'static str, (u64, usize)>,
+    /// Reads without an answer, in the order in which they were asked for.
+    reads: HashMap<String, usize>,
+    count: usize,
+}
+
 struct Desktop {
     detail: Option<timeline::Detail>,
     detail_list: ListState,
+    full: Option<(String, Arc<sheet::Sheet>)>,
+    full_scroll: UniformListScrollHandle,
+    opened: HashMap<Arc<str>, chat::Opened>,
+    pictures: pictures::Store,
+    ledger: ledger::Ledger,
+    form: Option<form::Form>,
+    /// Settings pages that were left with unsaved edits.
+    shelf: HashMap<String, form::Form>,
+    bundles: bundles::Bundles,
+    shells: Entity<shells::Shells>,
+    /// Shows the terminals instead of the session facts.
+    terminal: bool,
+    dock_width: f32,
+    desk: decisions::Desk,
+    aim: aim::Aim,
+    ask_input: Entity<TextareaState>,
+    decision_focus: FocusHandle,
+    overlay_focus: FocusHandle,
+    trace_focus: FocusHandle,
     confirm: Option<Change>,
     jobs: Option<mpsc::Sender<Job>>,
     url: String,
@@ -104,6 +164,9 @@ struct Desktop {
     plugin_search: Entity<InputState>,
     plugin_rows: Vec<usize>,
     settings: Vec<Value>,
+    /// Settings that were saved since the last list. The next one can have
+    /// been read before that.
+    just_saved: std::collections::HashSet<String>,
     panel: Panel,
     list: ListState,
     wheel: scroll::Wheel,
@@ -114,9 +177,22 @@ struct Desktop {
     title_input: Entity<InputState>,
     renaming: bool,
     composer: Entity<TextareaState>,
+    slash: slash::Slash,
+    cards: cards::Cards,
+    /// The session plans, or will from the next step on.
+    planning: bool,
+    /// The last frame showed the terminal panel.
+    terminal_seen: bool,
+    projections: Projections,
     drafts: Drafts,
-    attachment: Option<std::path::PathBuf>,
-    pending: Option<String>,
+    attachment: Option<pictures::Attached>,
+    /// The last draft that was put back into the composer. What is known about
+    /// it holds as long as it is not edited.
+    failed: Draft,
+    /// How often the draft in the composer was sent or exchanged.
+    switched: usize,
+    /// The message that is on its way.
+    pending: Option<Draft>,
     subscription: Subscription,
     loading_page: bool,
     running: bool,
@@ -151,6 +227,7 @@ impl Desktop {
     fn new(
         host: Host,
         external: Option<instance::External>,
+        args: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -186,10 +263,15 @@ impl Desktop {
         .detach();
         cx.subscribe_in(&composer, window, |this, _, e: &InputEvent, w, cx| {
             if matches!(e, InputEvent::Change) {
+                this.slash_typed(cx);
                 cx.notify();
             }
-            if let InputEvent::PressEnter { shift: false, .. } = e {
-                this.send(w, cx)
+            if let InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } = e
+            {
+                this.draft_enter(*secondary, w, cx)
             }
         })
         .detach();
@@ -200,7 +282,79 @@ impl Desktop {
             }
         })
         .detach();
+        let trace_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索轨迹")
+                .clean_on_escape()
+        });
+        cx.subscribe(&trace_query, |this, query, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.ledger.filter.query = query.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        let ask_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入你的答案")
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(
+            &ask_input,
+            window,
+            |this, _, e: &InputEvent, w, cx| match e {
+                InputEvent::Change => this.ask_typed(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.ask_enter(w, cx),
+                _ => (),
+            },
+        )
+        .detach();
+        let plugin_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索插件")
+                .clean_on_escape()
+        });
+        cx.subscribe(&plugin_query, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let spec =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 dsh-plugin-whale-pet"));
+        cx.subscribe(&spec, |this, _, e: &InputEvent, cx| match e {
+            InputEvent::Change => {
+                this.bundles.spec_changed();
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } if this.aim.meant() => this.inspect_spec(cx),
+            _ => (),
+        })
+        .detach();
+        let view = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, _, cx| {
+            let _ = view.update(cx, |this, _| this.aim.pressed(&event.keystroke.key));
+        })
+        .detach();
         let mut app = Self {
+            form: None,
+            shelf: HashMap::new(),
+            bundles: bundles::Bundles::new(plugin_query, spec),
+            shells: cx.new(|cx| shells::Shells::new(window, cx)),
+            terminal: false,
+            dock_width: 520.,
+            desk: Default::default(),
+            aim: Default::default(),
+            ask_input,
+            decision_focus: cx.focus_handle(),
+            full: None,
+            full_scroll: UniformListScrollHandle::new(),
+            opened: HashMap::new(),
+            pictures: Default::default(),
+            ledger: ledger::Ledger::new(trace_query),
+            overlay_focus: cx.focus_handle(),
+            trace_focus: cx.focus_handle(),
             detail: None,
             detail_list: ListState::new(0, ListAlignment::Top, px(100.)),
             jobs: None,
@@ -235,6 +389,7 @@ impl Desktop {
             plugin_search,
             plugin_rows: vec![],
             settings: vec![],
+            just_saved: Default::default(),
             panel: Panel::Chat,
             dirty_tail: None,
             wheel: Default::default(),
@@ -245,8 +400,15 @@ impl Desktop {
             title_input,
             renaming: false,
             composer,
+            slash: Default::default(),
+            cards: Default::default(),
+            planning: false,
+            terminal_seen: false,
+            projections: Default::default(),
             drafts: Drafts::default(),
             attachment: None,
+            failed: Draft::default(),
+            switched: 0,
             pending: None,
             subscription: Subscription::Loading,
             loading_page: false,
@@ -270,7 +432,7 @@ impl Desktop {
             bench: None,
             demo: false,
         };
-        if perf::setup(&mut app, window, cx) {
+        if perf::setup(&mut app, args, window, cx) {
             return app;
         }
         app.connect(window, cx);
@@ -370,7 +532,7 @@ impl Desktop {
             if self.panel != Panel::Chat {
                 self.panel(Panel::Chat, cx);
             }
-            self.retry_subscription(cx);
+            self.retry_subscription(w, cx);
             return false;
         }
         self.select(id, w, cx);
@@ -483,19 +645,24 @@ impl Desktop {
         self.jobs = None;
         self.client.clear();
         self.approvals = Default::default();
+        self.asks_disconnected(cx);
         self.connection = Connection::Offline;
         self.workspace_ready = false;
         self.subscription = Subscription::Interrupted;
         self.loading_page = false;
+        self.pictures.disconnected();
+        self.bundles.disconnected();
+        let forms = self.form.iter_mut().chain(self.shelf.values_mut());
+        forms.for_each(form::Form::disconnected);
+        self.just_saved.clear();
         self.running = false;
         self.queue = 0;
         // A lost response cannot confirm which setting the Host applied.
         self.options.finish(false);
-        self.error = if self.retain_submission(cx) {
-            format!("{reason} · 提交结果未知，已保留草稿，请确认会话记录后重试")
-        } else {
-            reason
-        };
+        self.cards.disconnected();
+        self.error = reason.clone();
+        self.commands_disconnected(&reason, cx);
+        self.retain_submission(format!("{reason} · {UNKNOWN}"), cx);
     }
     fn change_option(&mut self, method: &'static str, args: Value, cx: &App) {
         if self.session_busy() || self.subscription != Subscription::Ready || self.client.is_empty()
@@ -519,6 +686,8 @@ impl Desktop {
             || self.client.is_empty()
             || self.session_busy()
             || self.options.failed(&self.session).is_some()
+            || self.slash.busy(&self.session)
+            || self.attachment.as_ref().is_some_and(|file| file.reading)
             || if self.session.is_empty() {
                 !self.workspace_ready
             } else {
@@ -537,8 +706,8 @@ impl Desktop {
         let query = self.search.read(cx).value().to_lowercase();
         self.filtered = self.registry.entries(&self.sessions, &query);
     }
-    fn attach(&self, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.demo {
+    fn attach(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.slash.routing() || self.demo {
             return;
         }
         let path = cx.prompt_for_paths(PathPromptOptions {
@@ -547,20 +716,58 @@ impl Desktop {
             multiple: false,
             prompt: Some("添加附件 · 最多 16 MiB".into()),
         });
-        let epoch = self.epoch;
-        cx.spawn(async move |view, cx| {
+        let (epoch, switched) = (self.epoch, self.switched);
+        cx.spawn_in(w, async move |view, cx| {
             if let Ok(Ok(Some(paths))) = path.await
-                && let Some(file) = paths.into_iter().next()
+                && let Some(path) = paths.into_iter().next()
             {
-                let _ = view.update(cx, |this, cx| {
-                    if this.epoch == epoch && this.pending.is_none() {
-                        this.attachment = Some(file);
-                        cx.notify();
-                    }
+                let _ = view.update_in(cx, |this, w, cx| {
+                    this.file_chosen(path, epoch, switched, w, cx);
                 });
             }
         })
         .detach();
+    }
+    /// A file was chosen for a draft. It is the one of that draft from now on,
+    /// and what was there before is not sent any more.
+    fn file_chosen(
+        &mut self,
+        path: std::path::PathBuf,
+        epoch: u64,
+        switched: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = pictures::Attached::chosen(path);
+        // The draft can be gone before the dialog is.
+        if (self.epoch, self.switched) != (epoch, switched) {
+            let name = file.name();
+            self.error = format!("原来的草稿已发送、切换或重新载入，没有添加「{name}」");
+            cx.notify();
+            return;
+        }
+        self.add_file(file.clone(), w, cx);
+        let file = cx.background_spawn(async move { file.load() });
+        cx.spawn(async move |view, cx| {
+            let file = file.await;
+            let _ = view.update(cx, |this, cx| this.file_read(file, cx));
+        })
+        .detach();
+    }
+    /// A chosen file is read. Its draft can be in the composer or kept for
+    /// later. If neither has it, it was taken out or replaced.
+    fn file_read(&mut self, file: pictures::Attached, cx: &mut Context<Self>) {
+        let here = self.attachment.as_mut().filter(|chosen| **chosen == file);
+        if let Some(chosen) = here.or_else(|| self.drafts.attached(&file)) {
+            *chosen = file;
+            cx.notify();
+        }
+    }
+    /// Take a file along with the next message.
+    fn add_file(&mut self, file: pictures::Attached, w: &mut Window, cx: &mut Context<Self>) {
+        self.detach(w, cx);
+        self.attachment = Some(file);
+        cx.notify();
     }
     fn pick_folder(&self, cx: &mut Context<Self>) {
         let path = cx.prompt_for_paths(PathPromptOptions {
@@ -619,18 +826,26 @@ impl Desktop {
     fn panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         self.renaming = false;
         self.detail = None;
+        self.full = None;
         self.confirm = None;
+        self.close_form();
         self.panel = panel;
         self.refresh_panel();
         cx.notify();
     }
-    fn refresh_panel(&self) {
+    fn refresh_panel(&mut self) {
         match self.panel {
             Panel::Tasks => self.call("schedule/list", json!({"request":{}})),
             Panel::Modes => self.call("agentPresets/list", json!({})),
             Panel::Permissions => self.call("permissionPresets/catalog", json!({})),
-            Panel::Plugins => self.call("pluginManager/listPlugins", json!({})),
-            Panel::Settings => self.call("settings/describe", json!({})),
+            Panel::Plugins => {
+                self.bundles.open = None;
+                self.load_bundles();
+            }
+            Panel::Settings => {
+                self.call("settings/describe", json!({}));
+                self.call("pluginManager/listPlugins", json!({}));
+            }
             Panel::Models => {
                 self.call("models/catalog", json!({}));
                 self.call("credentials/describe", json!({"refs":["DEEPSEEK_API_KEY"]}));
@@ -638,48 +853,126 @@ impl Desktop {
             _ => (),
         }
     }
-    fn draft(&self, text: String) -> Draft {
+    fn written(&self, cx: &App) -> Draft {
+        let text = self.composer.read(cx).value().to_string();
         let mut draft = Draft {
+            meant: self.slash.meant(&text).cloned(),
             text,
             file: self.attachment.clone(),
-            ..Default::default()
+            ..Draft::default()
         };
         if self.session.is_empty() && !draft.empty() {
             draft.model = self.new_model.clone();
             draft.permission = self.permission.clone();
             draft.mode = self.mode.clone();
         }
+        draft.recall(&self.failed);
         draft
     }
-    fn retain_submission(&mut self, cx: &App) -> bool {
-        let Some(text) = self.pending.take() else {
-            return false;
-        };
-        // Settings and the attachment are frozen during a write, but the user
-        // can already be composing another message. Never replace that edit.
-        if self.composer.read(cx).value().as_ref() != text {
-            self.drafts.save(&self.session, self.draft(text));
-            // The attachment belongs to the submission, not the next text.
-            self.attachment = None;
-        }
-        true
+    /// The draft in the composer is on its way, and what is known about it
+    /// went along. What is typed or chosen from now on is another one. Only
+    /// its name goes on to stand for the same.
+    fn draft_sent(&mut self, sent: &Draft) {
+        self.slash.closed = sent.text.clone();
+        self.failed = Draft::default();
+        self.switched += 1;
     }
-    fn switch_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.session_busy() || self.panel != Panel::Chat {
+    /// Put a draft into the composer, to go on at its end. Text before the
+    /// slash would turn a command into a message. Its menu only opens when
+    /// the user types, because it covers the button that was just clicked.
+    fn show_draft(&mut self, draft: Draft, w: &mut Window, cx: &mut Context<Self>) {
+        self.switched += 1;
+        self.slash.closed = draft.text.clone();
+        self.slash.meant.clone_from(&draft.meant);
+        self.attachment = draft.file.clone();
+        self.composer.update(cx, |input, cx| {
+            input.set_value(draft.text.clone(), w, cx);
+            let end = input.text().len();
+            input.set_selected_range(end..end, cx);
+        });
+        self.failed = draft;
+    }
+    /// What the composer of a session holds. If it is not open, this takes it
+    /// out of the drafts.
+    fn editor(&mut self, session: &str, cx: &App) -> Draft {
+        if session == self.session {
+            self.written(cx)
+        } else {
+            self.drafts.restore(session)
+        }
+    }
+    /// What a session sent is done, and leaves its composer.
+    fn used_up(&mut self, session: &str, sent: &Draft, w: &mut Window, cx: &mut Context<Self>) {
+        let mut editor = self.editor(session, cx);
+        if let Some(file) = editor.take_out(sent) {
+            file.release(w, cx);
+        }
+        if session != self.session {
+            self.drafts.save(session, editor);
             return;
         }
-        let current = self.draft(self.composer.read(cx).value().to_string());
+        self.attachment = editor.file;
+        if self.composer.read(cx).value() != editor.text {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+        }
+    }
+    /// Keep what a session sent, with the reason. The next text may be in its
+    /// composer by now, and stays there.
+    fn keep(&mut self, session: &str, sent: Draft, cx: &App) {
+        let note = sent.note.clone();
+        let open = session == self.session;
+        let mut editor = self.editor(session, cx);
+        if let Some(sent) = editor.give_back(sent) {
+            self.drafts.save(session, sent);
+        } else if open {
+            self.switched += 1;
+        }
+        if open {
+            // Another line that failed can be in the composer. Then this reason
+            // is said beside the button that brings its own line back.
+            if editor.note.is_empty() || editor.note == note {
+                self.error = note;
+            }
+            self.attachment = editor.file.clone();
+            self.slash.meant.clone_from(&editor.meant);
+            self.failed = editor;
+        } else {
+            self.drafts.save(session, editor);
+        }
+    }
+    /// There is nobody to send it.
+    fn not_taken(&mut self, sent: Draft, reason: &str, cx: &App) {
+        self.not_sent(sent, reason.into(), cx);
+        self.offline(reason.into(), cx);
+    }
+    /// A message that did not arrive, or nobody knows.
+    fn retain_submission(&mut self, note: String, cx: &App) {
+        if let Some(sent) = self.pending.take() {
+            self.not_sent(sent, note, cx);
+        }
+    }
+    /// What was sent just now must not change any more.
+    fn sending(&self) -> bool {
+        self.session_busy() || self.slash.busy(&self.session)
+    }
+    fn switch_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sending() {
+            return;
+        }
+        let current = self.written(cx);
         if let Some(draft) = self.drafts.switch(&self.session, current) {
             if self.session.is_empty() {
-                self.new_model = draft.model;
-                self.permission = draft.permission;
-                self.mode = draft.mode;
+                self.new_model = draft.model.clone();
+                self.permission = draft.permission.clone();
+                self.mode = draft.mode.clone();
             }
-            self.attachment = draft.file;
-            self.composer.update(cx, |input, cx| {
-                input.set_value(draft.text, w, cx);
-                input.focus(w, cx);
-            });
+            // What is said about one text does not hold for the other.
+            if !draft.note.is_empty() || self.error == self.failed.note {
+                self.error = draft.note.clone();
+            }
+            self.show_draft(draft, w, cx);
+            self.composer.update(cx, |input, cx| input.focus(w, cx));
             cx.notify();
         }
     }
@@ -695,15 +988,16 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let draft = self.draft(self.composer.read(cx).value().to_string());
+        self.stop_routing(cx);
+        let draft = self.written(cx);
         self.drafts.save(&self.session, draft);
+        self.cards.switch(&self.session, &id);
+        self.desk.leave();
         self.session = id;
         self.selected_row = self
             .sessions
             .iter()
             .position(|v| v["sessionId"] == self.session);
-        let draft = self.drafts.restore(&self.session);
-        self.attachment = draft.file;
         self.composer.update(cx, |i, cx| {
             i.set_placeholder(
                 if self.session.is_empty() {
@@ -714,31 +1008,32 @@ impl Desktop {
                 w,
                 cx,
             );
-            i.set_value(draft.text, w, cx);
         });
+        self.slash.reset();
+        let draft = self.drafts.restore(&self.session);
+        self.error = draft.note.clone();
+        self.show_draft(draft, w, cx);
         self.timeline = Timeline::default();
+        self.opened.clear();
+        self.ledger.reset();
+        self.full = None;
         self.wheel.clear();
         self.visible_text = Default::default();
         self.list.reset(0);
         self.dirty_tail = None;
-        self.model.clear();
-        self.new_model = draft.model;
-        self.permission = draft.permission;
-        self.mode = draft.mode;
-        self.inspector = false;
-        self.follow(cx);
+        self.follow(w, cx);
     }
-    fn retry_subscription(&mut self, cx: &mut Context<Self>) {
+    fn retry_subscription(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.connection == Connection::Online
             && !self.session.is_empty()
             && !self.session_busy()
             && self.subscription == Subscription::Interrupted
         {
             // Keep the composer, attachments, outbox and failed setting checks.
-            self.follow(cx);
+            self.follow(w, cx);
         }
     }
-    fn follow(&mut self, cx: &mut Context<Self>) {
+    fn follow(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.subscription = Subscription::Loading;
         // Retain the visible rows during a retry, but only the new snapshot
@@ -747,7 +1042,15 @@ impl Desktop {
         self.loading_page = false;
         self.running = false;
         self.queue = 0;
-        self.error.clear();
+        self.model.clear();
+        self.new_model = None;
+        self.permission.clear();
+        self.mode.clear();
+        self.planning = false;
+        self.projections = Default::default();
+        self.inspector &= self.terminal && !self.session.is_empty();
+        self.sync_shells(cx);
+        self.sync_ask(w, cx);
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Job::Follow(self.epoch, self.session.clone()));
         }
@@ -771,14 +1074,16 @@ impl Desktop {
         }
         cx.notify();
     }
-    fn send(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.blocked() || self.panel != Panel::Chat {
             return;
         }
-        let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() && self.attachment.is_none() {
+        let mut sent = self.written(cx);
+        if sent.empty() {
             return;
         }
+        // Once it is sent, it is not a copy any more.
+        sent.copy = None;
         self.error.clear();
         if self.session.is_empty() {
             if self.registry.current().is_none() {
@@ -793,6 +1098,7 @@ impl Desktop {
             if !self.mode.is_empty() {
                 request["agentPreset"] = json!(self.mode);
             }
+            self.draft_sent(&sent);
             if self.jobs.as_ref().is_some_and(|tx| {
                 tx.send(Job::Begin(
                     self.epoch,
@@ -802,32 +1108,35 @@ impl Desktop {
                 ))
                 .is_ok()
             }) {
-                self.pending = Some(text);
+                self.pending = Some(sent);
             } else {
-                self.offline("无法创建会话".into(), cx);
+                self.not_taken(sent, "无法创建会话", cx);
             }
         } else {
-            self.prompt(text, cx);
+            self.draft_sent(&sent);
+            self.submit(sent, w, cx);
         }
         cx.notify();
     }
-    fn prompt(&mut self, text: String, cx: &App) {
-        let file = self.attachment.clone();
-        let request_id = self.outbox.request(&self.session, &text, file.as_deref());
-        self.pending = Some(text.clone());
+    fn prompt(&mut self, mut sent: Draft, cx: &App) {
+        let version = sent.file.as_ref().map(pictures::Attached::version);
+        let request_id = *sent
+            .request
+            .get_or_insert_with(|| self.outbox.request(&self.session, &sent.text, version));
         if !self.jobs.as_ref().is_some_and(|tx| {
             tx.send(Job::Prompt(
                 self.epoch,
                 self.session.clone(),
-                text,
-                file,
+                sent.text.clone(),
+                sent.file.clone(),
                 request_id,
             ))
             .is_ok()
         }) {
-            self.offline("无法发送，已保留草稿".into(), cx);
+            self.not_taken(sent, "无法发送，已保留草稿", cx);
             return;
         }
+        self.pending = Some(sent);
         self.wheel.clear();
         self.list.set_follow_mode(FollowMode::Tail);
     }
@@ -853,7 +1162,8 @@ impl Desktop {
                 let first = self.url.is_empty();
                 self.url = url;
                 self.connection = Connection::Online;
-                self.error.clear();
+                self.error = self.written(cx).note;
+                let page = self.form.as_ref().map(|form| (self.panel, form.ns.clone()));
                 let request = std::mem::take(&mut self.launch_request);
                 if !request.session.is_empty() {
                     self.select(request.session, w, cx);
@@ -861,13 +1171,22 @@ impl Desktop {
                     // Restore subscriptions without navigating away from the
                     // user's panel or replacing the composer.
                     if !self.session.is_empty() {
-                        self.follow(cx);
+                        self.follow(w, cx);
                     }
                     self.refresh_panel();
+                } else if let Ok(id) = std::env::var("DSH_SESSION")
+                    && !id.is_empty()
+                {
+                    self.select(id, w, cx);
                 }
                 if request.web {
                     cx.open_url(&self.url);
                 }
+                if let Some((panel, ns)) = page {
+                    self.panel(panel, cx);
+                    self.open_form(&ns, w, cx);
+                }
+                self.pictures_connected();
                 self.refresh();
                 self.call("models/catalog", json!({}));
                 self.call("agentPresets/list", json!({}));
@@ -892,9 +1211,10 @@ impl Desktop {
                 if client != self.client {
                     return false;
                 }
-                if self.approvals.finish(&event, result.is_ok())
-                    && let Err(e) = result
-                {
+                let error = result.err().map(|e| e.to_string());
+                if !self.approvals.finish(&event, error.is_none()) {
+                    self.ask_answered(&event, error, w, cx);
+                } else if let Some(e) = error {
                     self.error = format!("授权提交失败，请重试 · {e}");
                 }
             }
@@ -922,6 +1242,16 @@ impl Desktop {
                         }
                     }
                     event => {
+                        if matches!(
+                            event,
+                            "commands/change" | "agent-preset/selected" | "plugin-manager/changed"
+                        ) {
+                            self.commands_changed(cx);
+                        }
+                        if event == "plugin-manager/changed" {
+                            self.plugins_changed(cx);
+                            self.read_projections();
+                        }
                         for &method in delivery::refresh_for(event) {
                             match method {
                                 "session/list" => self.refresh(),
@@ -931,10 +1261,11 @@ impl Desktop {
                                 "schedule/list" if self.panel == Panel::Tasks => {
                                     self.call(method, json!({"request":{}}))
                                 }
-                                "settings/describe" if self.panel == Panel::Settings => {
-                                    self.call(method, json!({}))
-                                }
-                                "pluginManager/listPlugins" if self.panel == Panel::Plugins => {
+                                "settings/describe"
+                                | "pluginManager/listPlugins"
+                                | "pluginManager/listBundles"
+                                    if matches!(self.panel, Panel::Settings | Panel::Plugins) =>
+                                {
                                     self.call(method, json!({}))
                                 }
                                 "models/catalog" | "permissionPresets/catalog" => {
@@ -948,15 +1279,25 @@ impl Desktop {
                 },
                 "ready" => {
                     self.client = s(&v["clientId"]).into();
+                    self.sync_shells(cx);
                     if !self.client.is_empty() {
                         self.listen(w, cx);
                         self.accept_activation(w, cx);
                     }
                 }
                 "waterfall" if v["event"] == "approval/request" => self.approvals.add(v),
+                "waterfall" if v["event"] == "user-questions/request" => {
+                    match ask::Ask::request(&v) {
+                        Some(ask) => self.add_ask(ask, w, cx),
+                        None => self.answer(&v, None, cx),
+                    }
+                }
                 "waterfall" => self.answer(&v, None, cx),
                 "cancel" => {
-                    self.approvals.finish(s(&v["eventId"]), true);
+                    let event = s(&v["eventId"]);
+                    if !self.approvals.finish(event, true) {
+                        self.close_ask(event, false, w, cx);
+                    }
                 }
                 _ => (),
             },
@@ -968,9 +1309,25 @@ impl Desktop {
                             | "session/cancel"
                             | "permissionPresets/set"
                             | "agentPresets/select"
+                            | "commands/list"
+                            | "skills/list"
                     )
                 {
                     return false;
+                }
+                if method == "commands/list" {
+                    self.commands_loaded(result, w, cx);
+                    return true;
+                }
+                if method == "skills/list" {
+                    self.skills_loaded(result, w, cx);
+                    return true;
+                }
+                if method.starts_with("pluginManager/") {
+                    let result = result.as_ref().map(Value::clone).map_err(|e| e.to_string());
+                    if self.bundle_reply("", method, &result, cx) {
+                        return true;
+                    }
                 }
                 if harness::setting(method) {
                     self.options.finish(result.is_ok());
@@ -978,9 +1335,6 @@ impl Desktop {
                 let data = match result {
                     Ok(v) => v,
                     Err(e) => {
-                        if matches!(method, "session/prompt" | "session/create") {
-                            self.retain_submission(cx);
-                        }
                         let error = match method {
                             "workspace/initializeDefault" => {
                                 "无法创建默认工作区，请通过「选择工作区」选择文件夹".into()
@@ -993,11 +1347,16 @@ impl Desktop {
                             }
                             _ => e.to_string(),
                         };
-                        self.error = if self.select_requested_session(w, cx) {
-                            format!("切换前的会话 · {error}")
+                        let sends = matches!(method, "session/prompt" | "session/create");
+                        if sends && self.pending.is_some() {
+                            self.retain_submission(error, cx);
                         } else {
-                            error
-                        };
+                            self.error = if self.select_requested_session(w, cx) {
+                                format!("切换前的会话 · {error}")
+                            } else {
+                                error
+                            };
+                        }
                         return true;
                     }
                 };
@@ -1063,24 +1422,23 @@ impl Desktop {
                     "models/initializeDefaultModel" => self.call("models/catalog", json!({})),
                     "session/create" => {
                         self.refresh();
-                        let text = self.pending.take();
+                        let sent = self.pending.take();
                         self.select(s(&data["sessionId"]).into(), w, cx);
                         // Move just the active draft into the new session.
                         let draft = self.drafts.restore("");
-                        self.attachment = draft.file;
-                        self.composer
-                            .update(cx, |input, cx| input.set_value(draft.text, w, cx));
-                        if let Some(text) = text {
-                            self.prompt(text, cx);
+                        self.show_draft(draft, w, cx);
+                        if let Some(sent) = sent {
+                            self.submit(sent, w, cx);
                         }
                     }
                     "session/prompt" => {
                         self.outbox.complete(&self.session);
-                        self.attachment = None;
-                        if let Some(submitted) = self.pending.take()
-                            && self.composer.read(cx).value().as_ref() == submitted
-                        {
-                            self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+                        if let Some(sent) = self.pending.take() {
+                            let session = self.session.clone();
+                            if let Some(request) = sent.request {
+                                self.drafts.arrived(&session, request);
+                            }
+                            self.used_up(&session, &sent, w, cx);
                         }
                     }
                     "session/selectModel" => self.model = route(&data["selected"]),
@@ -1112,7 +1470,8 @@ impl Desktop {
                         self.filter_plugins(cx);
                     }
                     "settings/describe" => {
-                        self.settings = data["namespaces"].as_array().cloned().unwrap_or_default()
+                        let views = data["namespaces"].as_array().cloned().unwrap_or_default();
+                        self.settings_listed(views, w, cx);
                     }
                     _ => (),
                 }
@@ -1125,11 +1484,16 @@ impl Desktop {
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
                 self.timeline = timeline;
+                self.history_opened();
+                self.ledger.stale();
                 self.dirty_tail = None;
                 self.wheel.clear();
                 self.visible_text = Default::default();
                 self.list.reset(self.timeline.rows.len());
                 self.list.set_follow_mode(FollowMode::Tail);
+                let seq = model["asOf"].as_u64().unwrap_or_default();
+                self.projected((seq, 0), &model, w, cx);
+                self.results_read(None, w, cx);
             }
             Update::Older(n, before, page)
                 if n == self.epoch && self.timeline.before == Some(before) && self.loading_page =>
@@ -1138,18 +1502,28 @@ impl Desktop {
                 self.loading_page = false;
                 match page {
                     Ok(p) => {
-                        let count = p.rows.len();
                         self.wheel.clear();
-                        self.timeline.prepend(p);
+                        let change = self.timeline.prepend(p);
                         self.list.pause_following_tail();
-                        self.list.splice(0..0, count);
+                        for index in change.removed {
+                            self.list.splice(index..index + 1, 0);
+                        }
+                        self.list.splice(0..0, change.added);
+                        self.results_read(None, w, cx);
                     }
                     Err(e) => self.error = e.to_string(),
                 }
             }
             Update::State(n, v) if n == self.epoch => {
                 let running = v["running"] == true;
-                let queue = v["queue"].as_array().map_or(0, Vec::len);
+                // Notices for the model also wait there.
+                let message = |item: &&Value| item["placement"] != "context";
+                let queue = v["queue"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(message)
+                    .count();
                 if (running, queue) == (self.running, self.queue) {
                     return false;
                 }
@@ -1157,19 +1531,24 @@ impl Desktop {
                 self.queue = queue;
             }
             Update::Delta(n, f) if n == self.epoch => {
-                let start = match s(&f["type"]) {
-                    "chunk" => self.timeline.delta(&f["chunk"]),
-                    "start" | "end" => self.timeline.finish(),
-                    _ => None,
-                };
-                let Some(start) = start else { return false };
-                self.invalidate_tail(start);
+                match s(&f["type"]) {
+                    // Laid out once per batch in flush_tail().
+                    "chunk" => return self.timeline.delta(&f["chunk"]),
+                    "start" | "end" => match self.timeline.finish() {
+                        Some(start) => self.invalidate_tail(start),
+                        None => return false,
+                    },
+                    _ => return false,
+                }
             }
-            Update::Event(n, seq, kind, rows, meta) if n == self.epoch => {
+            Update::Event(n, seq, kind, batch, meta) if n == self.epoch => {
                 if self.timeline.last.is_some_and(|last| seq <= last) {
                     return false;
                 }
                 self.timeline.last = Some(seq);
+                if kind == "turn/end" {
+                    self.turn_ended(seq, w, cx);
+                }
                 let metadata_changed = match kind.as_str() {
                     "session/title" | "turn/end" => {
                         self.refresh();
@@ -1187,22 +1566,147 @@ impl Desktop {
                         self.mode = s(&meta["agentPreset"]).into();
                         true
                     }
-                    _ => false,
+                    // The card of a request goes by these, and by how far the
+                    // history was read.
+                    "approval/asked" | "approval/decided" => true,
+                    _ => self.approvals.await_record(seq),
                 };
-                let start = self.timeline.live_start();
-                let removed = matches!(
+                if matches!(
                     kind.as_str(),
                     "assistant/message" | "assistant/attempt" | "turn/end"
-                ) && self.timeline.finish().is_some();
-                if !removed && rows.is_empty() {
-                    return metadata_changed;
+                ) && !batch.replacement
+                    && let Some(start) = self.timeline.finish()
+                {
+                    self.invalidate_tail(start);
                 }
-                self.timeline.commit(rows);
-                self.invalidate_tail(start);
+                let result = batch.result();
+                let changed = self.timeline.commit(batch);
+                if let Some(call) = result {
+                    self.results_read(Some(&call), w, cx);
+                }
+                if let Some(start) = changed {
+                    self.invalidate_tail(start);
+                } else if !metadata_changed && self.dirty_tail.is_none() {
+                    return self.panel == Panel::Trace;
+                }
             }
+            Update::Projections(n, seq, values) if n == self.epoch => {
+                self.projected((seq, 0), &values, w, cx);
+            }
+            Update::Watched(key, Some(value)) => self.ask_frame(&key, &value),
+            Update::Watched(key, None) => self.ask_unwatched(&key, cx),
+            Update::Long(subject, method, result) => match method {
+                "commands/execute" => self.command_done(&subject, result, w, cx),
+                "session.export" => self.archive_saved(&subject, result, cx),
+                "session/projections" => {
+                    let values = result.unwrap_or_default();
+                    // A session that is gone has no state.
+                    let seq = values["asOf"].as_u64();
+                    // Another session can be open by now.
+                    let read = self.projections.reads.remove(&subject);
+                    if let (Some(seq), Some(read)) = (seq, read) {
+                        self.projected((seq, read), &values, w, cx);
+                    }
+                    self.card_confirmed(&subject, seq.is_some(), cx);
+                }
+                "settings/mutate" => self.form_saved(&subject, result, w, cx),
+                "userQuestions/answer" => self.late_answered(&subject, result, w, cx),
+                "userQuestions/holdTimeout" => self.hold_replied(&subject, result),
+                _ if method.starts_with("pluginManager/") => {
+                    let result = result.map_err(|e| e.to_string());
+                    self.bundle_reply(&subject, method, &result, cx);
+                }
+                _ => self.card_reply(&subject, method, result, cx),
+            },
+            Update::Picture(id, result) => self.picture_loaded(id, result),
             _ => return false,
         }
         true
+    }
+    /// Session state that plugins publish beside the conversation. An older
+    /// value can arrive last.
+    fn projected(
+        &mut self,
+        from: (u64, usize),
+        values: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for key in harness::PROJECTIONS {
+            // A missing key has not changed. Null means the plugin is gone.
+            let Some(value) = values.get(key) else {
+                continue;
+            };
+            let known = self.projections.known.entry(key).or_default();
+            if from < *known {
+                continue;
+            }
+            *known = from;
+            match key {
+                "inbox" => self.inbox_changed(from.0, value, w, cx),
+                "userQuestions" => self.continued_questions(from.0, value, w, cx),
+                "actionCards" => self.cards_changed(value),
+                // A pending change takes effect with the next step.
+                _ => self.planning = (value["active"] == true) != (value["pending"] == true),
+            }
+        }
+    }
+    /// The Harness does not say when a plugin takes its state away. Returns
+    /// the request.
+    fn read_projections(&mut self) -> Option<String> {
+        let request = uuid::Uuid::new_v4().to_string();
+        let args = json!({"request":{"sessionId":self.session}});
+        if self.session.is_empty()
+            || !self.start(request.clone(), "session/projections", args, None)
+        {
+            return None;
+        }
+        self.projections.count += 1;
+        let count = self.projections.count;
+        self.projections.reads.insert(request.clone(), count);
+        Some(request)
+    }
+    /// Told by each frame, which alone knows what fits into the window.
+    fn terminal_seen(&mut self, seen: bool, cx: &mut Context<Self>) {
+        if self.terminal_seen != seen {
+            self.terminal_seen = seen;
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| this.sync_shells(cx));
+            });
+        }
+    }
+    /// Connect the terminal panel only while it is on screen.
+    fn sync_shells(&mut self, cx: &mut Context<Self>) {
+        let open = self.terminal_seen && !self.client.is_empty();
+        let (url, session) = if open {
+            (self.url.clone(), self.session.clone())
+        } else {
+            Default::default()
+        };
+        self.shells
+            .update(cx, |shells, cx| shells.follow(&url, &session, cx));
+    }
+    fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The panel stands beside a conversation.
+        if self.session.is_empty() || self.demo || !matches!(self.panel, Panel::Chat | Panel::Trace)
+        {
+            return;
+        }
+        let show = !(self.inspector && self.terminal);
+        self.inspector = show;
+        self.terminal = show;
+        if show && w.viewport_size().width < px(1000.) {
+            self.sidebar = false;
+        }
+        self.shells.update(cx, |shells, _| shells.toggled(show));
+        if show {
+            let focus = self.shells.read(cx).focus.clone();
+            w.focus(&focus, cx);
+        } else {
+            self.composer.update(cx, |input, cx| input.focus(w, cx));
+        }
+        cx.notify();
     }
     fn resync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.connection == Connection::Offline {
@@ -1211,13 +1715,16 @@ impl Desktop {
             return;
         }
         self.refresh();
-        self.retry_subscription(cx);
+        self.retry_subscription(w, cx);
     }
     fn invalidate_tail(&mut self, start: usize) {
         self.dirty_tail = Some(self.dirty_tail.map_or(start, |prev| prev.min(start)));
     }
     // Each stream batch invalidates just one suffix of the measured list.
     fn flush_tail(&mut self) {
+        if let Some(start) = self.timeline.settle() {
+            self.invalidate_tail(start);
+        }
         if let Some(start) = self.dirty_tail.take() {
             let end = self.list.item_count();
             let start = start.min(end);
@@ -1240,10 +1747,12 @@ fn main() -> anyhow::Result<()> {
     };
     let host = Host::new(home, owner);
     let owned = host.clone();
+    highlight::warm_up();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            shells::bind_keys(cx);
             Theme::change(ThemeMode::Light, None, cx);
             let shutdown = owned.clone();
             cx.on_app_quit(move |_| {
@@ -1267,7 +1776,8 @@ fn main() -> anyhow::Result<()> {
                 },
                 move |w, cx| {
                     w.set_window_title("DSH Desktop");
-                    let desktop = cx.new(|cx| Desktop::new(owned, external, w, cx));
+                    let args: Vec<_> = std::env::args().skip(1).collect();
+                    let desktop = cx.new(|cx| Desktop::new(owned, external, &args, w, cx));
                     cx.new(|cx| Root::new(desktop, w, cx))
                 },
             )

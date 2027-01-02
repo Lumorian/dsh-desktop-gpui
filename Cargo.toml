@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+# Without font-kit the macOS window draws no text.
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11", "font-kit"] }
 gpui-component = "=1.2.0"
 gpui-kit-assets = "=1.2.0"
 serde_json = "1"
@@ -17,6 +18,37 @@ tungstenite = "0.28"
 url = "2"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
 uuid = { version = "1", features = ["v4"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+# Thumbnails. GPUI decodes images with the same crate.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# TextMate grammars without a C toolchain. The web client uses the same family.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+alacritty_terminal = "0.26"
+similar = "2.7"
+jiff = "1"
+# Tell whether a file is still the one that the user agreed to replace.
+sha2 = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+# Files in a folder that stays the same one. GPUI uses the same crate.
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# Rename without replacing, and tell files apart.
+tempfile = "3"
+winapi-util = "0.1"
+
+[dev-dependencies]
+# Draw real windows without a display in tests.
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_renderer_wgpu = "=0.3.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
