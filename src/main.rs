@@ -1239,7 +1239,7 @@ impl Desktop {
                 self.permission = s(&model["permission"]).into();
                 self.mode = s(&model["mode"]).into();
                 self.timeline = timeline;
-                self.approvals.opened(&self.session);
+                self.history_opened();
                 self.ledger.stale();
                 self.dirty_tail = None;
                 self.wheel.clear();
@@ -1393,7 +1393,7 @@ impl Desktop {
             }
             *known = from;
             match key {
-                "userQuestions" => self.continued_questions(value, w, cx),
+                "userQuestions" => self.continued_questions(from.0, value, w, cx),
                 "actionCards" => self.cards_changed(value),
                 // A pending change takes effect with the next step.
                 _ => self.planning = (value["active"] == true) != (value["pending"] == true),

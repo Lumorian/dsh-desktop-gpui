@@ -9,7 +9,10 @@ use crate::{
     view::*,
 };
 use gpui_component::input::Textarea;
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// Pause before a subscription that broke off is started again.
@@ -62,6 +65,9 @@ pub struct Desk {
     answered: Vec<Ask>,
     /// Calls of the open session whose question is not settled.
     listed: HashSet<String>,
+    /// By session and call, how many questions with that id had an answer when
+    /// one of them was last listed as open. The next answer is for that one.
+    settled: HashMap<(String, String), usize>,
     /// The approval that the user selected. The focus alone stays where it
     /// is when the next request takes the place of an answered one.
     selected: Option<Value>,
@@ -71,6 +77,11 @@ pub struct Desk {
 }
 
 impl Desk {
+    /// The answers that may still turn out to be late.
+    #[cfg(all(test, not(windows)))]
+    pub fn waiting(&self) -> usize {
+        self.answered.len()
+    }
     /// Another session is opened. Its history has to be read first.
     pub fn leave(&mut self) {
         self.unread = None;
@@ -85,6 +96,10 @@ fn key(ask: &Ask) -> String {
         Some(event) => event.clone(),
         None => format!("call:{}:{}", ask.agent, ask.call),
     }
+}
+/// The answers that are listed under the id of a call, the oldest first.
+fn answers<'a>(settled: &'a [Value], call: &'a str) -> impl Iterator<Item = &'a Value> {
+    settled.iter().filter(move |row| row["callId"] == *call)
 }
 /// A click on the card of one question. When it arrives, another question or
 /// the next step may have taken the place of the card.
@@ -424,14 +439,35 @@ impl Desktop {
         }
         self.sync_ask(w, cx);
     }
-    /// Whether the history has exactly this answer. Then it was taken.
+    /// The end of the history is there. That has all that came before the
+    /// session was opened.
+    pub fn history_opened(&mut self) {
+        self.approvals.opened(&self.session);
+        let (asks, last) = (self.desk.asks.iter_mut(), self.timeline.last);
+        for ask in asks.filter(|ask| ask.agent == self.session && !ask.busy) {
+            ask.since = ask.since.or(last);
+        }
+    }
+    /// Whether the history has exactly this answer. Then it was taken. Another
+    /// call can have the same id, so only the first result since the question
+    /// was asked counts.
     fn recorded(&self, ask: &Ask) -> bool {
+        let Some(since) = ask.since else {
+            return false;
+        };
         // A record can have an empty id as well.
         if ask.agent != self.session || ask.call.is_empty() {
             return false;
         }
+        // There can be one that is not loaded.
+        let first = self.timeline.before.unwrap_or_default();
+        if first > since.saturating_add(1) {
+            return false;
+        }
         let call = self.timeline.calls.get(&ask.call);
-        let output = call.and_then(|call| serde_json::from_str::<Value>(&call.output).ok());
+        let mut results = call.into_iter().flat_map(|call| &call.results);
+        let result = results.find(|(seq, _)| *seq > since);
+        let output = result.and_then(|(_, text)| serde_json::from_str::<Value>(text).ok());
         output == Some(ask.batch())
     }
     /// Drop the answers that count, with their cards. Nothing else tells that,
@@ -540,8 +576,15 @@ impl Desktop {
             }
         }
     }
-    /// Follow the questions a session continued without.
-    pub fn continued_questions(&mut self, view: &Value, w: &mut Window, cx: &mut Context<Self>) {
+    /// Follow the questions a session continued without. `seq` is the record
+    /// that they belong to.
+    pub fn continued_questions(
+        &mut self,
+        seq: u64,
+        view: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let rows = view["active"].as_array().map_or(&[][..], Vec::as_slice);
         let calls = rows.iter().map(|row| s(&row["callId"]).to_owned());
         self.desk.listed = calls.collect();
@@ -549,12 +592,14 @@ impl Desktop {
         // An answer that came after the session went on is only listed here.
         // So are those to earlier calls, and one of them can have the same id.
         let settled = view["settled"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut known = std::mem::take(&mut self.desk.settled);
+        let of = |ask: &Ask| (ask.agent.clone(), ask.call.clone());
         let listed = |ask: &Ask| {
-            let named = |row: &&Value| row["callId"] == *ask.call;
-            let last = settled.iter().rfind(named);
-            ask.agent == session
-                && !rows.iter().any(|row| named(&row))
-                && last.is_some_and(|row| row["answers"] == ask.batch()["answers"])
+            // The list can be from before the question.
+            let new = ask.event.is_none() || ask.since.is_some_and(|since| since < seq);
+            let before = known.get(&of(ask)).filter(|_| new && ask.agent == session);
+            let next = before.and_then(|before| answers(settled, &ask.call).nth(*before));
+            next.is_some_and(|row| row["answers"] == ask.batch()["answers"])
         };
         self.confirm_answers(|_, ask| listed(ask), w, cx);
         let active: Vec<_> = rows
@@ -615,6 +660,11 @@ impl Desktop {
             }
             self.add_ask(ask, w, cx);
         }
+        for call in &self.desk.listed {
+            let count = answers(settled, call).count();
+            known.insert((session.clone(), call.clone()), count);
+        }
+        self.desk.settled = known;
         self.sync_ask(w, cx);
     }
     /// What is still open will be named again. Only for a question of a tool
@@ -1640,11 +1690,10 @@ mod tests {
     #[test]
     fn an_answer_is_compared_with_new_results_only() {
         let (mut stage, _jobs) = Stage::alone();
-        stage.tell(Update::Interaction(
-            json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
+        let request = json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
             "agentId":"test","request":{"questions":[{"id":"q","question":"?"}],
-                "wait":{"callId":"c"}}}),
-        ));
+                "wait":{"callId":"c"}}});
+        stage.tell(placed(Update::Interaction(request), 900_000));
         stage.act(|app, _, _| app.desk.asks[0].write("typed"));
         stage.tell(Update::Answered(
             "window".into(),
@@ -1655,7 +1704,8 @@ mod tests {
         // Only somebody who looks sees this.
         stage.act(|app, _, _| {
             let mut call = Call::new("c", "ask_user_question", "", 1, 1);
-            (call.output, call.status) = (answer.as_str().into(), Status::Done);
+            call.status = Status::Done;
+            call.results = vec![(900_001, answer.as_str().into())];
             app.timeline.calls.merge(call);
         });
         let ended = |id: &str| {

@@ -57,6 +57,9 @@ pub struct Call {
     pub ended: Option<u64>,
     pub status: Status,
     pub output: Arc<str>,
+    /// What came back under this id, by record. A later call can have the same
+    /// one.
+    pub results: Vec<(u64, Arc<str>)>,
     pub pictures: Vec<Picture>,
     pub meta: Option<Arc<Value>>,
     pub error: String,
@@ -170,6 +173,7 @@ impl Call {
         let d = &e["data"];
         let (turn, step) = (number(&d["turn"]), number(&d["step"]));
         let time = e["time"].as_u64();
+        let returned = |call: &Self| vec![(number(&e["seq"]), call.output.clone())];
         match s(&e["type"]) {
             "tool/call" => {
                 let mut call = Self::new(
@@ -189,6 +193,7 @@ impl Call {
                     .or_else(|| message["source"]["callId"].as_str())?;
                 let mut call = Self::named(id, "", turn, step);
                 call.settle(d, &message["content"], message["isError"] == true, time);
+                call.results = returned(&call);
                 Some(call)
             }
             kind @ ("tool/ptc-dispatch-start" | "tool/ptc-dispatch") => {
@@ -202,6 +207,7 @@ impl Call {
                 call.parent = Some(d["parentCallId"].as_str()?.into());
                 if kind == "tool/ptc-dispatch" {
                     call.settle(d, &d["content"], d["isError"] == true, time);
+                    call.results = returned(&call);
                 } else {
                     call.started = time;
                 }
@@ -242,6 +248,9 @@ impl Call {
         self.turn = self.turn.max(other.turn);
         self.step = self.step.max(other.step);
         self.started = self.started.or(other.started);
+        // An older page comes later.
+        self.results.extend(other.results);
+        self.results.sort_by_key(|(seq, _)| *seq);
         if other.status != Status::Running && self.ended.is_none() {
             self.ended = other.ended;
             self.status = other.status;

@@ -70,6 +70,9 @@ pub struct Ask {
     pub event: Option<String>,
     pub agent: String,
     pub call: String,
+    /// The last record of the session at a time when this was asked already,
+    /// and not answered from here. Its result comes after that.
+    pub since: Option<u64>,
     /// Handle of a deadline that the Harness enforces.
     pub timeout: String,
     pub timed: bool,
@@ -217,6 +220,7 @@ impl Ask {
             event: None,
             agent: agent.into(),
             call: String::new(),
+            since: None,
             timeout: String::new(),
             timed: false,
             form,
@@ -240,6 +244,7 @@ impl Ask {
         let mut ask = Self::new(s(&v["agentId"]), &request["questions"])?;
         ask.event = Some(v["eventId"].as_str()?.into());
         ask.call = s(&request["wait"]["callId"]).into();
+        ask.since = v["position"].as_u64();
         ask.timed = request["wait"]["timed"] == true && !ask.call.is_empty();
         ask.timeout = s(&request["timeout"]["id"]).into();
         Some(ask)

@@ -722,7 +722,7 @@ fn questions_of_two_sessions_stay_apart() {
     let row = continued(&[("call", "?")]);
     stage.act(|app, w, cx| {
         app.session = "other".into();
-        app.continued_questions(&row, w, cx);
+        app.continued_questions(0, &row, w, cx);
     });
     let count = |stage: &mut Stage| stage.act(|app, _, _| app.desk.asks.len());
     assert_eq!(count(&mut stage), 2);
@@ -731,7 +731,7 @@ fn questions_of_two_sessions_stay_apart() {
     // Now both sessions went on.
     stage.act(|app, w, cx| {
         app.session = "test".into();
-        app.continued_questions(&row, w, cx);
+        app.continued_questions(0, &row, w, cx);
     });
     assert_eq!(count(&mut stage), 2);
     assert!(stage.act(|app, _, _| app.desk.asks.iter().all(|ask| ask.event.is_none())));
@@ -1153,7 +1153,7 @@ fn an_answer_that_may_be_late_outlasts_the_connection() {
         // The reply comes before the result, after it, or never.
         for (reply, away) in (0..6).map(|i| (["first", "last", "lost"][i / 2], i % 2 == 0)) {
             let (mut stage, _jobs) = Stage::alone();
-            stage.tell(question("e", "c", "?"));
+            stage.tell(placed(question("e", "c", "?"), 8));
             stage.click("answer-text");
             stage.write("typed");
             stage.click("submit-answer");
@@ -1239,7 +1239,9 @@ fn an_answer_has_to_be_confirmed_once() {
             let rows = json!({"userQuestions":continued(&[("c", "?")])});
             stage.tell(Update::Projections(0, 8, rows));
         } else {
-            stage.tell(question("e", "c", "?"));
+            let open = json!({"active":[{"callId":"c","state":"open","questions":choices("?")}]});
+            stage.tell(Update::Projections(0, 8, json!({"userQuestions":open})));
+            stage.tell(placed(question("e", "c", "?"), 8));
         }
         stage.click("answer-text");
         stage.write("typed");
@@ -1282,29 +1284,213 @@ fn an_answer_has_to_be_confirmed_once() {
     }
 }
 
+/// Write an answer to the question `e`. The Harness takes it, or says later
+/// that it was not the first.
+fn answer_typed(stage: &mut Stage) {
+    stage.click("answer-text");
+    stage.write("typed");
+    stage.click("submit-answer");
+    stage.tell(taken("e"));
+}
+/// What is left of an answer after the Harness says that it came too late.
+fn left_over(stage: &mut Stage) -> String {
+    let over = json!({"type":"cancel","eventId":"e"});
+    stage.tell(Update::Interaction(over));
+    composed(stage).0
+}
+/// What the call `c` returns when its question was answered with a text.
+fn answered_with(text: &str) -> (&'static str, Value) {
+    let text = json!({"answers":[{"id":"q","selected":[],"custom":text}]}).to_string();
+    let message = json!({"toolCallId":"c","content":[{"type":"text","text":text}]});
+    ("tool/result", json!({"turn":90,"step":1,"message":message}))
+}
+const TYPED: &str = "?\ntyped";
+
 /// The id of a call can come again. What is listed for the earlier one says
 /// nothing about this answer, even if it is the same.
 #[test]
 fn an_earlier_answer_does_not_confirm_the_next() {
-    let (mut stage, _jobs) = Stage::alone();
-    let row = |answer: Value| json!({"callId":"c","answers":[answer]});
-    let earlier = row(json!({"id":"q","selected":[],"custom":"typed"}));
-    stage.tell(question("e", "c", "?"));
-    stage.click("answer-text");
-    stage.write("typed");
-    stage.click("submit-answer");
-    let mut list = |seq, active: Value, settled: Value| {
-        let rows = json!({"userQuestions":{"active":active,"settled":settled}});
-        stage.tell(Update::Projections(0, seq, rows));
+    let list = |stage: &mut Stage, (seq, open, texts): (u64, bool, &[&str])| {
+        let open = open.then(|| json!({"callId":"c","state":"open","questions":choices("?")}));
+        let row = |text: &&str| {
+            let answer = json!({"id":"q","selected":[],"custom":text});
+            json!({"callId":"c","answers":[answer]})
+        };
+        let settled: Vec<_> = texts.iter().map(row).collect();
+        let rows = json!({"active":Vec::from_iter(open),"settled":settled});
+        stage.tell(Update::Projections(0, seq, json!({"userQuestions":rows})));
     };
-    let open = json!([{"callId":"c","state":"open","questions":choices("?")}]);
-    list(1, open, json!([earlier]));
-    // Somebody else was faster.
-    let other = row(json!({"id":"q","selected":["no"]}));
-    list(2, json!([]), json!([earlier, other]));
-    let over = json!({"type":"cancel","eventId":"e"});
-    stage.tell(Update::Interaction(over));
-    assert_eq!(composed(&mut stage).0, "?\ntyped");
+    // The lists before the question of record 3, and those after the answer.
+    type Lists = &'static [(u64, bool, &'static [&'static str])];
+    let cases: [(Lists, Lists, &str); 9] = [
+        (&[(3, true, &[])], &[(4, false, &["typed"])], ""),
+        (&[(3, true, &[])], &[(4, false, &["other"])], TYPED),
+        (
+            &[(3, true, &["typed"])],
+            &[(4, false, &["typed", "typed"])],
+            "",
+        ),
+        // Somebody else was faster.
+        (
+            &[(3, true, &["typed"])],
+            &[(4, false, &["typed", "other"])],
+            TYPED,
+        ),
+        // And the next question got the same answer as this one.
+        (&[(3, true, &[])], &[(4, false, &["other", "typed"])], TYPED),
+        // It ended without an answer.
+        (&[(3, true, &["typed"])], &[(4, false, &["typed"])], TYPED),
+        // The list comes after the question, and is still about the earlier
+        // one.
+        (
+            &[(0, true, &[])],
+            &[
+                (1, false, &["typed"]),
+                (2, true, &["typed"]),
+                (4, false, &["typed", "other"]),
+            ],
+            TYPED,
+        ),
+        (
+            &[(0, true, &[])],
+            &[(2, true, &["typed"]), (4, false, &["typed", "typed"])],
+            "",
+        ),
+        // Nobody knows how many there were.
+        (&[], &[(4, false, &["typed"])], TYPED),
+    ];
+    for (i, (before, after, left)) in cases.into_iter().enumerate() {
+        let (mut stage, _jobs) = Stage::alone();
+        before.iter().for_each(|rows| list(&mut stage, *rows));
+        stage.tell(placed(question("e", "c", "?"), 3));
+        answer_typed(&mut stage);
+        after.iter().for_each(|rows| list(&mut stage, *rows));
+        assert_eq!(left_over(&mut stage), left, "{i}");
+    }
+}
+
+/// The same for what is in the history. Only the first result after the
+/// question was asked is that of its call.
+#[test]
+fn the_result_of_another_call_does_not_confirm_an_answer() {
+    let asks = || {
+        let args = json!({"questions":choices("?")}).to_string();
+        let call =
+            json!({"turn":90,"step":1,"callId":"c","name":"ask_user_question","arguments":args});
+        ("tool/call", call)
+    };
+    // A program can ask as well.
+    let inside = |(_, data): (&str, Value)| {
+        let content = &data["message"]["content"];
+        let data = json!({"parentCallId":"d","subCallId":"c","name":"ask_user_question","content":content});
+        ("tool/ptc-dispatch", data)
+    };
+    let cases = [
+        (true, &["typed"][..], ""),
+        (true, &["other"], TYPED),
+        (true, &["other", "typed"], TYPED),
+        // Without a position, nothing tells which one it is.
+        (false, &["typed"], TYPED),
+        (false, &["other"], TYPED),
+    ];
+    for (i, (known, later, left)) in cases.into_iter().cycle().take(10).enumerate() {
+        let (mut stage, _jobs) = Stage::alone();
+        for record in [asks(), answered_with("typed"), asks()] {
+            next(&mut stage, record);
+        }
+        let position = last(&mut stage);
+        let question = question("e", "c", "?");
+        stage.tell(if known {
+            placed(question, position)
+        } else {
+            question
+        });
+        answer_typed(&mut stage);
+        for text in later {
+            let result = answered_with(text);
+            next(&mut stage, if i < 5 { result } else { inside(result) });
+        }
+        assert_eq!(left_over(&mut stage), left, "{i}");
+    }
+    // The first one can be on a page that is not loaded.
+    for (missing, left) in [("typed", ""), ("other", TYPED)] {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.tell(placed(question("e", "c", "?"), 900_003));
+        answer_typed(&mut stage);
+        let epoch = stage.act(|app, w, cx| {
+            app.select("test".into(), w, cx);
+            app.epoch
+        });
+        let mut newest = page_from(900_006, &[answered_with("typed")]);
+        newest.before = Some(900_006);
+        stage.tell(Update::Snapshot(epoch, newest, json!({"asOf":0})));
+        let waiting = |stage: &mut Stage| stage.act(|app, _, _| app.desk.waiting());
+        assert_eq!(waiting(&mut stage), 1, "{missing}");
+        // This one starts with the record after the question.
+        let mut older = page_from(900_004, &[answered_with(missing)]);
+        older.before = Some(900_004);
+        stage.tell(Update::Older(epoch, Ok(older)));
+        assert_eq!(waiting(&mut stage), usize::from(!left.is_empty()));
+        assert_eq!(left_over(&mut stage), left, "{missing}");
+    }
+}
+
+/// A question can come before its session is opened. Then its result comes
+/// after what was read first, unless it was answered even before that.
+#[test]
+fn an_answer_is_confirmed_in_a_session_that_was_opened_later() {
+    let opened = |stage: &mut Stage, session: &str| {
+        stage.act(|app, w, cx| {
+            app.select(session.into(), w, cx);
+            app.epoch
+        })
+    };
+    let read = |stage: &mut Stage, epoch, history| {
+        stage.tell(Update::Snapshot(epoch, history, json!({"asOf":0})));
+    };
+    for (answered, result, left) in [
+        ("after", "typed", ""),
+        ("after", "other", TYPED),
+        ("before", "typed", TYPED),
+        ("meanwhile", "typed", TYPED),
+    ] {
+        let (mut stage, _jobs) = Stage::alone();
+        enter(&mut stage, "other");
+        stage.tell(question("e", "c", "?"));
+        // The records of another session have other numbers.
+        let epoch = opened(&mut stage, "other");
+        read(&mut stage, epoch, page_from(900_000, &[runs("bash", "ls")]));
+        let epoch = opened(&mut stage, "test");
+        match answered {
+            "before" => answer_typed(&mut stage),
+            "meanwhile" => {
+                stage.click("answer-text");
+                stage.write("typed");
+                stage.click("submit-answer");
+            }
+            _ => (),
+        }
+        let history = [answered_with("typed"), runs("bash", "ls")];
+        read(&mut stage, epoch, page(&history));
+        if answered == "after" {
+            answer_typed(&mut stage);
+        }
+        next(&mut stage, answered_with(result));
+        stage.tell(taken("e"));
+        assert_eq!(left_over(&mut stage), left, "{answered} {result}");
+    }
+    // The session is open, and the question comes in front of its history,
+    // which does not have all that came before the question.
+    let (mut stage, _jobs) = Stage::alone();
+    let epoch = opened(&mut stage, "test");
+    stage.tell(placed(question("e", "c", "?"), 900_003));
+    read(&mut stage, epoch, page(&[runs("bash", "ls")]));
+    answer_typed(&mut stage);
+    for record in [answered_with("typed"), runs("bash", "ls")] {
+        next(&mut stage, record);
+    }
+    next(&mut stage, answered_with("other"));
+    assert_eq!(left_over(&mut stage), TYPED);
 }
 
 /// Without the id of a call, there is nothing in the history to compare with.
