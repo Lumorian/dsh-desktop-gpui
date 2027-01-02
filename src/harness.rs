@@ -4,9 +4,10 @@ use crate::{
     calls::Picture,
     pictures::{Attached, PIXELS, Preview},
     place::Place,
+    slash,
     timeline::{Batch, PAGE, Page, Timeline, s},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_channel::Sender;
 use gpui::ImageFormat;
 use reqwest::{blocking::Client, redirect::Policy};
@@ -359,9 +360,15 @@ impl Api {
         ensure!(result["accepted"] == true, "未收到会话入队确认，已保留草稿");
         Ok(result)
     }
-    /// The wire form of a file. The model only sees an image that is sent as
-    /// one, everything else is uploaded and named by its receipt.
+    /// The wire form of a file, which comes before the message or the command.
+    /// Without it, neither of them is sent.
     fn attachment(&self, id: &str, file: &Attached) -> Result<Value> {
+        self.upload(id, file)
+            .map_err(|e| NotSent(e.to_string()).into())
+    }
+    /// The model only sees an image that is sent as one, everything else is
+    /// uploaded and named by its receipt.
+    fn upload(&self, id: &str, file: &Attached) -> Result<Value> {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         let bytes = match &file.content {
@@ -373,14 +380,34 @@ impl Api {
             return Ok(json!({"type":"image","mediaType":format.mime_type(),
                 "name":name,"data":STANDARD.encode(bytes)}));
         }
-        let upload = self.rpc(
-            "fileUploads/upload",
-            json!({"agentId":id,"request":{"name":name,"data":STANDARD.encode(bytes)}}),
-        )?;
-        let receipt = upload["receiptId"]
-            .as_str()
-            .context("Harness 未返回附件凭据")?;
+        let args = json!({"agentId":id,"request":{"name":name,"data":STANDARD.encode(bytes)}});
+        let upload = self.rpc("fileUploads/upload", args);
+        let receipt = upload.and_then(|upload| {
+            let receipt = upload["receiptId"].as_str().map(str::to_owned);
+            receipt.context("Harness 未返回附件凭据")
+        });
+        let receipt = receipt.map_err(|e| anyhow!("附件上传失败，未发送 · {e}"))?;
+        // That can take a while.
+        if let Some(line) = &file.line {
+            let (commands, skills) = self
+                .names(id, line.runs())
+                .map_err(|e| anyhow!("附件已上传，但无法再次核对指令和技能，未发送 · {e}"))?;
+            line.check(&commands, &skills)
+                .map_err(|reason| anyhow!(reason))?;
+        }
         Ok(json!({"type":"file","receiptId":receipt}))
+    }
+    /// What can have the name in a line. For one that runs, skills do not
+    /// matter.
+    fn names(&self, id: &str, runs: bool) -> Result<(Vec<Value>, Vec<Value>)> {
+        let commands = self.rpc("commands/list", json!({"agentId":id}))?;
+        let commands = commands.as_array().cloned().unwrap_or_default();
+        let skills = if runs {
+            Vec::new()
+        } else {
+            slash::skills(self.rpc("skills/list", json!({"request":{"sessionId":id}})))?
+        };
+        Ok((commands, skills))
     }
     /// Save the archive that dsh web offers as a download.
     fn export(&self, session: &str, place: &Place) -> Result<Value> {
@@ -676,6 +703,15 @@ pub(crate) fn open(stream: &str, method: &str, args: Value) -> Message {
             .to_string(),
     )
 }
+/// Nothing was sent, for this reason. A draft can go again as it is.
+#[derive(Debug)]
+pub struct NotSent(pub String);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotSent {}
 #[derive(Debug)]
 struct PageTooLarge;
 impl std::fmt::Display for PageTooLarge {
@@ -943,7 +979,10 @@ fn execute(api: &Api, job: Job) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{Link, Signal};
+    use crate::{
+        slash::{Line, What},
+        terminal::{Link, Signal},
+    };
     use std::{io::Write, sync::mpsc};
     #[test]
     fn settings_keep_their_schema_but_never_a_secret() {
@@ -1336,14 +1375,28 @@ mod tests {
     }
     /// A Harness that takes everything, and what it was asked for.
     fn recorder() -> (Api, mpsc::Receiver<(String, Value)>) {
+        answering(|_| Ok(taken()))
+    }
+    fn taken() -> Value {
+        json!({"receiptId":"receipt","accepted":true})
+    }
+    /// A Harness with an answer or an error for each path. It hangs up instead
+    /// of giving an empty reason.
+    fn answering(
+        answer: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> (Api, mpsc::Receiver<(String, Value)>) {
         let (tx, calls) = mpsc::channel();
         let tx = Mutex::new(tx);
         let api = serve(move |path, body, stream| {
-            let reply = json!({"type":"server-response","rpcId":body["rpcId"],
-                "result":{"ok":true,"value":{"receiptId":"receipt","accepted":true}}});
-            let reply = reply.to_string();
             let args = body["payload"]["args"].clone();
             tx.lock().unwrap().send((path.to_owned(), args)).unwrap();
+            let result = match answer(path) {
+                Ok(value) => json!({"ok":true,"value":value}),
+                Err(reason) if reason.is_empty() => return,
+                Err(reason) => json!({"ok":false,"error":{"message":reason}}),
+            };
+            let reply = json!({"type":"server-response","rpcId":body["rpcId"],"result":result});
+            let reply = reply.to_string();
             let _ = stream.write_all(format!("{}{reply}", head(reply.len())).as_bytes());
         });
         (api, calls)
@@ -1440,6 +1493,158 @@ mod tests {
             assert!(reason.contains("请重新选择") && reason.contains("附件不存在"));
         }
         assert!(calls.try_recv().is_err());
+    }
+    /// Nor when the Harness did not take it. Then a second try is no repetition.
+    #[test]
+    fn nothing_is_sent_when_its_file_was_not_taken() {
+        let folder = Folder::new();
+        let path = folder.0.join("notes.txt");
+        std::fs::write(&path, "text").unwrap();
+        let full = || Err("no space".to_owned());
+        for (answer, reason) in [
+            (full(), "no space"),
+            (Err(String::new()), ""),
+            (Ok(json!({})), "凭据"),
+            (Ok(json!({"receiptId":1})), "凭据"),
+        ] {
+            let (api, calls) = answering(move |path| match path {
+                "/api/fileUploads/upload" => answer.clone(),
+                _ => Ok(taken()),
+            });
+            for job in taking(path.clone()) {
+                let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
+                else {
+                    unreachable!()
+                };
+                let e = result.unwrap_err();
+                let text = e.to_string();
+                assert!(
+                    e.is::<NotSent>() && text.contains("未发送") && text.contains(reason),
+                    "{text}"
+                );
+                let sent = calls.try_iter().map(|(path, _)| path);
+                assert_eq!(Vec::from_iter(sent), ["/api/fileUploads/upload"]);
+            }
+        }
+    }
+    /// An upload can take a while, and the Harness goes by the name in a line.
+    /// Another plugin can have it by then.
+    #[test]
+    fn a_name_is_looked_up_again_after_an_upload() {
+        let command = |id: &str| json!([{"name":"note","definitionId":id,"input":{}}]);
+        let skill = |path: &str| json!({"skills":[{"name":"note","path":path}]});
+        let own = |id: &str| What::Command(id.into(), true);
+        let (none, no_skills) = (json!([]), json!({"skills":[]}));
+        let timeout = || Err("timeout".to_owned());
+        let absent = || Err("skill registry is absent: neither this session's …".to_owned());
+        let cases = [
+            (own("a"), Ok(command("a")), timeout(), ""),
+            (
+                own("a"),
+                Ok(command("b")),
+                timeout(),
+                "不再是写下时的那条指令",
+            ),
+            (
+                own("a"),
+                Ok(none.clone()),
+                timeout(),
+                "当前会话没有这条指令",
+            ),
+            (own("a"), timeout(), timeout(), "timeout"),
+            (What::Text, Ok(none.clone()), Ok(no_skills.clone()), ""),
+            (What::Text, Ok(none.clone()), absent(), ""),
+            (
+                What::Text,
+                Ok(command("a")),
+                Ok(no_skills.clone()),
+                "现在有同名的指令",
+            ),
+            (
+                What::Text,
+                Ok(none.clone()),
+                Ok(skill("a")),
+                "现在有同名的技能",
+            ),
+            (What::Text, Ok(none.clone()), timeout(), "timeout"),
+            (
+                What::Skill("a".into()),
+                Ok(none.clone()),
+                Ok(skill("a")),
+                "",
+            ),
+            (
+                What::Skill("a".into()),
+                Ok(none.clone()),
+                Ok(skill("b")),
+                "不再是写下时的那个技能",
+            ),
+            (
+                What::Skill("a".into()),
+                Ok(none),
+                absent(),
+                "不再是写下时的那个技能",
+            ),
+        ];
+        let folder = Folder::new();
+        let text = folder.0.join("notes.txt");
+        std::fs::write(&text, "text").unwrap();
+        let picture = folder.0.join("picture");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&picture, image::ImageFormat::Png)
+            .unwrap();
+        for (own, commands, skills, problem) in cases {
+            let case = format!("{own:?} {commands:?} {skills:?}");
+            let runs = matches!(own, What::Command(..));
+            let (api, calls) = answering(move |path| match path {
+                "/api/commands/list" => commands.clone(),
+                "/api/skills/list" => skills.clone(),
+                _ => Ok(taken()),
+            });
+            let send = |path: &PathBuf| {
+                let mut file = Attached::read(path.clone());
+                file.line = Some(Line::new("/note look".into(), own.clone()));
+                let id = String::from("session");
+                let args = json!({"agentId":"session","line":"/note look"});
+                let job = match runs {
+                    true => Job::Long(id, "commands/execute", args, Some(file)),
+                    false => Job::Prompt(0, id, "/note look".into(), Some(file), Uuid::nil()),
+                };
+                let (Update::Response(.., result) | Update::Long(.., result)) = execute(&api, job)
+                else {
+                    unreachable!()
+                };
+                (result, Vec::from_iter(calls.try_iter()))
+            };
+            let (result, sent) = send(&text);
+            let last = match runs {
+                true => "/api/commands/execute",
+                false => "/api/session/prompt",
+            };
+            let mut expected = vec!["/api/fileUploads/upload", "/api/commands/list"];
+            // A command comes before a skill, so these do not matter then.
+            expected.extend((!runs).then_some("/api/skills/list"));
+            expected.extend(problem.is_empty().then_some(last));
+            let paths = sent.iter().map(|(path, _)| path.as_str());
+            assert_eq!(Vec::from_iter(paths), expected, "{case}");
+            assert_eq!(sent[1].1, json!({"agentId":"session"}));
+            if let Some((_, args)) = sent.iter().find(|(path, _)| path == "/api/skills/list") {
+                assert_eq!(*args, json!({"request":{"sessionId":"session"}}));
+            }
+            match result {
+                Ok(_) => assert_eq!(problem, "", "{case}"),
+                Err(e) => {
+                    assert!(e.is::<NotSent>(), "{case}: {e}");
+                    let told = !problem.is_empty() && e.to_string().contains(problem);
+                    assert!(told && e.to_string().contains("未发送"), "{case}: {e}");
+                }
+            }
+            // An image goes with the line itself.
+            let (result, sent) = send(&picture);
+            result.unwrap();
+            let paths = sent.iter().map(|(path, _)| path.as_str());
+            assert_eq!(Vec::from_iter(paths), [last], "{case}");
+        }
     }
     /// A reply names its request, and the file belongs to its session.
     #[test]

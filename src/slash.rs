@@ -50,9 +50,14 @@ const KNOWN: [(&str, &str, &str, &str, &str); 6] = [
         "download",
     ),
 ];
-/// What the Harness says about a session that has no skills at all.
-const NO_SKILLS: &str = "skill registry is absent";
-
+/// The skills in a reply. Not every session has them, and then it says so.
+pub fn skills(reply: anyhow::Result<Value>) -> anyhow::Result<Vec<Value>> {
+    match reply {
+        Ok(list) => Ok(list["skills"].as_array().cloned().unwrap_or_default()),
+        Err(e) if e.to_string().contains("skill registry is absent") => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
 fn known(command: &Value) -> Option<usize> {
     let id = s(&command["definitionId"]).strip_prefix("@deepseek-ai/dsh-")?;
     KNOWN.iter().position(|(known, ..)| *known == id)
@@ -98,6 +103,35 @@ impl Meaning {
             What::Command(_, false) if !bare => What::Text,
             What::Command(id, _) => What::Command(id.clone(), true),
             what => what.clone(),
+        }
+    }
+}
+/// A line that begins with a name, and what it stands for. The Harness goes by
+/// the name, so that is looked up again when something took a while.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    text: String,
+    own: What,
+}
+impl Line {
+    pub fn new(text: String, own: What) -> Self {
+        Self { text, own }
+    }
+    /// A command comes before a skill. Then it does not matter which skills
+    /// there are.
+    pub fn runs(&self) -> bool {
+        matches!(self.own, What::Command(..))
+    }
+    /// Says why the line must not be sent, if its name stands for something
+    /// else now.
+    pub fn check(&self, commands: &[Value], skills: &[Value]) -> Result<(), String> {
+        let name = name(&self.text).unwrap_or_default();
+        let what = look_up(commands, skills, name);
+        let name = name.to_owned();
+        let now = Meaning { name, what };
+        match now.of(&self.text) {
+            what if what == self.own => Ok(()),
+            what => Err(changed(&now.name, &self.own, &what)),
         }
     }
 }
@@ -504,21 +538,17 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = match result {
-            Err(e) if e.to_string().contains(NO_SKILLS) => Ok(Value::Null),
-            result => result,
-        };
+        let list = skills(result);
         // That holds for a list that changed in the meantime as well.
-        if result.is_ok() {
+        if list.is_ok() {
             self.slash.skilled.insert(self.session.clone());
         }
         if !self.slash.skills.replied() {
             self.load_lists();
             return;
         }
-        match result {
+        match list {
             Ok(list) => {
-                let list = list["skills"].as_array().cloned().unwrap_or_default();
                 self.slash.skills.now = Some(list);
                 self.names_known(w, cx);
             }
@@ -699,25 +729,30 @@ impl Desktop {
     fn deliver(&mut self, mut sent: Draft, w: &mut Window, cx: &mut Context<Self>) {
         let commands = self.slash.commands.now.as_deref().unwrap_or_default();
         let mut route = route(commands, &sent.text, sent.file.is_some());
-        let mut command = false;
+        let mut line = None;
         if let Some(name) = name(&sent.text) {
             let skills = self.slash.skills.now.as_deref().unwrap_or_default();
-            let meaning = |what| Meaning {
-                name: name.into(),
-                what,
-            };
-            let now = look_up(commands, skills, name);
             let found = self.slash.find(&self.session, &sent.text);
             // From here on, it is what it is sent as.
-            let found = || found.unwrap_or(meaning(What::Text));
+            let found = || {
+                found.unwrap_or(Meaning {
+                    name: name.into(),
+                    what: What::Text,
+                })
+            };
             let own = sent.meant.get_or_insert_with(found).of(&sent.text);
-            let now = meaning(now).of(&sent.text);
-            if own != now {
-                route = Route::Refused(changed(name, &own, &now));
+            let own = Line::new(sent.text.clone(), own);
+            if let Err(reason) = own.check(commands, skills) {
+                route = Route::Refused(reason);
             }
-            command = matches!(own, What::Command(..));
+            line = Some(own);
         }
+        let command = line.as_ref().is_some_and(Line::runs);
         sent.command.get_or_insert(command);
+        // Its upload can take a while. What nobody knows now says nothing then.
+        if let Some(file) = &mut sent.file {
+            file.line = line.filter(|_| !self.slash.open(&sent.text));
+        }
         match route {
             Route::Message => self.prompt(sent, cx),
             Route::Refused(reason) => self.not_sent(sent, reason, cx),
@@ -787,6 +822,7 @@ impl Desktop {
             return;
         };
         let problem = match &result {
+            Err(e) if e.is::<harness::NotSent>() => Some(e.to_string()),
             Err(e) => Some(format!("无法确认指令结果，请查看会话记录 · {e}")),
             Ok(done) if done.is_null() => Some("当前会话没有这条指令".into()),
             // The line can be corrected, and the attachment is not used up.

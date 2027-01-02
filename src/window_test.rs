@@ -5,9 +5,10 @@ use crate::{
     Desktop,
     ask::Wait,
     drafts::Draft,
-    harness::{Job, Update},
+    harness::{Job, NotSent, Update},
     pictures::Attached,
     screens::{Stage, placed, record, result},
+    slash::{Line, What},
     timeline::{Batch, Timeline},
     trace::Entry,
 };
@@ -5641,6 +5642,58 @@ fn a_line_waits_until_its_name_is_known() {
     }
 }
 
+/// Its upload can take a while. What the name in the line stands for goes along,
+/// to be compared after that.
+#[test]
+fn a_file_takes_along_what_its_line_is_for() {
+    // With the request, if it is a command.
+    let sent = |jobs: &Receiver<Job>| {
+        let file = |job| match job {
+            Job::Prompt(_, _, _, file, _) => Some((None, file.unwrap())),
+            Job::Long(id, "commands/execute", _, file) => Some((Some(id), file.unwrap())),
+            _ => None,
+        };
+        jobs.try_iter().find_map(file).unwrap()
+    };
+    let (mut stage, jobs) = Stage::alone();
+    stage.tell(Update::Response("commands/list", 0, Ok(plan(PLAN))));
+    stage.act(|app, w, cx| app.add_file(Attached::read("a.txt".into()), w, cx));
+    let say = |stage: &mut Stage, text: &str| {
+        compose(stage, text);
+        send(stage);
+    };
+    // Nobody knows the skills here, so there is nothing to compare with.
+    say(&mut stage, "/src holds the code");
+    stage.tell(Update::Response(
+        "skills/list",
+        0,
+        Err(anyhow::anyhow!("timeout")),
+    ));
+    assert_eq!(sent(&jobs).1.line, None);
+    reply(&mut stage, false);
+    skills(&mut stage, json!([]));
+    let line = |text: &str, what| Some(Line::new(text.into(), what));
+    for (text, what) in [
+        ("/src holds the code", Some(What::Text)),
+        ("/plan look", Some(What::Command(PLAN.into(), true))),
+        ("look", None),
+    ] {
+        say(&mut stage, text);
+        let (command, file) = sent(&jobs);
+        assert_eq!(command.is_some(), text.starts_with("/plan"));
+        assert_eq!(file.line, what.and_then(|what| line(text, what)), "{text}");
+        if let Some(id) = command {
+            let why = NotSent("「/plan」变了，未发送".into());
+            stage.tell(Update::Long(id, "commands/execute", Err(why.into())));
+            let (text, file, error) = composed(&mut stage);
+            assert_eq!((&*text, &*file), ("/plan look", "a.txt"));
+            assert_eq!(error, "「/plan」变了，未发送", "it did not run");
+        } else {
+            reply(&mut stage, false);
+        }
+    }
+}
+
 /// A plugin can also add a command with that name. A message is not run by
 /// being sent again.
 #[test]
@@ -6101,7 +6154,8 @@ fn planning(stage: &mut Stage, plugin: &str) {
     stage.tell(Update::Response("commands/list", 0, Ok(plan(plugin))));
 }
 fn plan(plugin: &str) -> Value {
-    json!([{"name":"compact"},{"name":"plan","definitionId":plugin,"input":{}}])
+    let input = json!({"attachments":true});
+    json!([{"name":"compact"},{"name":"plan","definitionId":plugin,"input":input}])
 }
 
 /// A button runs a command as well, by a name that another plugin can have.

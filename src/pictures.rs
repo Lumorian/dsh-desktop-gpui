@@ -2,7 +2,7 @@
 //! copies, and only the image in the viewer is decoded at its full size.
 use super::*;
 use crate::view::fill;
-use crate::{calls::Picture, view::*};
+use crate::{calls::Picture, slash::Line, view::*};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
@@ -128,6 +128,8 @@ pub struct Attached {
     /// It was just chosen, and is not read yet. Until then, its draft is not
     /// sent.
     pub reading: bool,
+    /// The line that it is sent with, if that begins with a name.
+    pub line: Option<Line>,
     hash: Option<u64>,
     /// Set when the file is sent as an image, which can be checked before.
     preview: Option<Preview>,
@@ -145,6 +147,7 @@ impl Attached {
             path,
             content: Err("附件还没有读完".into()),
             reading: true,
+            line: None,
             hash: None,
             preview: None,
         }
