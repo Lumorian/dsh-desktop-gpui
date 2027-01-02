@@ -2,6 +2,7 @@
 //! answer and records each decision, so that every client shows the same state.
 //! This draws them and sends the clicks.
 use super::*;
+use crate::sheet::visible;
 use crate::view::fill;
 use crate::view::*;
 use gpui_component::input::Input;
@@ -70,6 +71,11 @@ pub fn face(card: &Value, decision: &Value, found: Option<&Value>) -> Face {
             Some("dismissed") => face.status = "已忽略",
             Some(_) => (),
         },
+    }
+    // The user agrees to what these say.
+    let texts = [&mut face.title, &mut face.text, &mut face.content];
+    for text in texts.into_iter().chain(&mut face.builds) {
+        *text = visible(text).into_owned();
     }
     face
 }
@@ -733,6 +739,18 @@ mod tests {
     }
     fn verbs(face: &Face) -> Vec<&'static str> {
         face.actions.iter().map(|(verb, ..)| *verb).collect()
+    }
+    #[test]
+    fn a_card_shows_every_character() {
+        let (odd, shown) = ("a\u{202e}b", r"a\u{202e}b");
+        let card = json!({"action":"create_personalized_page","title":odd,"brief":odd,
+            "details":{"slot":"page","initialContent":odd}});
+        let card = face(&card, &Value::Null, None);
+        assert_eq!([card.title, card.text, card.content], [shown; 3]);
+        let found = json!({"status":"installable","title":odd,"description":odd});
+        let blocked = json!({"phase":"failed","data":{"pendingBuilds":[odd]}});
+        let card = face(&plugin(), &blocked, Some(&found));
+        assert_eq!([&card.title, &card.text, &card.builds[0]], [shown; 3]);
     }
     /// Until the catalog replied, the same button could install something.
     #[test]

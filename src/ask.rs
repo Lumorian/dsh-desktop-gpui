@@ -1,7 +1,7 @@
 //! Decisions a running session waits for: questions, plan reviews and
 //! consent. The rules for an answer follow dsh web, so both clients send the
 //! same reply for the same clicks.
-use crate::timeline::s;
+use crate::{sheet::visible, timeline::s};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -103,6 +103,10 @@ pub struct Ask {
 fn local(v: &Value) -> Option<&str> {
     v["zh"].as_str().or_else(|| v["en"].as_str())
 }
+/// A text that is only shown, and not sent back.
+fn shown(v: &Value) -> String {
+    visible(s(v)).into()
+}
 
 /// `(Recommended)` marks a choice. The suffix is not part of the answer.
 fn recommendation(label: &str) -> (&str, bool) {
@@ -140,16 +144,16 @@ impl Question {
                 let label = if labels.contains(&short) { full } else { short };
                 Choice {
                     label: label.into(),
-                    description: s(&option["description"]).into(),
+                    description: shown(&option["description"]),
                     recommended,
                 }
             })
             .collect();
         Self {
             id: s(&v["id"]).into(),
-            header: s(&v["header"]).into(),
-            text: s(&v["question"]).into(),
-            detail: s(&v["detail"]).into(),
+            header: shown(&v["header"]),
+            text: shown(&v["question"]),
+            detail: shown(&v["detail"]),
             choices,
             multiple: v["multiSelect"] == true,
         }
@@ -200,10 +204,10 @@ impl Ask {
             "approval" if single && label("approve").is_some() && label("reject").is_some() => {
                 let display = &intent["display"];
                 if let Some(text) = local(&display["question"]) {
-                    questions[0].text = text.into();
+                    questions[0].text = visible(text).into();
                 }
                 if let Some(text) = local(&display["detail"]) {
-                    questions[0].detail = text.into();
+                    questions[0].detail = visible(text).into();
                 }
                 let remember = &intent["remember"];
                 Form::Consent {
@@ -213,7 +217,7 @@ impl Ask {
                         .as_str()
                         .zip(remember["reject"].as_str())
                         .map(|(approve, reject)| (approve.into(), reject.into())),
-                    subject: s(&intent["subject"]["name"]).into(),
+                    subject: shown(&intent["subject"]["name"]),
                 }
             }
             _ => Form::Questions,
@@ -595,6 +599,38 @@ mod tests {
             (label(&ask, true), label(&ask, false)),
             (json!("Y!"), json!("N!"))
         );
+    }
+    /// The user agrees to what these say. An answer names a choice as it is.
+    #[test]
+    fn a_question_shows_every_character() {
+        let (odd, shown) = ("a\u{202e}b", r"a\u{202e}b");
+        let question = json!({"id":"q","header":odd,"question":odd,"detail":odd,
+            "options":[{"label":odd,"description":odd}]});
+        let mut ask = Ask::request(&request(json!([question]))).unwrap();
+        let read = ask.question();
+        for text in [
+            &read.header,
+            &read.text,
+            &read.detail,
+            &read.choices[0].description,
+        ] {
+            assert_eq!(text, shown);
+        }
+        ask.choose(0);
+        assert_eq!(
+            ask.answer().unwrap()["answers"][0]["selected"],
+            json!([odd])
+        );
+        let text = json!({"zh":odd});
+        let consent = json!({"id":"q","question":"?","intent":{"kind":"approval","approve":"Y",
+            "reject":"N","subject":{"name":odd},"display":{"question":text,"detail":text}}});
+        let ask = Ask::request(&request(json!([consent]))).unwrap();
+        let Form::Consent { subject, .. } = &ask.form else {
+            panic!("{:?}", ask.form);
+        };
+        for text in [subject, &ask.question().text, &ask.question().detail] {
+            assert_eq!(text, shown);
+        }
     }
     #[test]
     fn working_on_an_answer_stops_the_clock() {

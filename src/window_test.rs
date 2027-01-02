@@ -638,6 +638,82 @@ fn a_request_can_be_read_to_its_end() {
     assert!(text.contains(&path) && text.contains("new_string"));
 }
 
+/// A character that is not drawn, or turns the others around, could hide what
+/// somebody agrees to.
+#[test]
+fn a_decision_shows_every_character() {
+    let (odd, shown) = ("a\u{202e}b", r"a\u{202e}b");
+    let (mut stage, _jobs) = Stage::alone();
+    let args = json!({"file_path":odd,"old_string":"a","new_string":odd});
+    guarded(&mut stage, "a", "edit", args);
+    stage.act(|app, _, _| app.approvals.items[0]["request"]["reason"] = json!(odd));
+    assert!(stage.shows(&format!("text 编辑文件 · {shown}")));
+    assert!(stage.shows(&format!("text {shown}")), "the reason");
+    stage.click("full-request");
+    let (title, text) = stage.act(|app, _, _| {
+        let detail = app.detail.as_ref().unwrap();
+        (detail.title.clone(), detail.text.clone())
+    });
+    assert_eq!(title, shown);
+    assert_eq!(text.matches(shown).count(), 2, "{text}");
+    assert!(!text.contains(odd));
+
+    let (mut stage, jobs) = Stage::alone();
+    let questions = json!([{"id":"q","question":"?","options":[{"label":odd}]}]);
+    stage.tell(Update::Interaction(
+        json!({"type":"waterfall","event":"user-questions/request","eventId":"q",
+        "agentId":"test","request":{"questions":questions,"wait":{"callId":"c"}}}),
+    ));
+    assert!(stage.shows(&format!("text {shown}")), "the choice");
+    stage.click("choice-0");
+    stage.click("submit-answer");
+    let sent = requests(&jobs);
+    let answer = &sent.last().unwrap().1["outcome"]["value"]["answers"][0];
+    assert_eq!(answer["selected"], json!([odd]), "{sent:?}");
+
+    let (mut stage, _jobs) = Stage::alone();
+    open_plugins(&mut stage);
+    stage.click("add-bundle");
+    let about = format!("about {odd}");
+    let found = json!({"status":"accepted","kind":"tarball","bundle":{},"name":odd,
+        "version":odd,"host":odd,"description":about});
+    plugins(&mut stage, ("x.tgz", "pluginManager/inspect", found));
+    for text in [
+        shown.to_owned(),
+        format!("v{shown}"),
+        format!("下载自 {shown}"),
+        format!("about {shown}"),
+    ] {
+        assert!(stage.shows(&format!("text {text}")), "{text}");
+    }
+    let script = format!("script {odd}");
+    let blocked = json!({"application":"failed","stage":"install","target":"x.tgz",
+        "packageResult":{"kind":"build-blocked"},"pendingBuilds":[script]});
+    plugins(
+        &mut stage,
+        ("x.tgz", "pluginManager/installBundle", blocked),
+    );
+    assert!(stage.shows(&format!("text script {shown}")));
+    // To enable a plugin is to let it run. It chooses its title by itself.
+    let list = json!([{"name":"odd","source":odd,"installed":true,"meta":{"title":{"zh":odd}}}]);
+    stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
+    stage.click("switch-odd");
+    let asked = format!("启用 {shown}？插件在本机以你的权限运行，并写入共享配置。");
+    for text in [asked, format!("包名 odd · 来源 {shown}")] {
+        assert!(stage.shows(&format!("text {text}")), "{text}");
+    }
+    // It is gone from the list.
+    let list = json!([{"name":odd,"installed":true}]);
+    stage.tell(Update::Response("pluginManager/listBundles", 0, Ok(list)));
+    stage.click(&format!("switch-{odd}"));
+    stage.tell(Update::Response(
+        "pluginManager/listBundles",
+        0,
+        Ok(json!([])),
+    ));
+    assert!(stage.shows(&format!("about 包名 {shown}")));
+}
+
 /// A question that the session waits for. The first choice is preselected.
 fn question(event: &str, call: &str, text: &str) -> Update {
     Update::Interaction(

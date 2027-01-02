@@ -5,6 +5,7 @@ use crate::view::fill;
 use crate::{
     form,
     markdown::{self, Block},
+    sheet::visible,
     view::*,
 };
 use gpui_component::input::Input;
@@ -193,13 +194,13 @@ fn group(v: &Value) -> Option<&'static str> {
     None
 }
 fn name_of(v: &Value) -> String {
-    localized(&v["meta"]["title"])
-        .unwrap_or_else(|| s(&v["name"]))
-        .to_owned()
+    let title = localized(&v["meta"]["title"]);
+    visible(title.unwrap_or_else(|| s(&v["name"]))).into_owned()
 }
 /// Which package it really is, beside the title that it chose for itself.
 fn identity(v: &Value) -> String {
-    format!("包名 {} · 来源 {}", s(&v["name"]), source_of(v))
+    let text = format!("包名 {} · 来源 {}", s(&v["name"]), source_of(v));
+    visible(&text).into_owned()
 }
 fn source_of(v: &Value) -> String {
     public_address(match (s(&v["source"]), s(&v["installTarget"]["spec"])) {
@@ -305,7 +306,8 @@ impl Desktop {
     fn asked(&self) -> Option<(String, String)> {
         let (name, change) = self.bundles.confirm.as_ref()?;
         let found = self.bundles.items.iter().find(|item| item["name"] == *name);
-        let title = found.map(name_of).unwrap_or_else(|| name.clone());
+        let plain = visible(name);
+        let title = found.map_or_else(|| plain.to_string(), name_of);
         let text = match change {
             Change::Enable(true) => {
                 format!("启用 {title}？插件在本机以你的权限运行，并写入共享配置。")
@@ -313,7 +315,7 @@ impl Desktop {
             Change::Enable(false) => format!("停用 {title}？使用它的会话会失去相应功能。"),
             Change::Remove => format!("卸载 {title}？插件文件会从当前配置中移除。"),
         };
-        let about = found.map_or_else(|| format!("包名 {name}"), identity);
+        let about = found.map_or_else(|| format!("包名 {plain}"), identity);
         Some((text, about))
     }
     pub fn change_bundle(&mut self, cx: &mut Context<Self>) {
@@ -537,7 +539,8 @@ impl Desktop {
         if let Some(asked) = self.asked() {
             let (text, about) = asked.clone();
             let id = SharedString::from(format!("{text} {about}"));
-            let question = col().flex_1().min_w_0().gap_1().child(text);
+            let question = div().mark(format!("text {text}")).child(text);
+            let question = col().flex_1().min_w_0().gap_1().child(question);
             return Some(
                 base(0xfff6e0).child(
                     row()
@@ -589,11 +592,12 @@ impl Desktop {
                     let risk = "允许后，脚本会以你的权限在本机运行，授权保存在当前 profile，之后不再询问。\
                                 只在信任这些包时允许。";
                     x.child("以下包声明了安装脚本，pnpm 默认不运行：")
-                        .child(col().font_family(chat::mono(cx)).children(
-                            builds
-                                .iter()
-                                .map(|name| div().mark(format!("text {name}")).child(name.clone())),
-                        ))
+                        .child(col().font_family(chat::mono(cx)).children(builds.iter().map(
+                            |name| {
+                                let name = visible(name).into_owned();
+                                div().mark(format!("text {name}")).child(name)
+                            },
+                        )))
                         .child(small(risk).mark(format!("text {risk}")))
                         .child(
                             row().child(
@@ -708,6 +712,10 @@ impl Desktop {
         };
         // An address can look as if it named another one.
         let host = found["host"].as_str().map(|host| format!("下载自 {host}"));
+        let host = host.map(|text| visible(&text).into_owned());
+        let about = s(&found["description"]);
+        let texts = [version.as_str(), title.as_str(), about];
+        let [version, title, about] = texts.map(|text| visible(text).into_owned());
         let target = target(spec, found);
         // The same for a package that was checked again.
         let asked = SharedString::from(target.to_string());
@@ -731,7 +739,7 @@ impl Desktop {
                                 }),
                         )
                         .children(host.map(|text| whole(text.clone()).mark(format!("text {text}"))))
-                        .child(small(s(&found["description"]).to_owned()))
+                        .child(small(about.clone()).mark(format!("text {about}")))
                         .when(found["bundle"].is_null(), |x| {
                             x.child(small("下载后才能确认它是不是插件。"))
                         }),

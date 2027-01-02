@@ -2,11 +2,12 @@
 //! decoder, so drawing a row costs about as much as drawing plain text, and no
 //! block can force the list to shape a complete file.
 use crate::highlight::{Painter, Spans};
+use crate::sheet::visible;
 use crate::timeline::{BLOCK, LINES, split_point};
 use gpui::SharedString;
 pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 /// Longer code stays plain. Coloring it would delay the whole page.
 const MAX_COLORED: usize = 256 * 1024;
@@ -274,8 +275,17 @@ struct Builder {
     heading: Option<u8>,
     code: Option<(SharedString, String)>,
     table: Option<Grid>,
+    /// Write out the characters that are not seen.
+    plain: bool,
 }
 impl Builder {
+    fn shown<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.plain {
+            visible(text)
+        } else {
+            text.into()
+        }
+    }
     fn emit(&mut self, kinds: impl IntoIterator<Item = Kind>) {
         let mut start = self.start.take();
         let mut marker = self.marker.take();
@@ -429,7 +439,7 @@ impl Builder {
             Tag::CodeBlock(kind) => {
                 self.begin(range.start);
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.trim().to_owned(),
+                    CodeBlockKind::Fenced(info) => self.shown(info.trim()).into_owned(),
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code = Some((lang.into(), String::new()));
@@ -524,8 +534,9 @@ impl Builder {
             TagEnd::Link | TagEnd::Image => {
                 if let Some((start, url)) = self.inline.target.pop() {
                     if self.inline.text.len() == start {
+                        let text = self.shown(&url);
                         self.inline.push(
-                            &url,
+                            &text,
                             Mark {
                                 link: true,
                                 ..Mark::default()
@@ -547,10 +558,13 @@ impl Builder {
         match event {
             Event::Start(tag) => self.open(tag, range, source),
             Event::End(tag) => self.close(tag),
-            Event::Text(text) => match &mut self.code {
-                Some((_, code)) => code.push_str(&text),
-                None => self.inline.push(&text, mark),
-            },
+            Event::Text(text) => {
+                let text = self.shown(&text);
+                match &mut self.code {
+                    Some((_, code)) => code.push_str(&text),
+                    None => self.inline.push(&text, mark),
+                }
+            }
             Event::Code(text) => self.inline.push(&text, Mark { code: true, ..mark }),
             Event::InlineMath(text) | Event::DisplayMath(text) => {
                 self.inline.push(text.trim(), Mark { math: true, ..mark });
@@ -580,6 +594,9 @@ thread_local! {
 /// Blocks with the source each one covers. Joining the ranges gives back the
 /// complete source, so copying a reply returns the original Markdown.
 pub fn parse(source: &str) -> Vec<(Range<usize>, Block)> {
+    read(source, Builder::default())
+}
+fn read(source: &str, mut builder: Builder) -> Vec<(Range<usize>, Block)> {
     #[cfg(test)]
     PARSED.set(PARSED.get() + source.len());
     let options = Options::ENABLE_TABLES
@@ -587,7 +604,6 @@ pub fn parse(source: &str) -> Vec<(Range<usize>, Block)> {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH;
-    let mut builder = Builder::default();
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         builder.event(event, range, source);
     }
@@ -674,8 +690,19 @@ pub fn color_on(
 
 /// The first blocks of a text with their colors, which are slow for long code.
 pub fn colored(source: &str, most: usize) -> Vec<Block> {
+    paint(parse(source).into_iter().take(most))
+}
+/// The same for all of a text that the user agrees to. They see every
+/// character, also one that it only names, such as `&#8203;`.
+pub fn agreed(source: &str) -> Vec<Block> {
+    let builder = Builder {
+        plain: true,
+        ..Builder::default()
+    };
+    paint(read(&visible(source), builder).into_iter())
+}
+fn paint(blocks: impl Iterator<Item = (Range<usize>, Block)>) -> Vec<Block> {
     let mut carry = None;
-    let blocks = parse(source).into_iter().take(most);
     let blocks = blocks.map(|(_, mut block)| {
         color(&mut block, &mut carry);
         block
@@ -789,6 +816,45 @@ mod tests {
         assert_eq!(badge.links, [(0..6, "https://a.b/ci".into())]);
         // Nobody writes this, but it must not stop the program.
         rich(&format!("{}a{}", "**".repeat(300), "**".repeat(300)));
+    }
+    /// The source of these has no character that is hidden.
+    #[test]
+    fn what_the_user_agrees_to_shows_every_character() {
+        let odd = "a&#x202e;b&#8203;&NoBreak;c";
+        let shown = r"a\u{202e}b\u{200b}\u{2060}c";
+        let texts = |block: &Block| match &block.kind {
+            Kind::Text(rich) | Kind::Heading(_, rich) => vec![rich.text.clone()],
+            Kind::Code(code) => vec![code.lang.clone(), code.text.clone()],
+            Kind::Table(table) => {
+                let cells = table.head.iter().chain(table.rows.iter().flatten());
+                cells.map(|cell| cell.text.clone()).collect()
+            }
+            Kind::Rule => Vec::new(),
+        };
+        for (source, times) in [
+            (format!("x **{odd}** y"), 1),
+            (format!("# {odd}"), 1),
+            (format!("- [{odd}](http://a.b)"), 1),
+            (format!("| {odd} |\n| - |\n| {odd} |"), 2),
+            (format!("![](<{odd}>)"), 1),
+            (format!("```{odd}\nx\n```"), 1),
+        ] {
+            let all: Vec<_> = agreed(&source).iter().flat_map(texts).collect();
+            let all = all.join("\n");
+            assert_eq!(all.matches(shown).count(), times, "{source}: {all}");
+            assert!(!all.contains(['\u{202e}', '\u{200b}', '\u{2060}']), "{all}");
+        }
+        let bold = agreed(&format!("x **{odd}** y"));
+        let Kind::Text(bold) = &bold[0].kind else {
+            panic!("{bold:?}");
+        };
+        assert_eq!(marked(bold, |mark| mark.bold), [shown]);
+        // In code, a name is only a name.
+        for (text, shown) in [(odd, odd), ("a\u{202e}b", r"a\u{202e}b")] {
+            let code = agreed(&format!("`{text}`\n\n```\n{text}\n```"));
+            let all: Vec<_> = code.iter().flat_map(texts).collect();
+            assert_eq!(all, [shown, "", shown]);
+        }
     }
     #[test]
     fn chinese_punctuation_and_ranges() {

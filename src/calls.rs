@@ -1,6 +1,9 @@
 //! One tool call, joined from the records that announce, start, approve and
 //! settle it. Chat and the trace draw the same state.
-use crate::timeline::{clip, s};
+use crate::{
+    sheet::visible,
+    timeline::{clip, s},
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -115,7 +118,7 @@ fn target(name: &str, raw: &str) -> String {
             .unwrap_or_default(),
         (_, text) => text.unwrap_or_default(),
     };
-    clip(text, 160)
+    clip(&visible(text), 160)
 }
 
 fn text_of(content: &Value) -> String {
@@ -605,6 +608,8 @@ mod tests {
             "a.rs"
         );
         assert!(name("bash", json!({"command":"中".repeat(9000)})).len() < 200);
+        let odd = json!({"command":"\u{200b}ls \u{202e}a"});
+        assert_eq!(name("bash", odd), r"\u{200b}ls \u{202e}a");
         assert_eq!(target("bash", "{\"command\":"), "");
     }
 }

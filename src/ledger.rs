@@ -675,7 +675,7 @@ impl Desktop {
         let written = record.kind == Kind::Assistant;
         let build = move || match (&source, tab) {
             (Some(call), Tab::Summary) => sheet::of_call(call),
-            (Some(call), Tab::Input) => Sheet::json_or_text(&call.raw),
+            (Some(call), Tab::Input) => Sheet::input(&call.raw),
             (Some(call), Tab::Output) if call.status == Status::Failed => Sheet::failure(call),
             (Some(call), Tab::Output) => Sheet::json_or_text(&call.output),
             (Some(_), Tab::Schema) => match &shape {
@@ -906,5 +906,14 @@ mod tests {
         stage.poke(|app, _, _| app.ledger.sheet.as_mut().unwrap().lines = Default::default());
         stage.tell(nested());
         assert_eq!(shown(&mut stage), "");
+    }
+    #[test]
+    fn the_input_of_a_call_shows_every_character() {
+        let (mut stage, _jobs) = Stage::alone();
+        stage.call("bash", json!({"command":"a\u{202e}b"}), None);
+        stage.act(|app, w, cx| app.show_in_trace(&"c".into(), w, cx));
+        stage.click("tab-input");
+        let shown = stage.act(|app, _, _| app.ledger.inspected());
+        assert!(shown.contains(r"a\u{202e}b"), "{shown}");
     }
 }

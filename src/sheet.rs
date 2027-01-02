@@ -9,7 +9,7 @@ use crate::{
 use gpui::SharedString;
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 /// Longer lines are cut on screen. Copying always returns the full text.
 const WIDTH: usize = 2000;
@@ -116,7 +116,16 @@ impl Sheet {
         let text = serde_json::to_string_pretty(value).unwrap_or_default();
         Self::code(&text, "json", None)
     }
-    /// Arguments and results are JSON more often than not.
+    /// The arguments of a call, with every character that they have.
+    pub fn input(raw: &str) -> Self {
+        let value = parsed(raw).and_then(|value| serde_json::to_string_pretty(&value).ok());
+        let text = value.as_deref().unwrap_or(raw);
+        Self {
+            copy: quiet(raw.into()),
+            ..Self::code(&visible(text), "json", None)
+        }
+    }
+    /// Results are JSON more often than not.
     pub fn json_or_text(text: &str) -> Self {
         match parsed(text) {
             Some(value) => Self {
@@ -139,18 +148,22 @@ impl Sheet {
         }
         sheet
     }
+    /// Every character is seen in it. The number of one that is hidden can also
+    /// stand in a text, so what is shown does not tell what changes.
     pub fn diff(old: &str, new: &str, language: &str) -> Self {
         let mut sheet = Self::default();
         if old.len() + new.len() > MAX_DIFF {
             for (text, tint) in [(old, Tint::Removed), (new, Tint::Added)] {
-                sheet.lines.extend(Self::plain(text, tint).lines);
+                sheet.lines.extend(Self::plain(&visible(text), tint).lines);
             }
         } else {
-            let diff = TextDiff::from_lines(old, new);
+            let sides = [old, new].map(|text| text.split_inclusive('\n').collect::<Vec<_>>());
+            let diff = TextDiff::from_slices(&sides[0], &sides[1]);
             // Each side keeps its own parser state.
             let mut painters = [Painter::new(language), Painter::new(language)];
-            let mut paint =
-                |side: usize, line: &str, tint| colored(line, painters[side].as_mut(), tint);
+            let mut paint = |side: usize, line: &str, tint| {
+                colored(&visible(line), painters[side].as_mut(), tint)
+            };
             let mut hidden = 0;
             let changes: Vec<_> = diff.iter_all_changes().collect();
             for (i, change) in changes.iter().enumerate() {
@@ -402,18 +415,69 @@ fn terminal_line(text: &str, mut inks: Vec<(Range<usize>, Ink)>) -> Line {
     row
 }
 
+/// A text in which every character can be seen. One that is not drawn, or that
+/// changes the order of the others, is written as its number.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    if !text.contains(hidden) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len() + 32);
+    let (mut last, mut rest) = ('\0', text.chars().peekable());
+    while let Some(c) = rest.next() {
+        let next = rest.peek();
+        let usual = match c {
+            '\r' => next == Some(&'\n'),
+            // It makes an emoji of the one before, if that can be one.
+            '\u{fe0e}' | '\u{fe0f}' => match last {
+                '#' | '*' | '0'..='9' => next == Some(&'\u{20e3}'),
+                '©' | '®' | '〰' | '〽' | '㊗' | '㊙' => true,
+                '\u{203c}'..='\u{2b55}' | '\u{1f000}'..='\u{1faff}' => !hidden(last),
+                _ => false,
+            },
+            c => !hidden(c),
+        };
+        if usual {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_default());
+        }
+        last = c;
+    }
+    shown.into()
+}
+fn hidden(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' => true,
+        '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' => true,
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}' => true,
+        c => c.is_control(),
+    }
+}
+/// The same for all texts in a value.
+fn reveal(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = visible(text).into_owned(),
+        Value::Array(values) => values.iter_mut().for_each(reveal),
+        Value::Object(fields) => fields.values_mut().for_each(reveal),
+        _ => (),
+    }
+}
+
 /// The complete arguments of a call, for reading. Escaped line breaks would
 /// hide what a script does.
 pub fn arguments(raw: &str) -> String {
     let Ok(Value::Object(fields)) = serde_json::from_str(raw) else {
-        return raw.into();
+        return visible(raw).into();
     };
     let fields = fields.iter().map(|(name, value)| match value {
         Value::String(text) if text.contains('\n') => format!("{name}:\n{text}\n"),
         Value::String(text) => format!("{name}: {text}\n"),
         value => format!("{name}: {value:#}\n"),
     });
-    fields.collect()
+    visible(&fields.collect::<String>()).into()
 }
 
 /// All of a call as text, for lines that are too long to be drawn. Some of
@@ -449,7 +513,11 @@ fn output_of(call: &Call) -> Arc<str> {
 
 /// Everything one call has to show, in the order dsh web shows it.
 pub fn of_call(call: &Call) -> Sheet {
-    let args: Value = serde_json::from_str(&call.raw).unwrap_or_default();
+    let mut args: Value = serde_json::from_str(&call.raw).unwrap_or_default();
+    // Nobody can judge what they do not see. A diff cares for that by itself.
+    if !matches!(call.name.as_str(), "edit" | "write") {
+        reveal(&mut args);
+    }
     let empty = Value::Null;
     let meta = call.meta.as_deref().unwrap_or(&empty);
     let mut sheet = Sheet::default();
@@ -467,7 +535,7 @@ pub fn of_call(call: &Call) -> Sheet {
             }
         }
         _ if failed => {
-            sheet.extend(Sheet::json_or_text(&call.raw));
+            sheet.extend(Sheet::input(&call.raw));
             sheet.title("错误");
             sheet.extend(Sheet::failure(call));
         }
@@ -559,7 +627,7 @@ pub fn of_call(call: &Call) -> Sheet {
         _ => {
             if args != Value::Null && args != serde_json::json!({}) {
                 sheet.title("参数");
-                sheet.extend(Sheet::json(&args));
+                sheet.extend(Sheet::input(&call.raw));
             }
             if !call.output.is_empty() {
                 sheet.title("结果");
@@ -675,6 +743,110 @@ mod tests {
             "{\"command\": \"unfinished"
         );
         assert!(Line::new(&long, Tint::Plain).cut && !Line::new("x", Tint::Plain).cut);
+    }
+    /// What is not drawn, or turns the others around, could hide something.
+    #[test]
+    fn a_character_that_nobody_would_see_is_written_out() {
+        for usual in [
+            "中文 é e\u{301} 한글\n\t𝒜\r\n",
+            "⚠\u{fe0f} 1\u{fe0f}\u{20e3} ↩\u{fe0e} 🖥\u{fe0f} ㊗\u{fe0f} ©\u{fe0f}",
+            "a\u{a0}b\u{3000}\\u{202e}",
+        ] {
+            assert_eq!(visible(usual), usual);
+        }
+        for (text, shown) in [
+            ("a\u{202e}b\u{2066}", r"a\u{202e}b\u{2066}"),
+            ("\u{feff}a\u{200b}\u{ad}", r"\u{feff}a\u{200b}\u{ad}"),
+            ("a\rb\u{1b}[8m\0\r", r"a\rb\u{1b}[8m\u{0}\r"),
+            ("a\u{2028}b\u{85}c", r"a\u{2028}b\u{85}c"),
+            ("a\u{fe0f}", r"a\u{fe0f}"),
+            ("⚠\u{fe0f}\u{fe0f}", "⚠\u{fe0f}\\u{fe0f}"),
+            // Only some can become an emoji.
+            ("中\u{fe0f}é\u{fe0e}", r"中\u{fe0f}é\u{fe0e}"),
+            ("1\u{fe0f}x\u{fe0f}\u{20e3}", "1\\u{fe0f}x\\u{fe0f}\u{20e3}"),
+            (
+                "x\u{e0061}\u{e0101}\u{3164}",
+                r"x\u{e0061}\u{e0101}\u{3164}",
+            ),
+        ] {
+            assert_eq!(visible(text), shown);
+        }
+        let others = "\u{34f}\u{61c}\u{115f}\u{17b4}\u{180e}\u{200d}\u{2060}\u{fe00}\u{ffa0}\
+                      \u{fff9}\u{1bca0}\u{1d173}\u{7f}";
+        for c in others.chars() {
+            assert_eq!(
+                visible(&format!("中{c}")),
+                format!("中{}", c.escape_unicode())
+            );
+        }
+    }
+    #[test]
+    fn a_call_shows_every_character_that_it_asks_for() {
+        let odd = "a\u{202e}b\u{200b}c";
+        let shown = r"a\u{202e}b\u{200b}c";
+        let clear = |text: &str| text.contains(shown) && !text.contains(['\u{202e}', '\u{200b}']);
+        for (name, args) in [
+            ("bash", json!({"command":odd})),
+            ("run_code", json!({"code":odd})),
+            ("write", json!({"file_path":"a.rs","content":odd})),
+            ("edit", json!({"old_string":odd,"new_string":""})),
+            ("edit", json!({"old_string":"","new_string":odd})),
+            ("apply_patch", json!({"input":format!("+{odd}")})),
+            ("todo_write", json!({"todos":[{"content":odd}]})),
+            ("ask_user_question", json!({"questions":[{"question":odd}]})),
+            ("exit_plan_mode", json!({"plan":odd})),
+            ("other", json!({"deep":[{"text":odd}]})),
+            ("other", json!({odd:1})),
+        ] {
+            let mut call = Call::new("a", name, &args.to_string(), 1, 1);
+            for status in [crate::calls::Status::Running, crate::calls::Status::Failed] {
+                call.status = status;
+                let sheet = of_call(&call);
+                valid(&sheet);
+                assert!(clear(&text(&sheet).join("\n")), "{name} {status:?}");
+                assert_eq!(sheet.copy, copy_of(&call), "{name}");
+            }
+            assert!(clear(&arguments(&call.raw)), "{name}");
+            assert!(clear(&whole(&call)), "{name}");
+        }
+        // The arguments can be no JSON at all.
+        assert!(clear(&arguments(odd)));
+        let mut call = Call::new("a", "other", odd, 1, 1);
+        call.status = crate::calls::Status::Failed;
+        assert!(clear(&text(&of_call(&call)).join("\n")));
+        // Afterwards it is the same change.
+        let mut call = Call::new("a", "write", &json!({"content":odd}).to_string(), 1, 1);
+        assert_eq!(&*of_call(&call).copy, odd, "the text itself stays as it is");
+        let diff = json!({"path":"a.rs","oldText":odd,"newText":format!("{odd}\n{odd}")});
+        call.meta = Some(Arc::new(json!({"diffs":[diff]})));
+        assert!(clear(&text(&of_call(&call)).join("\n")));
+    }
+    /// The number of a hidden character can also stand in the text itself.
+    #[test]
+    fn a_change_of_how_a_character_is_written_is_shown() {
+        for (old, new) in [
+            ("x\u{202e}y\n", "x\\u{202e}y\n"),
+            ("x\\u{202e}y", "x\u{202e}y"),
+            ("a\rb", "a\\rb"),
+        ] {
+            let args = json!({"file_path":"a.rs","old_string":old,"new_string":new});
+            let mut call = Call::new("a", "edit", &args.to_string(), 1, 1);
+            let asked = of_call(&call);
+            let diff = json!({"path":"a.rs","oldText":old,"newText":new});
+            call.meta = Some(Arc::new(json!({"diffs":[diff]})));
+            for sheet in [asked, of_call(&call)] {
+                assert_eq!((sheet.added, sheet.removed), (1, 1), "{old:?}");
+                let shown = visible(old);
+                assert_eq!(text(&sheet), [shown.trim_end(); 2], "{old:?}");
+            }
+        }
+        // Long texts are not compared.
+        let long = format!("a\u{202e}{}", "\n".repeat(MAX_DIFF));
+        assert_eq!(Sheet::diff("", &long, "txt").lines[0].text, r"a\u{202e}");
+        // A row is a line of the file, whatever else ends one elsewhere.
+        let sheet = Sheet::diff("", "a\rb\nc", "txt");
+        assert_eq!(text(&sheet), ["a\\rb", "c"]);
+        assert_eq!(sheet.lines[1].number, Some(2));
     }
     #[test]
     fn terminal_colors_and_redraws() {

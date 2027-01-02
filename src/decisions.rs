@@ -6,6 +6,7 @@ use crate::{
     ask::{Ask, Form, Wait, rejection},
     calls::{Call, Status},
     markdown::{self, Block},
+    sheet::visible,
     view::*,
 };
 use gpui_component::input::Textarea;
@@ -796,7 +797,7 @@ impl Desktop {
             return blocks.clone();
         }
         let text = ask.question().detail.clone();
-        let read = move || markdown::colored(&text, usize::MAX);
+        let read = move || markdown::agreed(&text);
         let blocks = Self::lay_out(None, read, |_| (), cx);
         self.desk.detail = Some((id, blocks.clone()));
         blocks
@@ -964,7 +965,7 @@ impl Desktop {
                                         div()
                                             .min_w_0()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(choice.label.clone()),
+                                            .child(text(visible(&choice.label).into())),
                                     )
                                     .when(choice.recommended, |x| {
                                         x.child(
@@ -1334,6 +1335,7 @@ impl Desktop {
             .or(request["reason"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("工具 {} 请求越权执行", s(&request["toolName"])));
+        let title = visible(&title).into_owned();
         let shown = self.desk.request.take();
         let shown = shown.filter(|shown| shown.event == id);
         let asking = self.asking(pending);
@@ -1347,7 +1349,7 @@ impl Desktop {
                 Request {
                     event: id.clone(),
                     call: call.clone(),
-                    tool: format!("{} · {subject}", call.verb().1),
+                    tool: visible(&format!("{} · {subject}", call.verb().1)).into(),
                     lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
                 }
             })),
@@ -1441,7 +1443,7 @@ impl Desktop {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(text(title)),
                     )
                     .children(tool.map(|tool| text(tool).text_xs().text_color(rgb(MUTED))))
                     .when(waiting && missing.is_none(), |x| {
@@ -1786,9 +1788,9 @@ mod tests {
         stage.slow();
         stage.hear(Update::Interaction(
             json!({"type":"waterfall","event":"user-questions/request","eventId":"e",
-            "agentId":"test","request":{"questions":[{"id":"q","question":"?","detail":"# 步骤",
-                "intent":{"kind":"plan-review","approve":"ok"},"options":[{"label":"ok"}]}],
-                "wait":{"callId":"c"}}}),
+            "agentId":"test","request":{"questions":[{"id":"q","question":"?",
+                "detail":"# 步&#x202e;骤","intent":{"kind":"plan-review","approve":"ok"},
+                "options":[{"label":"ok"}]}],"wait":{"callId":"c"}}}),
         ));
         assert!(stage.shows("laying-out"));
         let answers = || {
@@ -1806,6 +1808,11 @@ mod tests {
         let at = stage.place("approve-plan").center();
         stage.early_click_at(at, |app, _, _| app.desk.detail = None);
         assert_eq!(answers(), 0, "it is gone again");
+        let plan = stage.act(|app, _, _| {
+            let (_, blocks) = app.desk.detail.as_ref().unwrap();
+            format!("{:?}", blocks.get())
+        });
+        assert!(plan.contains(r"步\\u{202e}骤"), "every character: {plan}");
         stage.click("approve-plan");
         assert_eq!(answers(), 1);
     }
