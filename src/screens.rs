@@ -704,14 +704,15 @@ mod tests {
         });
         assert_eq!(draft(&mut stage), refused);
         stage.shot("slash-refused");
-        // An alias, without the menu. Its file is uploaded first, and then the
-        // name is looked up again.
+        // An alias and a wide space, without the menu. Its file is uploaded
+        // first, and then the name is looked up again.
         let notes = folder().join("notes.txt");
         std::fs::write(&notes, "先看这里").unwrap();
         stage.act(|app, w, cx| {
             app.add_file(Attached::read(notes), w, cx);
-            app.composer
-                .update(cx, |input, cx| input.set_value("/计划 先看代码", w, cx));
+            app.composer.update(cx, |input, cx| {
+                input.set_value("/计划\u{3000}先看代码", w, cx)
+            });
             app.send(w, cx);
         });
         stage.until("plan mode", |app| {

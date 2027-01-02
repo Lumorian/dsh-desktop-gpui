@@ -209,10 +209,14 @@ pub fn route(commands: &[Value], text: &str, file: bool) -> Route {
     match known(command).map(|at| KNOWN[at].0) {
         Some("session-log-export") => Route::Export,
         Some("permission-presets") if bare => Route::Access,
-        _ => Route::Run {
-            line: format!("/{}{args}", s(&command["name"])),
-            input,
-        },
+        _ => {
+            // As in dsh web, a plain space ends the name. The Harness does not
+            // take a wide one for its end.
+            let args = args.strip_prefix(char::is_whitespace);
+            let args = args.map_or(String::new(), |args| format!(" {args}"));
+            let line = format!("/{}{args}", s(&command["name"]));
+            Route::Run { line, input }
+        }
     }
 }
 
@@ -1082,7 +1086,7 @@ mod tests {
     }
     #[test]
     fn a_command_is_never_sent_as_a_message() {
-        let send = |text| route(&commands(), text, false);
+        let send = |text: &str| route(&commands(), text, false);
         assert_eq!(send("/greet 世界"), run("/greet 世界", true));
         assert_eq!(send("  /compact \n"), run("/compact", false));
         assert_eq!(send("/计划 先看代码"), run("/plan 先看代码", true));
@@ -1095,11 +1099,13 @@ mod tests {
             send("/permission read-only"),
             run("/permission read-only", true)
         );
-        // The line keeps its text exactly, also over several lines.
-        assert_eq!(
-            send("/plan\n第一行\n第二行"),
-            run("/plan\n第一行\n第二行", true)
-        );
+        // A plain space ends the name, also where an input method wrote a wide
+        // one. The text after it stays the same.
+        for space in [" ", "\u{3000}", "\u{a0}", "\n"] {
+            let text = format!("/计划{space}第一行\n第二行\u{3000}末尾");
+            let line = "/plan 第一行\n第二行\u{3000}末尾";
+            assert_eq!(send(&text), run(line, true), "{space:?}");
+        }
     }
     #[test]
     fn other_text_stays_a_message() {
