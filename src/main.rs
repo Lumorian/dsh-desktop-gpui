@@ -15,7 +15,11 @@ use gpui_component::{
 };
 use harness::{Host, Job, Update};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::mpsc,
+    time::Duration,
+};
 use timeline::{Timeline, s};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +105,7 @@ struct Desktop {
     drafts: HashMap<String, String>,
     attachments: HashMap<String, std::path::PathBuf>,
     pending: Option<String>,
+    creates: VecDeque<u64>,
     loaded: bool,
     loading_page: bool,
     running: bool,
@@ -213,6 +218,7 @@ impl Desktop {
             drafts: HashMap::new(),
             attachments: HashMap::new(),
             pending: None,
+            creates: VecDeque::new(),
             loaded: false,
             loading_page: false,
             running: false,
@@ -293,6 +299,7 @@ impl Desktop {
     }
     fn offline(&mut self, reason: String) {
         self.jobs = None;
+        self.creates.clear();
         self.client.clear();
         self.approvals = Default::default();
         self.reconnect = true;
@@ -427,6 +434,13 @@ impl Desktop {
         })
         .detach();
     }
+    fn create_workspace(&mut self, path: &std::path::Path) {
+        if self.jobs.is_none() {
+            return;
+        }
+        self.creates.push_back(self.registry.selection_version());
+        self.call("workspace/create", json!({"request":{"path":path}}));
+    }
     fn pick_folder(&self, cx: &mut Context<Self>) {
         let path = cx.prompt_for_paths(PathPromptOptions {
             directories: true,
@@ -439,7 +453,7 @@ impl Desktop {
                 && let Some(first) = paths.first()
             {
                 let _ = view.update(cx, |app, _| {
-                    app.call("workspace/create", json!({"request":{"path":first}}));
+                    app.create_workspace(first);
                 });
             }
         })
@@ -511,6 +525,15 @@ impl Desktop {
         }
         true
     }
+    fn accept_created_workspace(&mut self, id: &str, token: u64) -> bool {
+        if !self.registry.select_created(id, token) {
+            return false;
+        }
+        if self.error == workspace::RESELECT {
+            self.error.clear();
+        }
+        true
+    }
     fn can_auto_select_workspace(&self, cx: &App) -> bool {
         workspace::can_auto_select(
             &self.session,
@@ -558,6 +581,10 @@ impl Desktop {
         cx.notify();
     }
     fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        let choice = id != self.session;
+        self.select_target(id, choice, w, cx);
+    }
+    fn select_target(&mut self, id: String, choice: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() || self.option_pending.is_some() {
             return;
         }
@@ -574,6 +601,9 @@ impl Desktop {
             self.session.clone(),
             self.composer.read(cx).value().to_string(),
         );
+        if choice {
+            self.registry.mark_choice();
+        }
         self.session = id;
         self.selected_row = self
             .sessions
@@ -896,6 +926,11 @@ impl Desktop {
                 _ => (),
             },
             Update::Response(method, n, result) => {
+                let created = if method == "workspace/create" {
+                    self.creates.pop_front()
+                } else {
+                    None
+                };
                 if n != self.epoch
                     && matches!(
                         method,
@@ -1000,11 +1035,14 @@ impl Desktop {
                                 .apply(json!({"type":"upsert","workspace":data["workspace"]}));
                             self.registry.collapsed.remove(id);
                             self.filter();
-                            if self.pending.is_none() && self.choose_workspace(id) {
+                            if self.pending.is_none()
+                                && created
+                                    .is_some_and(|token| self.accept_created_workspace(id, token))
+                            {
                                 if self.session.is_empty() {
                                     self.panel(Panel::Chat, cx)
                                 } else {
-                                    self.select(String::new(), w, cx)
+                                    self.select_target(String::new(), false, w, cx)
                                 }
                             }
                         }

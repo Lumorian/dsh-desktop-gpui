@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 
 const CONFLICT: &str = "工作区目录已变更，请返回后重新编辑";
 pub const RESELECT: &str = "工作区已不可用，请重新选择工作区";
+pub const UNCONFIRMED: &str = "工作区目录尚未确认，请刷新或重新选择工作区";
 
 #[derive(Clone)]
 pub enum Entry {
@@ -145,6 +146,7 @@ pub struct Registry {
     membership: HashMap<String, usize>,
     selected: String,
     user_selected: bool,
+    selection_version: u64,
     removed_during_init: Option<HashSet<String>>,
     pub collapsed: HashSet<String>,
     pub flat: bool,
@@ -375,7 +377,7 @@ impl Registry {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|env| (s(&env["environmentId"]), env))
+            .map(|env| (s(&env["environmentId"]).to_owned(), env))
             .collect();
         let affected: Vec<_> = self
             .versions
@@ -393,6 +395,11 @@ impl Registry {
                 self.missing.insert(id.clone(), Missing::Unconfirmed);
             }
             if self.verify.contains(&id) && self.versions[&id] > revision {
+                // Keep the snapshot for display as provisional evidence;
+                // it still cannot authorize editing or sending.
+                if let Some(env) = incoming {
+                    fresh.insert(id.clone(), env);
+                }
                 continue; // A later lost receipt or invalidation needs its own read.
             }
             if !self.verify.remove(&id) {
@@ -403,6 +410,9 @@ impl Registry {
                 if self.versions[&id] > revision || check.prior.contains_key(&id) {
                     // Cannot order a different value or deletion against a
                     // concurrent addition, follow update, or save receipt.
+                    if let Some(env) = incoming {
+                        fresh.insert(id.clone(), env);
+                    }
                     self.require_sync(&id);
                     continue;
                 }
@@ -423,14 +433,15 @@ impl Registry {
         // A second complete read may observe deletion before follow has
         // delivered the creation. Keep the same protection as for known IDs.
         for id in self.before_follow.keys() {
-            if !fresh.contains_key(id.as_str()) {
+            if !self.versions.contains_key(id) && !fresh.contains_key(id.as_str()) {
+                // Affected IDs were already consumed from fresh above.
                 self.missing.insert(id.clone(), Missing::AwaitingRemoval);
             }
         }
         self.before_follow = fresh
             .into_iter()
-            .filter(|(id, _)| !self.missing.contains_key(*id))
-            .map(|(id, env)| (id.to_owned(), env.clone()))
+            .filter(|(id, _)| !self.missing.contains_key(id.as_str()))
+            .map(|(id, env)| (id, env.clone()))
             .collect();
         Ok(true)
     }
@@ -439,12 +450,65 @@ impl Registry {
         self.awaiting.get(id).or_else(|| self.environments.get(id))
     }
 
+    fn dir_paths(env: &Value) -> Vec<&str> {
+        env["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["kind"] == "dir")
+            .filter_map(|item| item["path"].as_str())
+            .collect()
+    }
+
+    // A confirmed member can receive a verified snapshot value before the
+    // ordered stream introduces its environment. Surface it for display only;
+    // membership and editing still require the follow frame.
+    fn provisional_environment(&self, folder: &Value) -> Option<&Value> {
+        let workspace = folder["workspaceId"].as_str()?;
+        if !self.folders.iter().any(|f| f["workspaceId"] == workspace) {
+            return None;
+        }
+        let id = folder["defaultEnvironmentId"].as_str()?;
+        let saved = self.before_follow.get(id)?;
+        if !self.environments.contains_key(id) && !self.awaiting.contains_key(id) {
+            return Some(saved);
+        }
+        // A verified snapshot whose main directory disagrees with the stream
+        // during a check is still displayable evidence, but sending must wait
+        // for confirmation. Directory contents alone cannot block sending.
+        let current = self.effective_environment(id)?;
+        if self.verify.contains(id)
+            && Self::dir_paths(saved).first() != Self::dir_paths(current).first()
+        {
+            return Some(saved);
+        }
+        None
+    }
+
+    fn main_directory_unconfirmed(&self, folder: &Value) -> bool {
+        if self.provisional_environment(folder).is_some() {
+            return true;
+        }
+        let Some(id) = folder["defaultEnvironmentId"].as_str() else {
+            return false;
+        };
+        if !self.verify.contains(id) {
+            return false;
+        }
+        let (Some(pending), Some(confirmed)) = (self.awaiting.get(id), self.environments.get(id))
+        else {
+            return false;
+        };
+        Self::dir_paths(pending).first() != Self::dir_paths(confirmed).first()
+    }
+
     pub fn environment(&self, folder: &Value) -> Option<&Value> {
         self.effective_environment(folder["defaultEnvironmentId"].as_str()?)
     }
 
     pub fn syncing(&self, folder: &Value) -> bool {
         self.verify.contains(s(&folder["defaultEnvironmentId"]))
+            || self.provisional_environment(folder).is_some()
     }
 
     pub fn checking(&self) -> bool {
@@ -452,16 +516,16 @@ impl Registry {
     }
 
     pub fn directories<'a>(&'a self, folder: &'a Value) -> Vec<&'a str> {
-        if let Some(env) = self.environment(folder) {
-            env["resources"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|item| item["kind"] == "dir")
-                .filter_map(|item| item["path"].as_str())
-                .collect()
+        if let Some(prov) = self.provisional_environment(folder)
+            && self.verify.contains(s(&folder["defaultEnvironmentId"]))
+        {
+            Self::dir_paths(prov)
+        } else if let Some(env) = self.environment(folder) {
+            Self::dir_paths(env)
         } else if self.unavailable(folder) {
             Vec::new()
+        } else if let Some(env) = self.provisional_environment(folder) {
+            Self::dir_paths(env)
         } else {
             // External 0.3 hosts and the workspace/create receipt provide just the main path.
             folder["path"].as_str().into_iter().collect()
@@ -649,11 +713,31 @@ impl Registry {
             .iter()
             .find(|f| f["workspaceId"] == id && !self.unavailable(f))
     }
+    pub fn selection_version(&self) -> u64 {
+        self.selection_version
+    }
+
+    pub fn mark_choice(&mut self) {
+        self.selection_version = self.selection_version.wrapping_add(1);
+    }
+
     pub fn select(&mut self, id: &str) -> bool {
         if self.available(id).is_none() {
             return false;
         }
+        self.mark_choice();
         // A picker response can precede even the first baseline and RPC.
+        self.user_selected = true;
+        id.clone_into(&mut self.selected);
+        true
+    }
+
+    // A workspace/create receipt may only switch the target if no newer
+    // choice happened since the request was issued.
+    pub fn select_created(&mut self, id: &str, issued_at: u64) -> bool {
+        if self.selection_version != issued_at || self.available(id).is_none() {
+            return false;
+        }
         self.user_selected = true;
         id.clone_into(&mut self.selected);
         true
@@ -668,7 +752,10 @@ impl Registry {
         let Some(id) = folder["workspaceId"].as_str() else {
             return;
         };
-        if removed.contains(id) || self.unavailable(folder) || self.session_workspace().is_err() {
+        if removed.contains(id)
+            || self.unavailable(folder)
+            || (!self.selected.is_empty() && self.current().is_none())
+        {
             return;
         }
         // A newly created default may beat follow. Never replace a newer
@@ -688,9 +775,11 @@ impl Registry {
         if self.selected.is_empty() {
             return Ok(None);
         }
-        self.current()
-            .map(|_| Some(self.selected.as_str()))
-            .ok_or(RESELECT)
+        let folder = self.current().ok_or(RESELECT)?;
+        if self.main_directory_unconfirmed(folder) {
+            return Err(UNCONFIRMED);
+        }
+        Ok(Some(self.selected.as_str()))
     }
     pub fn entries(&self, sessions: &[Value], search: &crate::search::Search) -> Vec<Entry> {
         let query = search.query.to_lowercase();
@@ -1549,6 +1638,179 @@ mod tests {
         reg.finish_save(&environment(&["B", "A", "C"], 2));
         confirm(&mut reg, &later);
         assert_eq!(reg.edit("w").unwrap().paths, ["B", "A"]);
+    }
+
+    fn provisional_member() -> Registry {
+        let (mut reg, edit) = setup();
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        let first = environment(&["B", "A", "C"], 2);
+        reg.finish_save(&first);
+        let second = reg.edit("w").unwrap();
+        reg.prepare_save(&second).unwrap().into_request().unwrap();
+        let saved = environment(&["B", "A"], 3);
+        reg.finish_save(&saved);
+        reg.apply(
+            json!({"type":"upsert","workspace":{"workspaceId":"y","defaultEnvironmentId":"other","path":"D"}}),
+        );
+        // An older frame for X starts a check while the snapshot already knows Y.
+        reg.apply(json!({"type":"environment","environment":environment(&["B", "A", "C"], 2)}));
+        let check = reg.start_check().unwrap();
+        reg.finish_check(check, Ok(both(&saved, &other(&["E"]))))
+            .unwrap();
+        reg
+    }
+
+    #[test]
+    fn verified_snapshot_path_replaces_creation_receipt_before_first_follow() {
+        let mut reg = provisional_member();
+        assert_eq!(reg.folders.len(), 2);
+        let y = &reg.folders[1];
+        assert_eq!(y["workspaceId"], "y");
+        assert_eq!(reg.directories(y), ["E"]);
+        assert_eq!(
+            reg.directories(
+                &json!({"workspaceId":"ghost","defaultEnvironmentId":"other","path":"D"})
+            ),
+            ["D"]
+        );
+        assert!(reg.syncing(y));
+        assert!(reg.edit("y").is_none());
+        assert!(reg.edit("w").is_some());
+        assert!(reg.select("y"));
+        assert_eq!(reg.session_workspace(), Err(UNCONFIRMED));
+        reg.apply(json!({"type":"environment","environment":other(&["E"])}));
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        assert!(!reg.syncing(&reg.folders[1]));
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+        assert!(reg.edit("y").is_some());
+    }
+
+    #[test]
+    fn conflicting_first_follow_frame_keeps_send_blocked_until_sync() {
+        let mut reg = provisional_member();
+        assert!(reg.select("y"));
+        reg.apply(json!({"type":"environment","environment":other(&["D"])}));
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        assert!(reg.syncing(&reg.folders[1]));
+        assert!(reg.edit("y").is_none());
+        assert_eq!(reg.session_workspace(), Err(UNCONFIRMED));
+        let saved = environment(&["B", "A"], 3);
+        let check = reg.start_check().unwrap();
+        reg.finish_check(check, Ok(both(&saved, &other(&["E"]))))
+            .unwrap();
+        assert!(reg.verify.is_empty());
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        assert!(!reg.syncing(&reg.folders[1]));
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+        assert!(reg.edit("y").is_some());
+    }
+
+    #[test]
+    fn snapshot_main_directory_change_during_concurrent_follow_blocks_sending() {
+        for confirmed in [["D"], ["E"]] {
+            let (mut reg, edit) = setup();
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            reg.unknown_save();
+            let check = reg.start_check().unwrap();
+            let x = &edit.base.original;
+            reg.apply(json!({"type":"environment","environment":other(&["D"])}));
+            reg.apply(
+                json!({"type":"upsert","workspace":{"workspaceId":"y","defaultEnvironmentId":"other","path":"D"}}),
+            );
+            assert!(reg.select("y"));
+            reg.finish_check(check, Ok(both(x, &other(&["E"]))))
+                .unwrap();
+            assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+            assert!(reg.syncing(&reg.folders[1]));
+            assert!(reg.edit("y").is_none());
+            assert_eq!(reg.session_workspace(), Err(UNCONFIRMED));
+            let retry = reg.start_check().unwrap();
+            reg.finish_check(retry, Ok(both(x, &other(&confirmed))))
+                .unwrap();
+            if confirmed == ["D"] {
+                assert_eq!(reg.directories(&reg.folders[1]), ["D"]);
+                assert_eq!(reg.session_workspace(), Ok(Some("y")));
+                assert!(reg.edit("y").is_some());
+            } else {
+                assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+                assert_eq!(reg.session_workspace(), Ok(Some("y")));
+                assert!(reg.edit("y").is_some());
+                reg.apply(json!({"type":"environment","environment":other(&["E"])}));
+                assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+                assert_eq!(reg.session_workspace(), Ok(Some("y")));
+            }
+        }
+    }
+
+    #[test]
+    fn late_create_receipt_cannot_override_a_newer_choice() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":both(&environment(&["A"],1), &other(&["D"]))}));
+        let token = reg.selection_version();
+        assert!(reg.select("w"));
+        assert!(!reg.select_created("y", token));
+        assert_eq!(reg.session_workspace(), Ok(Some("w")));
+    }
+
+    #[test]
+    fn create_receipt_before_any_choice_selects_the_new_workspace() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":both(&environment(&["A"],1), &other(&["D"]))}));
+        let token = reg.selection_version();
+        assert!(reg.select_created("y", token));
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+    }
+
+    #[test]
+    fn concurrent_create_receipts_before_a_choice_keep_both_eligible() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":both(&environment(&["A"],1), &other(&["D"]))}));
+        reg.apply(
+            json!({"type":"upsert","workspace":{"workspaceId":"z","defaultEnvironmentId":"other"}}),
+        );
+        let token = reg.selection_version();
+        assert!(reg.select_created("y", token));
+        assert!(reg.select_created("z", token));
+        assert_eq!(reg.session_workspace(), Ok(Some("z")));
+    }
+
+    #[test]
+    fn choice_between_create_requests_invalidates_only_the_earlier_token() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":both(&environment(&["A"],1), &other(&["D"]))}));
+        reg.apply(
+            json!({"type":"upsert","workspace":{"workspaceId":"z","defaultEnvironmentId":"other"}}),
+        );
+        let token0 = reg.selection_version();
+        assert!(reg.select("w"));
+        let token1 = reg.selection_version();
+        assert_ne!(token1, token0);
+        assert!(!reg.select_created("z", token0));
+        assert!(reg.select_created("z", token1));
+        assert_eq!(reg.session_workspace(), Ok(Some("z")));
+    }
+
+    #[test]
+    fn created_workspace_keeps_a_late_default_from_switching() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":{"items":[],"environments":[]}}));
+        reg.begin_default();
+        let token = reg.selection_version();
+        let created = json!({"workspaceId":"y","defaultEnvironmentId":"other"});
+        reg.apply(json!({"type":"upsert","workspace":created}));
+        assert!(reg.select_created("y", token));
+        reg.finish_default(&json!({"workspaceId":"w","defaultEnvironmentId":"e"}), true);
+        assert_eq!(reg.folders.len(), 2);
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+    }
+
+    #[test]
+    fn session_choice_invalidates_pending_create_receipts() {
+        let mut reg = Registry::default();
+        reg.apply(json!({"type":"baseline","value":both(&environment(&["A"],1), &other(&["D"]))}));
+        let token = reg.selection_version();
+        reg.mark_choice();
+        assert!(!reg.select_created("y", token));
     }
 
     #[test]
