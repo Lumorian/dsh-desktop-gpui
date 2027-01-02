@@ -6,7 +6,10 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from compare import DISPLAY_STOP_GRACE, HEIGHT, WIDTH, display_server, screen
+from Xlib import X, XK
+from Xlib.ext import xtest
+
+from compare import DISPLAY_STOP_GRACE, HEIGHT, WIDTH, clear_caps_lock, display_server, screen
 
 
 class DisplayTests(unittest.TestCase):
@@ -46,6 +49,25 @@ exec /bin/sleep 5
             pid = int((home / 'Xvfb.pid').read_text())
             with self.assertRaises(ChildProcessError):
                 os.waitpid(pid, os.WNOHANG)
+
+    def test_locked_keyboard_is_cleared_before_yielding_private_display(self):
+        def start_locked(d):
+            self.assertNotEqual(d.get_display_name(), os.environ.get('DISPLAY'))
+            root = d.screen().root
+            if not root.query_pointer().mask & X.LockMask:
+                key = d.keysym_to_keycode(XK.XK_Caps_Lock)
+                xtest.fake_input(d, X.KeyPress, key)
+                xtest.fake_input(d, X.KeyRelease, key)
+                d.sync()
+            self.assertTrue(root.query_pointer().mask & X.LockMask)
+            clear_caps_lock(d)
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, XAUTHORITY='/dev/null'):
+            with patch('compare.clear_caps_lock', side_effect=start_locked) as clear:
+                with screen(Path(temp), {}) as d:
+                    clear.assert_called_once_with(d)
+                    self.assertFalse(d.screen().root.query_pointer().mask & X.LockMask)
+                    self.assertEqual(os.environ['XAUTHORITY'], '/dev/null')
 
     def test_private_screen_fits_native_viewport_and_restores_environment(self):
         env = dict(DISPLAY=':999', XAUTHORITY='old', WAYLAND_DISPLAY='wayland-test',

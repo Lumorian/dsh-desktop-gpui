@@ -1,5 +1,6 @@
 //! The local Harness is the only writer. Use its authenticated Typert gateway,
 //! never open session databases or duplicate the profile in the client.
+use crate::instance;
 use crate::timeline::{PAGE, Page, Row, Timeline, event_rows, s};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
@@ -19,7 +20,7 @@ use url::Url;
 use uuid::Uuid;
 
 // Resolve from the executable, including when launched from Finder or a shortcut.
-fn launcher() -> Result<Command> {
+pub(crate) fn launcher() -> Result<Command> {
     use std::path::{Path, PathBuf};
     if let Some(path) = env::var_os("DSH_BIN") {
         if Path::new(&path).extension().is_some_and(|ext| ext == "js") {
@@ -63,22 +64,95 @@ fn launcher() -> Result<Command> {
     Ok(cmd)
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Host(Arc<Mutex<Process>>);
 #[derive(Default)]
 struct Process {
+    home: std::path::PathBuf,
+    // Keep the lease across window teardown until the child has stopped.
+    owner: Option<instance::Owner>,
     child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    group: Option<crate::supervisor::Group>,
     url: Option<String>,
     quitting: bool,
 }
+impl Process {
+    fn spawn(
+        &mut self,
+        mut cmd: Command,
+    ) -> Result<(std::process::ChildStdout, std::process::ChildStderr)> {
+        #[cfg(target_os = "linux")]
+        let mut child = match &mut self.owner {
+            Some(owner) if env::var_os("DSH_BIN").is_some() => {
+                let (group, stdout, stderr) = owner.supervise(cmd)?;
+                self.group = Some(group);
+                return Ok((stdout, stderr));
+            }
+            Some(owner) => owner.spawn(cmd)?,
+            None => cmd.spawn()?,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut child = cmd.spawn()?;
+        let pipes = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        self.child = Some(child);
+        Ok(pipes)
+    }
+    fn stopped(&mut self) -> std::io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.group {
+            if !group.stopped() {
+                return Ok(false);
+            }
+            self.group = None;
+            self.url = None;
+        }
+        if let Some(child) = &mut self.child {
+            if child.try_wait()?.is_none() {
+                return Ok(false);
+            }
+            self.child = None;
+            self.url = None;
+        }
+        Ok(true)
+    }
+}
 impl Host {
-    pub fn exited(&self) -> bool {
+    pub fn new(home: std::path::PathBuf, owner: Option<instance::Owner>) -> Self {
+        Self(Arc::new(Mutex::new(Process {
+            home,
+            owner,
+            ..Default::default()
+        })))
+    }
+
+    pub fn listen(&self) -> Option<async_channel::Receiver<instance::Incoming>> {
         self.0
             .lock()
             .unwrap()
-            .child
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            .owner
+            .as_ref()
+            .and_then(instance::Owner::listen)
+    }
+    pub fn stopped(&self) -> bool {
+        self.0.lock().unwrap().stopped().unwrap_or(false)
+    }
+    pub fn draining(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &self.0.lock().unwrap().group {
+            return group.draining();
+        }
+        false
+    }
+    pub fn release_if_stopped(&self) -> bool {
+        let mut process = self.0.lock().unwrap();
+        if !process.stopped().unwrap_or(false) {
+            return false;
+        }
+        if let Some(owner) = &mut process.owner {
+            owner.release();
+        }
+        true
     }
     pub fn shutdown(&self) {
         self.0.lock().unwrap().quitting = true;
@@ -87,6 +161,10 @@ impl Host {
     pub fn stop(&self) {
         let mut process = self.0.lock().unwrap();
         process.url = None;
+        #[cfg(target_os = "linux")]
+        if let Some(group) = process.group.take() {
+            group.stop();
+        }
         if let Some(mut child) = process.child.take() {
             // dsh treats SIGTERM as a supervised stop and flushes its log.
             #[cfg(unix)]
@@ -106,9 +184,22 @@ impl Host {
         }
     }
     fn launch(&self) -> Result<String> {
-        if let Ok(url) = env::var("DSH_WEB_URL") {
-            return Ok(url);
+        if let Some(url) = env::var_os("DSH_WEB_URL") {
+            return url.into_string().ok().context("无效的 DSH_WEB_URL");
         }
+        let mut guard = self.0.lock().unwrap();
+        ensure!(!guard.quitting, "应用正在退出");
+        #[cfg(target_os = "linux")]
+        let supervise = guard.owner.is_some() && env::var_os("DSH_BIN").is_some();
+        #[cfg(target_os = "linux")]
+        let mut cmd = if supervise {
+            let mut cmd = Command::new("/proc/self/exe");
+            cmd.arg(crate::supervisor::FLAG);
+            cmd
+        } else {
+            launcher()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut cmd = launcher()?;
         #[cfg(windows)]
         {
@@ -128,17 +219,15 @@ impl Host {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        let mut guard = self.0.lock().unwrap();
-        ensure!(!guard.quitting, "应用正在退出");
-        if let Some(child) = &mut guard.child {
-            if child.try_wait()?.is_none() {
-                return guard.url.clone().context("服务仍在启动");
-            }
-            guard.child.take();
-            guard.url = None;
+        if let Some(owner) = &mut guard.owner {
+            owner.reclaim()?;
         }
-        let mut child = cmd
-            .spawn()
+        if !guard.stopped()? {
+            return guard.url.clone().context("服务仍在启动");
+        }
+        cmd.env("DSH_HOME", &guard.home);
+        let (stdout, stderr) = guard
+            .spawn(cmd)
             .context("启动 Harness 失败，请检查应用文件和执行权限")?;
         let (tx, rx) = mpsc::channel();
         fn drain(pipe: impl std::io::Read + Send + 'static, tx: mpsc::Sender<String>) {
@@ -153,9 +242,8 @@ impl Host {
                 }
             });
         }
-        drain(child.stdout.take().unwrap(), tx.clone());
-        drain(child.stderr.take().unwrap(), tx);
-        guard.child = Some(child);
+        drain(stdout, tx.clone());
+        drain(stderr, tx);
         drop(guard);
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(url) => {
@@ -545,7 +633,7 @@ pub enum Update {
     Failed(String),
     Disconnected(u64, String),
     Response(&'static str, u64, Result<Value>),
-    Older(u64, Result<Page>),
+    Older(u64, u64, Result<Page>),
     Snapshot(u64, Timeline, Value),
     Event(u64, u64, String, Vec<Row>, Value),
     Delta(u64, Value),
@@ -586,18 +674,11 @@ fn project_response(method: &str, data: &mut Value) {
                 });
             }
         }
-        "pluginManager/listPlugins" => {
-            for x in data.as_array_mut().into_iter().flatten() {
-                *x = json!({
-                   "entryId":x["entryId"],"title":x["meta"]["title"],"description":x["meta"]["description"],
-                    "writable":x["patchId"].is_string() && x["readOnlyReason"].is_null(),
-                    "moduleName":x["moduleName"],"enabled":x["enabled"],"phase":x["fiberPhase"]
-                });
-            }
-        }
         _ => (),
     }
 }
+#[path = "plugins.rs"]
+mod plugins;
 #[path = "worker.rs"]
 mod worker;
 pub use worker::{setting, start};
@@ -616,6 +697,12 @@ fn execute(api: &Api, job: Job) -> Update {
             let begin = || -> Result<Value> {
                 let data = api.rpc("session/create", json!({"request":request}))?;
                 let id = data["sessionId"].as_str().context("未返回会话 ID")?;
+                if let Some(preset) = request.get("agentPreset") {
+                    ensure!(
+                        preset.is_string() && data["agentPreset"] == *preset,
+                        "服务未确认所选预设，消息未发送"
+                    );
+                }
                 if let Some((provider, model)) = model {
                     api.configure(
                         "session/selectModel",
@@ -630,11 +717,14 @@ fn execute(api: &Api, job: Job) -> Update {
             Update::Response("session/create", epoch, begin())
         }
 
-        Job::Older(epoch, id, before) => Update::Older(epoch, api.older(&id, before)),
+        Job::Older(epoch, id, before) => Update::Older(epoch, before, api.older(&id, before)),
         Job::Call("$events/result", _, args) => {
             let client = s(&args["clientId"]).to_owned();
             let event = s(&args["eventId"]).to_owned();
             Update::Answered(client, event, api.rpc("$events/result", args))
+        }
+        Job::Call(method @ "pluginManager/listPlugins", epoch, _) => {
+            Update::Response(method, epoch, api.plugins())
         }
         Job::Call(method, epoch, args) => {
             let mut result = if worker::setting(method) {
