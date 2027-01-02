@@ -1710,9 +1710,12 @@ mod tests {
             }
         };
         assert_eq!(asked("a"), Value::Null);
+        // Keep each connection open: closing one tells the worker that the
+        // subscription ended, and that update could arrive during the next ask.
+        let mut histories = Vec::new();
         for (open, other) in [("a", "b"), ("b", "a")] {
             jobs.send(Job::Follow(1, open.into())).unwrap();
-            let _history = mux();
+            histories.push(mux());
             assert_eq!((asked(open), asked(other)), (json!(41), Value::Null));
         }
     }
