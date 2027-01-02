@@ -50,6 +50,9 @@ const KNOWN: [(&str, &str, &str, &str, &str); 6] = [
         "download",
     ),
 ];
+/// What the Harness says about a session that has no skills at all.
+const NO_SKILLS: &str = "skill registry is absent";
+
 fn known(command: &Value) -> Option<usize> {
     let id = s(&command["definitionId"]).strip_prefix("@deepseek-ai/dsh-")?;
     KNOWN.iter().position(|(known, ..)| *known == id)
@@ -329,6 +332,8 @@ pub struct Slash {
     /// Every command that a session has had. A line that names one stays a
     /// command when a plugin takes it away.
     seen: HashMap<String, Vec<Value>>,
+    /// Sessions whose skills have been read.
+    skilled: std::collections::HashSet<String>,
     /// Where the log of a session was saved, until the user writes there.
     pub saved: HashMap<String, String>,
     scroll: ScrollHandle,
@@ -339,6 +344,7 @@ impl Slash {
         *self = Self {
             running: std::mem::take(&mut self.running),
             seen: std::mem::take(&mut self.seen),
+            skilled: std::mem::take(&mut self.skilled),
             saved: std::mem::take(&mut self.saved),
             ..Self::default()
         };
@@ -498,6 +504,14 @@ impl Desktop {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let result = match result {
+            Err(e) if e.to_string().contains(NO_SKILLS) => Ok(Value::Null),
+            result => result,
+        };
+        // That holds for a list that changed in the meantime as well.
+        if result.is_ok() {
+            self.slash.skilled.insert(self.session.clone());
+        }
         if !self.slash.skills.replied() {
             self.load_lists();
             return;
@@ -508,11 +522,11 @@ impl Desktop {
                 self.slash.skills.now = Some(list);
                 self.names_known(w, cx);
             }
-            // Not every session has skills. Only a line for one needs them.
             Err(e) if self.slash.commands.now.is_some() => {
                 if let Some(sent) = self.slash.waiting.take() {
-                    let meant = sent.meant.as_ref().map(|meant| &meant.what);
-                    if matches!(meant, Some(What::Skill(_))) {
+                    // The name can be that of a skill by now, and the Harness
+                    // goes by the name.
+                    if self.slash.skilled.contains(&self.session) {
                         self.not_known(sent, "技能", &e, cx);
                     } else {
                         self.deliver(sent, w, cx);

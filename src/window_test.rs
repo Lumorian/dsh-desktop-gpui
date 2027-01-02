@@ -5567,30 +5567,77 @@ fn a_line_waits_until_its_name_is_known() {
             assert_eq!(error.contains("不再是写下时的那个技能"), !goes, "{error}");
         }
     }
-    // Not every session has skills. Only the line for one is not sent then.
-    let absent = || Err(anyhow::anyhow!("absent"));
-    for (picked, early) in [(false, false), (false, true), (true, false), (true, true)] {
-        let (mut stage, jobs) = Stage::alone();
-        give(&mut stage, "commands/list", Ok(json!([])));
-        give(&mut stage, "skills/list", Ok(skill("a")));
-        if picked {
-            pick_note(&mut stage);
-            stage.write("example");
-        } else {
-            compose(&mut stage, "/src holds the code");
+    // Not every session has skills, and one without them says so. Only the line
+    // for one is not sent then. Any other error says nothing about the name.
+    let absent = "skills/list · skill registry is absent: neither this session's agent preset \
+                  nor the host composition mounts @deepseek-ai/dsh-skill";
+    for (reason, known, goes) in [
+        (absent, true, true),
+        (absent, false, true),
+        ("timeout", true, false),
+        ("timeout", false, true),
+    ] {
+        for (picked, early, outdated) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            if picked && !known {
+                continue;
+            }
+            let case = format!("{reason} {known} {picked} {early} {outdated}");
+            let failed = || Err(anyhow::anyhow!("{reason}"));
+            let (mut stage, jobs) = Stage::alone();
+            if known {
+                if outdated {
+                    // The lists are read, and change again before they are here.
+                    compose(&mut stage, "/");
+                    commands_changed(&mut stage);
+                    commands_changed(&mut stage);
+                }
+                give(&mut stage, "commands/list", Ok(json!([])));
+                give(&mut stage, "skills/list", Ok(skill("a")));
+                // It was known here before the user looked at another session.
+                enter(&mut stage, "other");
+                enter(&mut stage, "test");
+            }
+            let give = |stage: &mut Stage, method, list| {
+                let epoch = stage.act(|app, _, _| app.epoch);
+                stage.tell(Update::Response(method, epoch, list));
+            };
+            if picked {
+                give(&mut stage, "commands/list", Ok(json!([])));
+                give(&mut stage, "skills/list", Ok(skill("a")));
+                pick_note(&mut stage);
+                stage.write("example");
+                commands_changed(&mut stage);
+            } else {
+                compose(&mut stage, "/src holds the code");
+            }
+            let written = composed(&mut stage).0;
+            send(&mut stage);
+            if early {
+                give(&mut stage, "skills/list", failed());
+            }
+            assert!(messages(&jobs).is_empty(), "it can be a command");
+            give(&mut stage, "commands/list", Ok(json!([])));
+            // That a session has no skills has to be said only once.
+            if !early || reason != absent {
+                assert!(messages(&jobs).is_empty(), "{case}");
+                give(&mut stage, "skills/list", failed());
+            }
+            let goes = goes && !picked;
+            assert_eq!(messages(&jobs).len(), usize::from(goes), "{case}");
+            let (text, _, error) = composed(&mut stage);
+            assert_eq!(text, written, "{case}");
+            let told = match (goes, reason == absent) {
+                (true, _) => error.is_empty(),
+                (false, true) => error.contains("不再是写下时的那个技能"),
+                (false, false) => error.contains("无法读取技能列表") && error.contains(reason),
+            };
+            assert!(told, "{case}: {error}");
         }
-        commands_changed(&mut stage);
-        send(&mut stage);
-        if early {
-            give(&mut stage, "skills/list", absent());
-        }
-        assert!(messages(&jobs).is_empty(), "it can be a command");
-        give(&mut stage, "commands/list", Ok(json!([])));
-        assert!(messages(&jobs).is_empty(), "{picked} {early}");
-        give(&mut stage, "skills/list", absent());
-        assert_eq!(messages(&jobs).len(), usize::from(!picked));
-        let error = composed(&mut stage).2;
-        assert_eq!(error.contains("absent"), picked, "{error}");
     }
 }
 
