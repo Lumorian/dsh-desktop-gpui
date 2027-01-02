@@ -248,6 +248,16 @@ impl Stage {
         }));
         self.draw();
     }
+    /// Turn the wheel until the end of an element drawn with `mark()`.
+    pub fn scroll(&mut self, name: &str) {
+        let position = self.place(name).center();
+        self.send(PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1e6))),
+            ..Default::default()
+        }));
+        self.draw();
+    }
     /// A click that comes right behind some news, before those are drawn.
     pub fn early_click_at(
         &mut self,

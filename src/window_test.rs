@@ -697,6 +697,115 @@ fn a_request_can_be_read_to_its_end() {
     assert!(text.contains(&path) && text.contains("new_string"));
 }
 
+/// What has no room on a card can be scrolled to, and the card says so. Its
+/// buttons stay in the window, even in the smallest one that there can be.
+#[test]
+fn a_card_says_that_there_is_more_to_read() {
+    use crate::chat::LINE;
+    use gpui::px;
+
+    let long = "还要更新工作区外的缓存目录。\n\n".repeat(60);
+    let tall = "echo\n".repeat(30) + "rm -rf ~/a";
+    let wide = format!("ls{}; rm -rf ~/a", " ".repeat(1500));
+    let cases = [
+        ("reason", &long, "approval", ["deny", "allow"]),
+        ("command", &tall, "approval", ["deny", "allow"]),
+        ("command", &wide, "approval", ["deny", "allow"]),
+        (
+            "plan-review",
+            &long,
+            "plan-body",
+            ["change-plan", "approve-plan"],
+        ),
+        (
+            "approval",
+            &long,
+            "consent-body",
+            ["text 拒绝", "text 允许"],
+        ),
+        (
+            "question",
+            &long,
+            "ask-body",
+            ["skip-question", "submit-answer"],
+        ),
+    ];
+    for (i, (kind, long, body, buttons)) in cases.iter().chain(&cases).enumerate() {
+        let (width, height) = [(1200., 860.), (680., 500.)][i / cases.len()];
+        for (text, more) in [("?", false), (long.as_str(), true)] {
+            let (mut stage, _jobs) = Stage::sized(width, height);
+            let (reason, command) = match *kind {
+                "reason" => (text, "ls"),
+                _ => ("?", text),
+            };
+            next(&mut stage, runs("bash", command));
+            next(&mut stage, asks("q", "c", "bash"));
+            // Each card starts at its beginning.
+            for event in ["first", "second"] {
+                let intent = json!({"kind":kind,"approve":"yes","reject":"no"});
+                let mut news = match *body {
+                    "approval" => placed(request(event, "c", "bash"), 900_002),
+                    _ => decision(
+                        json!({"id":"q","question":"?","detail":text,"intent":intent,
+                        "options":[{"label":"yes"},{"label":"no"}]}),
+                    ),
+                };
+                if let Update::Interaction(v) = &mut news {
+                    v["eventId"] = json!(event);
+                    v["request"]["reason"] = json!(reason);
+                }
+                stage.tell(news);
+                let case = format!("{kind} {more} {height} {event}");
+                assert_eq!(stage.shows("more-below"), more, "{case}");
+                assert!(stage.size(body).height <= px(420.), "{case}");
+                // Below them is the edge of the card, and some room.
+                for button in buttons {
+                    let end = stage.place(button).bottom();
+                    assert!(end <= px(height - 24.), "{case}: {button} ends at {end}");
+                }
+                stage.scroll(body);
+                assert!(!stage.shows("more-below"), "{case}");
+                if *kind == "command" {
+                    let lines = stage.place("approval-lines");
+                    assert!(lines.bottom() <= stage.place("full-request").top());
+                    let high = lines.size.height > px(4. * LINE);
+                    assert_eq!(high, more, "{case}: {lines:?}");
+                }
+                stage.tell(Update::Interaction(
+                    json!({"type":"cancel","eventId":event}),
+                ));
+            }
+        }
+    }
+}
+/// The hint covers the end of what is there. A click on it does not reach an
+/// answer below, and the wheel still does.
+#[test]
+fn a_click_on_the_hint_chooses_nothing() {
+    let options = (0..20).map(|i| json!({"label":format!("choice {i}")}));
+    let first = json!({"id":"p","question":"?","options":options.collect::<Vec<_>>()});
+    let mut questions = choices("last");
+    questions.as_array_mut().unwrap().insert(0, first);
+    let (mut stage, _jobs) = Stage::alone();
+    stage.tell(Update::Projections(
+        0,
+        9,
+        json!({"userQuestions":listed(questions, 0)}),
+    ));
+    let chosen = |stage: &mut Stage| {
+        stage.act(|app, _, _| {
+            let ask = &app.desk.asks[0];
+            (ask.index, ask.drafts[0].selected.len())
+        })
+    };
+    stage.click("more-below");
+    assert_eq!(chosen(&mut stage), (0, 0));
+    stage.scroll("more-below");
+    assert!(!stage.shows("more-below"));
+    stage.click("text choice 19");
+    assert_eq!(chosen(&mut stage), (1, 1));
+}
+
 /// A character that is not drawn, or turns the others around, could hide what
 /// somebody agrees to.
 #[test]

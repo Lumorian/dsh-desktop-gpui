@@ -149,6 +149,15 @@ pub fn mono(cx: &App) -> SharedString {
 }
 
 pub fn sheet_line(line: &Line, digits: usize, cx: &App) -> Div {
+    let (start, text) = parts(line, digits, cx);
+    start.h(px(LINE)).whitespace_nowrap().child(text)
+}
+/// The same, but what has no room goes on below.
+pub fn whole_line(line: &Line, digits: usize, cx: &App) -> Div {
+    let (start, text) = parts(line, digits, cx);
+    start.min_h(px(LINE)).child(fill().child(text))
+}
+fn parts(line: &Line, digits: usize, cx: &App) -> (Div, StyledText) {
     let (background, color) = match line.tint {
         Tint::Added => (Some(0xe6f4ea), INK),
         Tint::Removed => (Some(0xfbe9e7), INK),
@@ -176,15 +185,13 @@ pub fn sheet_line(line: &Line, digits: usize, cx: &App) -> Div {
         };
         (range.clone(), style)
     });
-    div()
+    let start = div()
         .flex()
         .min_w_full()
-        .h(px(LINE))
         .line_height(px(LINE))
         .font_family(mono(cx))
         .text_size(px(MONO))
         .text_color(rgb(color))
-        .whitespace_nowrap()
         .when_some(background, |x, color| x.bg(rgb(color)))
         .when(line.tint == Tint::Title, |x| {
             x.font_weight(FontWeight::SEMIBOLD)
@@ -200,8 +207,8 @@ pub fn sheet_line(line: &Line, digits: usize, cx: &App) -> Div {
                     .children(line.number.map(|number| number.to_string())),
             )
             .child(div().w(px(12.)).flex_shrink_0().child(sign))
-        })
-        .child(styled(line.text.clone(), highlights))
+        });
+    (start, styled(line.text.clone(), highlights))
 }
 /// Width of the number column, or zero when no line has a number.
 pub fn digits(sheet: &Sheet) -> usize {

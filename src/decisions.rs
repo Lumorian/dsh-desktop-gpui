@@ -76,6 +76,8 @@ pub struct Desk {
     /// The question that `scroll` belongs to.
     shown: Option<(String, usize)>,
     scroll: ScrollHandle,
+    /// The same for the approval on screen.
+    read: (String, ScrollHandle),
 }
 
 impl Desk {
@@ -814,7 +816,7 @@ impl Desktop {
             div()
                 .id(SharedString::from(id))
                 .w_full()
-                .flex_shrink_0()
+                .min_h_0()
                 .px_4()
                 .pt_3()
                 .pb_4()
@@ -1051,8 +1053,6 @@ impl Desktop {
                 col()
                     .id("ask-body")
                     .max_h(px(380.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.desk.scroll)
                     .px_3()
                     .pb_1()
                     .child(
@@ -1094,7 +1094,9 @@ impl Desktop {
                                         .disabled(busy),
                                 ),
                             ),
-                    ),
+                    )
+                    .map(|body| scrolls(body, &self.desk.scroll))
+                    .mark("ask-body"),
             )
             .child(
                 row()
@@ -1165,10 +1167,7 @@ impl Desktop {
             .child(
                 div()
                     .id("plan-body")
-                    .mark("plan-body")
                     .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.desk.scroll)
                     .px_5()
                     .py_3()
                     .when(waiting, |x| {
@@ -1179,7 +1178,9 @@ impl Desktop {
                             .iter()
                             .enumerate()
                             .map(|(i, block)| chat::block(1_000_000 + i, block, cx)),
-                    ),
+                    )
+                    .map(|body| scrolls(body, &self.desk.scroll))
+                    .mark("plan-body"),
             )
             .child(
                 row()
@@ -1233,6 +1234,8 @@ impl Desktop {
             .child(strip("等待审批", busy))
             .child(
                 col()
+                    .id("consent-body")
+                    .max_h(px(336.))
                     .px_5()
                     .py_3()
                     .gap_1()
@@ -1252,7 +1255,9 @@ impl Desktop {
                                 .text_color(rgb(MUTED))
                                 .child(ask.question().detail.clone()),
                         )
-                    }),
+                    })
+                    .map(|body| scrolls(body, &self.desk.scroll))
+                    .mark("consent-body"),
             )
             .child(
                 row()
@@ -1409,6 +1414,9 @@ impl Desktop {
         let cut = sheet
             .as_ref()
             .is_some_and(|sheet| sheet.lines.len() > SHOWN || sheet.is_cut());
+        if self.desk.read.0 != id {
+            self.desk.read = (id, ScrollHandle::new());
+        }
         let event = &pending["eventId"];
         let (allow, reject, keyed) = (event.clone(), event.clone(), event.clone());
         let picked = event.clone();
@@ -1418,7 +1426,6 @@ impl Desktop {
             .child(
                 col()
                     .id("approval-body")
-                    .mark("approval")
                     .track_focus(&self.decision_focus)
                     .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                         // Releasing Enter is a click on what has the focus. That
@@ -1445,6 +1452,7 @@ impl Desktop {
                         }
                         cx.stop_propagation();
                     }))
+                    .max_h(px(336.))
                     .px_5()
                     .py_3()
                     .gap_2()
@@ -1464,10 +1472,7 @@ impl Desktop {
                     .children(sheet.filter(|sheet| !sheet.lines.is_empty()).map(|sheet| {
                         let width = chat::digits(&sheet);
                         div()
-                            .id("approval-lines")
                             .mark("approval-lines")
-                            .max_h(px(220.))
-                            .overflow_scroll()
                             .rounded(px(8.))
                             .bg(rgb(PAPER))
                             .p_2()
@@ -1476,9 +1481,11 @@ impl Desktop {
                                     .lines
                                     .iter()
                                     .take(SHOWN)
-                                    .map(|line| chat::sheet_line(line, width, cx)),
+                                    .map(|line| chat::whole_line(line, width, cx)),
                             )
-                    })),
+                    }))
+                    .map(|body| scrolls(body, &self.desk.read.1))
+                    .mark("approval"),
             )
             .children(full.map(|(title, call)| {
                 row()
@@ -1545,6 +1552,38 @@ impl Desktop {
     }
 }
 
+/// What somebody has to read before they decide. It can be higher than there is
+/// room for. No scrollbar is drawn, so it says when there is more.
+fn scrolls(body: Stateful<Div>, scroll: &ScrollHandle) -> Div {
+    let here = scroll.clone();
+    let hint = move |bounds: Bounds<Pixels>, w: &mut Window, cx: &mut App| {
+        // The body comes first, so its height is known.
+        let below = here.max_offset().y + here.offset().y > px(1.);
+        below.then(|| {
+            let text = small("下面还有内容，请滚动查看").text_color(rgb(ORANGE));
+            let hint = row().size_full().px_5().bg(white()).child(text);
+            // A click is not for what it covers.
+            let hint = hint.block_mouse_except_scroll();
+            let mut hint = hint.mark("more-below").into_any_element();
+            hint.prepaint_as_root(bounds.origin, bounds.size.into(), w, cx);
+            hint
+        })
+    };
+    let draw = |_, hint: Option<AnyElement>, w: &mut Window, cx: &mut App| {
+        if let Some(mut hint) = hint {
+            hint.paint(w, cx);
+        }
+    };
+    let body = body.overflow_y_scroll().track_scroll(scroll);
+    col().relative().min_h_0().child(body).child(
+        canvas(hint, draw)
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .h(px(24.)),
+    )
+}
 fn strip(label: &'static str, busy: bool) -> Div {
     row()
         .h(px(36.))
