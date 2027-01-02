@@ -556,10 +556,19 @@ impl Desktop {
     }
     fn refresh_workspace(&mut self, cx: &App) {
         self.registry.refresh_check();
-        if self.error == harness::DirectorySaveUnknown::MESSAGE {
+        if self.error == harness::DirectorySaveUnknown::MESSAGE
+            || self.error == workspace::UNCONFIRMED
+        {
             self.error.clear();
         }
         self.check_workspace(cx);
+    }
+    fn clear_unconfirmed_warning_if_resolved(&mut self) {
+        if self.error == workspace::UNCONFIRMED
+            && self.registry.session_workspace() != Err(workspace::UNCONFIRMED)
+        {
+            self.error.clear();
+        }
     }
     fn check_workspace(&mut self, cx: &App) {
         let check = self.registry.start_check();
@@ -710,7 +719,7 @@ impl Desktop {
             self.error = workspace::RESELECT.into();
             return false;
         }
-        if self.error == workspace::RESELECT {
+        if self.error == workspace::RESELECT || self.error == workspace::UNCONFIRMED {
             self.error.clear();
         }
         true
@@ -719,7 +728,7 @@ impl Desktop {
         if !self.registry.select_created(id, token) {
             return false;
         }
-        if self.error == workspace::RESELECT {
+        if self.error == workspace::RESELECT || self.error == workspace::UNCONFIRMED {
             self.error.clear();
         }
         true
@@ -1084,6 +1093,7 @@ impl Desktop {
                         self.directory_check_error = format!("工作区目录尚未确认，请刷新重试 · {e}")
                     }
                 }
+                self.clear_unconfirmed_warning_if_resolved();
                 self.filter();
             }
             Update::WorkspaceBarrier(ready) => {
@@ -1112,6 +1122,7 @@ impl Desktop {
                     self.call("workspace/initializeDefault", json!({}));
                 }
                 self.check_workspace(cx);
+                self.clear_unconfirmed_warning_if_resolved();
                 self.refresh_sidebar(archive_changed, cx);
             }
             Update::Answered(client, event, result) => {

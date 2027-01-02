@@ -337,6 +337,20 @@ impl Registry {
     pub fn refresh_check(&mut self) {
         // The worker cancels the previous passive peer when a new read starts.
         self.checking = None;
+        // A confirmed member can still show a snapshot-only environment until
+        // its first follow frame arrives. A refresh must ask for that
+        // environment too, otherwise a delayed frame leaves sending blocked.
+        let provisional: Vec<_> = self
+            .folders
+            .iter()
+            .filter_map(|folder| self.provisional_environment(folder))
+            .map(|env| s(&env["environmentId"]).to_owned())
+            .collect();
+        for id in provisional {
+            if !self.verify.contains(&id) {
+                self.require_sync(&id);
+            }
+        }
     }
 
     pub fn needs_check(&self) -> bool {
@@ -1681,6 +1695,28 @@ mod tests {
         assert!(!reg.syncing(&reg.folders[1]));
         assert_eq!(reg.session_workspace(), Ok(Some("y")));
         assert!(reg.edit("y").is_some());
+    }
+
+    #[test]
+    fn refresh_retries_a_provisional_environment_without_a_follow_frame() {
+        let mut reg = provisional_member();
+        assert!(reg.select("y"));
+        assert_eq!(reg.session_workspace(), Err(UNCONFIRMED));
+        assert!(reg.start_check().is_none());
+        reg.refresh_check();
+        let check = reg.start_check().unwrap();
+        reg.finish_check(
+            check,
+            Ok(both(&environment(&["B", "A"], 3), &other(&["E"]))),
+        )
+        .unwrap();
+        assert!(!reg.syncing(&reg.folders[1]));
+        assert_eq!(reg.directories(&reg.folders[1]), ["E"]);
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
+        assert!(reg.edit("y").is_some());
+        // The first stream frame later must not reopen the block.
+        reg.apply(json!({"type":"environment","environment":other(&["E"])}));
+        assert_eq!(reg.session_workspace(), Ok(Some("y")));
     }
 
     #[test]
