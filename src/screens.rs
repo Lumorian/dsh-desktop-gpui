@@ -833,10 +833,15 @@ mod tests {
             stage.shot("terminal-start");
         };
         ready(&mut stage);
-        let shows = |stage: &mut Stage, text: &'static str| {
-            stage.wait(text, move |app, cx| {
+        let shows = |stage: &mut Stage, text: &str| {
+            stage.wait(text, |app, cx| {
                 app.shells.read(cx).screen_text().contains(text)
             });
+        };
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-shift-v"
         };
         stage.write("echo 中文 $((6*7)); stty size; printf '\\033[32mgreen\\033[0m\\n'");
         stage.key("enter");
@@ -882,11 +887,7 @@ mod tests {
         shows(&mut stage, "\nready");
         let item = gpui::ClipboardItem::new_string(text.clone());
         stage.act(|_, _, cx| cx.write_to_clipboard(item));
-        stage.key(if cfg!(target_os = "macos") {
-            "cmd-v"
-        } else {
-            "ctrl-shift-v"
-        });
+        stage.key(paste);
         shows(&mut stage, "got-0");
         let received = std::fs::read_to_string(pasted).unwrap();
         assert!(received == text.replace('\n', "\r"), "{received}");
@@ -900,6 +901,30 @@ mod tests {
         stage.wait("a second shell", |app, cx| {
             app.shells.read(cx).count() == 2 && app.shells.read(cx).ready()
         });
+        // Nobody has to wait for a long paste. It goes on while another
+        // terminal is visible, or none.
+        let text = text.repeat(4);
+        let tabs = stage.act(|app, _, cx| app.shells.read(cx).all());
+        for away in [tabs[0].as_str(), "terminal"] {
+            let name = format!("pasted-{}", away.len());
+            let command = format!("stty raw -echo; echo {name}-$?; head -c {}", text.len());
+            stage.write(&format!("{command} > {name}; stty sane; echo {name}+$?"));
+            stage.key("enter");
+            shows(&mut stage, &format!("{name}-0"));
+            let item = gpui::ClipboardItem::new_string(text.clone());
+            stage.act(|_, _, cx| cx.write_to_clipboard(item));
+            stage.key(paste);
+            stage.click(away);
+            let pasted = folder().join("demo").join(&name);
+            let size = || std::fs::metadata(&pasted).map_or(0, |file| file.len());
+            let early = size();
+            stage.wait("the rest", |_, _| size() == text.len() as u64);
+            let received = std::fs::read_to_string(&pasted).unwrap();
+            assert!(received == text.replace('\n', "\r"), "{name}");
+            assert!(early < text.len() as u64, "there was nothing to wait for");
+            stage.click(if away == "terminal" { away } else { &tabs[1] });
+            shows(&mut stage, &format!("{name}+0"));
+        }
         stage.write("exit 3");
         stage.key("enter");
         stage.pump(600);

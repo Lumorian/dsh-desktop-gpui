@@ -173,7 +173,7 @@ pub struct Screen {
     pub writable: bool,
     /// Set when frames were lost. Only a new attachment repairs the screen.
     pub broken: bool,
-    /// Set when typed text was given up, because an Agent got the terminal.
+    /// Set when typed text was given up, or nobody knows whether it arrived.
     pub cut: bool,
     pub connected: bool,
     pub limits: Limits,
@@ -258,6 +258,7 @@ impl Screen {
         self.connected = false;
         self.writable = false;
         self.broken = false;
+        self.cut |= !self.settled();
         (self.input, self.typed) = (0, 0);
         self.waiting.clear();
         self.forget();
@@ -270,6 +271,7 @@ impl Screen {
     }
     /// Nobody takes the rest.
     fn forget(&mut self) {
+        self.cut |= self.queue.iter().any(|next| next.typed);
         self.queue.clear();
         self.resized = false;
     }
@@ -283,7 +285,7 @@ impl Screen {
         });
         let before = self.queue.len();
         self.queue.retain(|next| !next.typed);
-        self.cut = self.queue.len() < before;
+        self.cut |= self.queue.len() < before;
         if let Some(text) = end {
             let typed = false;
             self.queue.push_front(Input { text, at: 0, typed });
@@ -293,6 +295,11 @@ impl Screen {
     pub fn settled(&self) -> bool {
         let under_way = self.waiting.iter().any(|(n, _)| *n <= self.typed);
         !under_way && !self.queue.iter().any(|next| next.typed)
+    }
+    /// Whether nothing is on its way any more, answers of the terminal and the
+    /// end of a bracket included.
+    pub fn delivered(&self) -> bool {
+        self.waiting.is_empty() && self.queue.is_empty()
     }
     /// Apply one frame. Returns the items to send back.
     pub fn frame(&mut self, v: &Value) -> Vec<Value> {
@@ -354,10 +361,13 @@ impl Screen {
             }
             "ack" => {
                 let sequence = v["sequence"].as_u64().unwrap_or(0);
+                let refused = v["refusal"].is_string();
+                // It will not take the next ones either.
+                self.cut |= refused && !self.settled();
                 while self.waiting.front().is_some_and(|(n, _)| *n <= sequence) {
                     self.waiting.pop_front();
                 }
-                if v["refusal"].is_string() {
+                if refused {
                     self.writable = false;
                     self.forget();
                 }
@@ -942,10 +952,13 @@ impl Link {
 }
 
 #[cfg(all(test, not(windows)))]
+use std::rc::Rc;
+#[cfg(all(test, not(windows)))]
 impl Link {
     /// A link without a connection, and what it was given: requests by their
-    /// method, and input by the stream it goes to.
-    pub fn idle() -> (Self, impl Fn() -> Vec<(String, Value)>) {
+    /// method, input by the stream it goes to, and when a stream is opened or
+    /// cancelled.
+    pub fn idle() -> (Rc<Self>, impl Fn() -> Vec<(String, Value)>) {
         let (orders, inbox) = mpsc::channel();
         let cancel = Cancel::default();
         let given = move || {
@@ -953,13 +966,16 @@ impl Link {
                 Order::Call(method, args) => Some((method.to_owned(), args)),
                 Order::Send(message) => {
                     let mut item: Value = serde_json::from_str(message.to_text().ok()?).ok()?;
-                    let stream = s(&item["streamId"]).to_owned();
-                    (item["type"] == "item").then(|| (stream, item["value"].take()))
+                    Some(if item["type"] == "item" {
+                        (s(&item["streamId"]).to_owned(), item["value"].take())
+                    } else {
+                        (s(&item["type"]).to_owned(), item)
+                    })
                 }
             });
             given.collect()
         };
-        (Self { orders, cancel }, given)
+        (Rc::new(Self { orders, cancel }), given)
     }
 }
 

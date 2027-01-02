@@ -9,7 +9,12 @@ use crate::{
 };
 use alacritty_terminal::{term::TermMode, vte::ansi::CursorShape};
 use gpui_component::input::Input;
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    ops::{Deref, DerefMut, Range},
+    rc::Rc,
+};
 
 const SIZE: f32 = 13.;
 const HEIGHT: f32 = 18.;
@@ -67,14 +72,65 @@ struct Composition {
     over: Option<std::time::Instant>,
 }
 
+/// A terminal that this window is attached to.
+struct Attached {
+    screen: Screen,
+    session: String,
+    /// The connection, which can be an older one.
+    link: Rc<Link>,
+    generation: u64,
+    stream: String,
+    /// It is handed back when all input has arrived, and whether the user
+    /// confirmed it.
+    handing: Option<bool>,
+    /// The Harness has not answered to that. It refuses a request whose
+    /// connection is closed.
+    asked: bool,
+}
+impl Deref for Attached {
+    type Target = Screen;
+    fn deref(&self) -> &Screen {
+        &self.screen
+    }
+}
+impl DerefMut for Attached {
+    fn deref_mut(&mut self) -> &mut Screen {
+        &mut self.screen
+    }
+}
+impl Attached {
+    /// The Harness takes requests and input on two ways. Typed input that
+    /// comes after the hand-back would take the terminal back.
+    fn hand_over(&mut self) {
+        // Another window has the input by now.
+        if !self.writable {
+            self.handing = None;
+        }
+        if self.settled()
+            && let Some(confirmed) = self.handing.take()
+        {
+            let id = &self.info.id;
+            let args = json!({"agentId":self.session,"id":id,"confirmed":confirmed});
+            self.link.call("terminal/handBack", args);
+            self.asked = true;
+        }
+    }
+}
+
 pub struct Shells {
     url: String,
     session: String,
-    link: Option<Link>,
+    link: Option<Rc<Link>>,
     generation: u64,
     roster: Vec<Info>,
     held: Vec<String>,
-    active: Option<Screen>,
+    active: Option<Attached>,
+    /// The user turned to something else while input or a hand-back was on its
+    /// way. The Harness drops what it has not read when this window leaves, so
+    /// they stay attached until all of it has arrived.
+    left: Vec<Attached>,
+    /// Terminals that did not get all input, until the user knows.
+    undelivered: HashSet<String>,
     /// Another one can be open by itself, for example when this was closed
     /// elsewhere.
     turned: Turned,
@@ -91,9 +147,6 @@ pub struct Shells {
     wanted: bool,
     /// The terminal whose hand-back has to be confirmed.
     confirming: Option<String>,
-    /// The open terminal is handed back when all input has arrived, and
-    /// whether the user confirmed it.
-    handing: Option<bool>,
     lost: bool,
     error: String,
     title: Entity<InputState>,
@@ -128,6 +181,8 @@ impl Shells {
             roster: Vec::new(),
             held: Vec::new(),
             active: None,
+            left: Vec::new(),
+            undelivered: HashSet::new(),
             turned: Turned::default(),
             last: HashMap::new(),
             attachment: 0,
@@ -137,7 +192,6 @@ impl Shells {
             creating: false,
             wanted: false,
             confirming: None,
-            handing: None,
             lost: false,
             error: String::new(),
             title,
@@ -150,18 +204,18 @@ impl Shells {
             focus,
         }
     }
-    /// Show the terminals of a session. An empty one closes the connection,
-    /// the processes keep running in the Harness.
+    /// Show the terminals of a session. An empty one closes the connection as
+    /// soon as all input has arrived, the processes keep running in the Harness.
     pub fn follow(&mut self, url: &str, session: &str, cx: &mut Context<Self>) {
         if self.link.is_some() && !self.lost && self.session == session && self.url == url {
             return;
         }
+        self.leave();
         self.generation += 1;
         (self.url, self.session) = (url.into(), session.into());
         self.link = None;
         self.roster.clear();
         self.held.clear();
-        self.active = None;
         self.shells = None;
         self.limits = None;
         self.choosing = false;
@@ -177,22 +231,25 @@ impl Shells {
         }
         let (link, signals) = Link::open(url.into(), session.into());
         link.call("terminal/shells", json!({"agentId":session}));
-        self.link = Some(link);
+        self.link = Some(Rc::new(link));
         let generation = self.generation;
         cx.spawn(async move |view, cx| {
             while let Ok(first) = signals.recv().await {
                 let open = view.update(cx, |this, cx| {
-                    if generation != this.generation {
+                    let mut attached = this.left.iter().chain(&this.active);
+                    if generation != this.generation
+                        && !attached.any(|screen| screen.generation == generation)
+                    {
                         return false;
                     }
-                    this.signal(first, cx);
+                    this.hear(generation, first, cx);
                     // Bound the work of one frame, a program can print faster
                     // than any screen shows.
                     let start = std::time::Instant::now();
                     while start.elapsed() < Duration::from_millis(6)
                         && let Ok(next) = signals.try_recv()
                     {
-                        this.signal(next, cx);
+                        this.hear(generation, next, cx);
                     }
                     cx.notify();
                     true
@@ -231,56 +288,116 @@ impl Shells {
             self.turned = Turned::Nowhere;
         }
     }
-    fn stream(&self) -> String {
-        format!("attach-{}", self.attachment)
-    }
-    fn signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
+    /// What a connection has received. An older one only serves the terminals
+    /// that were attached by it.
+    fn hear(&mut self, generation: u64, signal: Signal, cx: &mut Context<Self>) {
+        let current = generation == self.generation;
         match signal {
-            Signal::Item(stream, value) if stream == "roster" => self.list(&value, cx),
-            Signal::Item(stream, value) if stream == self.stream() => {
-                let Some(screen) = &mut self.active else {
-                    return;
-                };
-                let items = screen.frame(&value);
-                let broken = screen.broken;
-                let cut = std::mem::take(&mut screen.cut);
-                if value["type"] == "snapshot" {
-                    self.error.clear();
-                    self.fit();
-                }
-                if let Some(link) = &self.link {
-                    link.items(&stream, items);
-                }
-                if cut {
-                    self.error = "终端已交还给 Agent，还没有发出的输入不再发送。".into();
-                }
-                if broken {
-                    self.attach_again();
-                }
-                self.hand_over();
-            }
-            Signal::Closed(stream, reason) if stream == self.stream() => {
-                if let Some(screen) = &mut self.active {
-                    screen.detach();
-                }
+            Signal::Item(stream, value) if current && stream == "roster" => self.list(&value, cx),
+            Signal::Item(stream, value) => self.frame(&stream, &value),
+            Signal::Closed(stream, reason) => {
                 // A flood of output can outrun this client. The next
                 // attachment starts from the current screen.
-                if reason.contains("exceeded its buffer") {
-                    self.attach_again();
-                } else if !reason.is_empty() {
+                let again = reason.contains("exceeded its buffer");
+                let open = self.end(|screen| screen.stream == stream, again);
+                if open && !again && !reason.is_empty() {
                     self.error = reason;
                 }
             }
-            Signal::Reply(method, id, result) => self.reply(method, id, result, cx),
+            Signal::Reply(method, id, result) => {
+                // A terminal is handed back by its own connection.
+                let own = method == "terminal/handBack"
+                    && self
+                        .answered(|screen| screen.generation == generation && screen.info.id == id);
+                if current || own {
+                    self.reply(method, id, result, cx);
+                }
+                self.let_go();
+            }
             Signal::Lost(reason) => {
-                self.lost = true;
-                self.error = format!("终端连接已断开 · {reason}");
-                if let Some(screen) = &mut self.active {
-                    screen.detach();
+                if current {
+                    self.lost = true;
+                    self.error = format!("终端连接已断开 · {reason}");
+                }
+                self.answered(|screen| screen.generation == generation);
+                self.end(|screen| screen.generation == generation, !current);
+            }
+        }
+    }
+    /// Nobody waits for the answer to the hand-back of these any more. Returns
+    /// whether there are any.
+    fn answered(&mut self, which: impl Fn(&Attached) -> bool) -> bool {
+        let all = self.left.iter_mut().chain(&mut self.active);
+        let mut found = false;
+        for screen in all.filter(|screen| which(screen)) {
+            (screen.asked, found) = (false, true);
+        }
+        found
+    }
+    fn frame(&mut self, stream: &str, value: &Value) {
+        let mut all = self.left.iter_mut().chain(&mut self.active);
+        let Some(screen) = all.find(|screen| screen.stream == stream) else {
+            return;
+        };
+        let items = screen.frame(value);
+        screen.link.items(stream, items);
+        let (cut, broken) = (std::mem::take(&mut screen.cut), screen.broken);
+        let (id, agent) = (screen.info.id.clone(), screen.info.agent_controls);
+        if !self.shows(&id) {
+            if cut {
+                self.undelivered.insert(id);
+            }
+            self.let_go();
+            return;
+        }
+        if value["type"] == "snapshot" {
+            self.error.clear();
+            self.fit();
+        }
+        if cut && agent {
+            self.error = "终端已交还给 Agent，还没有发出的输入不再发送。".into();
+        } else if cut {
+            self.undelivered.insert(id);
+        }
+        if broken {
+            self.attach_again();
+        }
+        if let Some(screen) = &mut self.active {
+            screen.hand_over();
+        }
+    }
+    /// The user turns to something else. What they wrote still arrives.
+    fn leave(&mut self) {
+        self.left.extend(self.active.take());
+        self.let_go();
+    }
+    /// Nothing is on its way to these any more.
+    fn let_go(&mut self) {
+        self.left.retain_mut(|screen| {
+            screen.hand_over();
+            let done = screen.delivered() && !screen.asked;
+            if done {
+                screen.link.unsubscribe(&screen.stream);
+            }
+            !done
+        });
+    }
+    /// Attachments that are over. Returns whether the open one is.
+    fn end(&mut self, over: impl Fn(&Attached) -> bool, again: bool) -> bool {
+        for screen in self.left.iter_mut().chain(&mut self.active) {
+            if over(screen) {
+                screen.detach();
+                if std::mem::take(&mut screen.cut) {
+                    self.undelivered.insert(screen.info.id.clone());
                 }
             }
-            _ => (),
         }
+        self.let_go();
+        let open = self.active.as_ref().is_some_and(over);
+        if open && again {
+            self.attach_again();
+        }
+        open
     }
     fn list(&mut self, value: &Value, cx: &mut Context<Self>) {
         self.roster = value
@@ -300,11 +417,11 @@ impl Shells {
         }
         self.held
             .retain(|id| self.roster.iter().any(|info| info.id == *id));
-        let gone = self
-            .active
-            .as_ref()
-            .is_some_and(|screen| !self.roster.iter().any(|info| info.id == screen.info.id));
-        if gone {
+        let roster = &self.roster;
+        let here = |screen: &Attached| roster.iter().any(|info| info.id == screen.info.id);
+        self.left
+            .retain(|screen| screen.session != self.session || here(screen));
+        if self.active.as_ref().is_some_and(|screen| !here(screen)) {
             self.active = None;
             self.renaming = false;
             self.confirming = None;
@@ -322,53 +439,74 @@ impl Shells {
         }
     }
     fn attach(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some((link, limits)) = self.link.as_ref().zip(self.limits) else {
+        let Some((link, limits)) = self.link.clone().zip(self.limits) else {
             return;
         };
-        link.unsubscribe(&format!("attach-{}", self.attachment));
-        self.attachment += 1;
-        let info = self
-            .roster
-            .iter()
-            .find(|info| info.id == id)
-            .cloned()
-            .unwrap_or(Info {
-                id: id.clone(),
-                running: true,
-                ..Info::default()
-            });
-        // Keep the old picture until the new one arrives.
-        match &mut self.active {
-            Some(screen) if screen.info.id == id => screen.detach(),
-            _ => {
-                self.active.insert(Screen::new(info)).limits = limits;
-                self.marked.clear();
+        if self.shows(&id) {
+            // Keep the old picture until the new one arrives.
+            self.attach_again();
+        } else {
+            self.leave();
+            self.marked.clear();
+            let known = |screen: &Attached| screen.info.id == id;
+            if let Some(at) = self.left.iter().position(known) {
+                // Another attachment would take the input from this one.
+                self.active = Some(self.left.remove(at));
+                self.fit();
+            } else {
+                let info = self.roster.iter().find(|info| info.id == id);
+                let mut screen = Screen::new(info.cloned().unwrap_or(Info {
+                    id: id.clone(),
+                    running: true,
+                    ..Info::default()
+                }));
+                screen.limits = limits;
+                self.active = Some(Attached {
+                    screen,
+                    session: self.session.clone(),
+                    link,
+                    generation: self.generation,
+                    stream: String::new(),
+                    handing: None,
+                    asked: false,
+                });
+                self.subscribe();
             }
         }
         if self.turned == Turned::Next {
             self.turned = Turned::One(id.clone());
         }
-        self.last.insert(self.session.clone(), id.clone());
+        self.last.insert(self.session.clone(), id);
         self.renaming = false;
         self.confirming = None;
-        self.handing = None;
         self.error.clear();
-        let args = json!({"agentId":self.session,"id":id});
-        link.subscribe(&self.stream(), "terminal/attach", args);
         cx.notify();
     }
     fn attach_again(&mut self) {
+        let Some((_, screen)) = self.link.as_ref().zip(self.active.as_mut()) else {
+            return;
+        };
+        screen.link.unsubscribe(&screen.stream);
+        screen.detach();
+        if std::mem::take(&mut screen.cut) {
+            self.undelivered.insert(screen.info.id.clone());
+        }
+        // What waited is lost, so the user has to look at it first.
+        screen.handing = None;
+        self.subscribe();
+    }
+    /// Attach the open terminal by the current connection.
+    fn subscribe(&mut self) {
         let Some((link, screen)) = self.link.as_ref().zip(self.active.as_mut()) else {
             return;
         };
-        link.unsubscribe(&format!("attach-{}", self.attachment));
         self.attachment += 1;
-        screen.detach();
-        // What waited is lost, so the user has to look at it first.
-        self.handing = None;
+        screen.stream = format!("attach-{}", self.attachment);
+        // The answer would come by the connection of before.
+        screen.asked &= screen.generation == self.generation;
+        (screen.link, screen.generation) = (link.clone(), self.generation);
         let args = json!({"agentId":self.session,"id":screen.info.id});
-        let stream = format!("attach-{}", self.attachment);
-        link.subscribe(&stream, "terminal/attach", args);
+        link.subscribe(&screen.stream, "terminal/attach", args);
     }
     fn reply(
         &mut self,
@@ -493,7 +631,6 @@ impl Shells {
             return;
         }
         self.confirming = None;
-        self.handing = Some(confirmed);
         // What the input method still writes here would take it back.
         self.marked.clear();
         if let Some(composition) = &mut self.composition
@@ -501,26 +638,11 @@ impl Shells {
         {
             composition.terminal.clear();
         }
-        self.hand_over();
+        if let Some(screen) = &mut self.active {
+            screen.handing = Some(confirmed);
+            screen.hand_over();
+        }
         cx.notify();
-    }
-    /// The Harness takes requests and input on two ways. Typed input that
-    /// comes after the hand-back would take the terminal back.
-    fn hand_over(&mut self) {
-        let Some((link, screen)) = self.link.as_ref().zip(self.active.as_ref()) else {
-            return;
-        };
-        // Another window has the input by now.
-        if !screen.writable {
-            self.handing = None;
-        }
-        if screen.settled()
-            && let Some(confirmed) = self.handing.take()
-        {
-            let id = &screen.info.id;
-            let args = json!({"agentId":self.session,"id":id,"confirmed":confirmed});
-            link.call("terminal/handBack", args);
-        }
     }
     /// Columns and rows that fit the panel.
     fn grid(&self) -> Option<(usize, usize)> {
@@ -535,10 +657,9 @@ impl Shells {
     fn fit(&mut self) {
         if let Some((columns, rows)) = self.grid()
             && let Some(screen) = &mut self.active
-            && let Some(link) = &self.link
         {
             let items = screen.resize(columns, rows);
-            link.items(&format!("attach-{}", self.attachment), items);
+            screen.link.items(&screen.stream, items);
         }
     }
     /// Input of the user, who keeps the terminal by going on.
@@ -546,13 +667,15 @@ impl Shells {
         if !self.meant() {
             return;
         }
-        self.handing = None;
+        if let Some(screen) = &mut self.active {
+            screen.handing = None;
+        }
         self.pass(cx, act);
     }
     fn pass(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Screen) -> Vec<Value>) {
-        let stream = self.stream();
-        if let (Some(link), Some(screen)) = (&self.link, &mut self.active) {
-            link.items(&stream, act(screen));
+        if let Some(screen) = &mut self.active {
+            let items = act(screen);
+            screen.link.items(&screen.stream, items);
         }
         cx.notify();
     }
@@ -562,7 +685,7 @@ impl Shells {
         let local = position - metrics.bounds.origin;
         let x = ((f32::from(local.x) - PADDING) / metrics.cell.max(1.)).max(0.);
         let y = ((f32::from(local.y) - PADDING) / HEIGHT).max(0.);
-        let (columns, rows) = self.active.as_ref().map_or((2, 1), Screen::size);
+        let (columns, rows) = self.active.as_deref().map_or((2, 1), Screen::size);
         let past = x as usize >= columns;
         (
             (x as usize).min(columns - 1),
@@ -578,7 +701,7 @@ impl Shells {
         let reports = |screen: &Screen| {
             screen.mode().intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift
         };
-        if self.active.as_ref().is_some_and(reports) {
+        if self.active.as_deref().is_some_and(reports) {
             self.send(cx, |screen| {
                 let report = mouse(screen.mode(), 0, column, row, true);
                 screen.write(report)
@@ -593,7 +716,7 @@ impl Shells {
     }
     fn release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         let reports = |screen: &Screen| screen.mode().intersects(TermMode::MOUSE_MODE);
-        if std::mem::take(&mut self.dragging) || !self.active.as_ref().is_some_and(reports) {
+        if std::mem::take(&mut self.dragging) || !self.active.as_deref().is_some_and(reports) {
             return;
         }
         let (column, row, _) = self.cell(event.position);
@@ -638,7 +761,7 @@ impl Shells {
             alt: stroke.modifiers.alt,
             shift: stroke.modifiers.shift,
         };
-        let mode = self.active.as_ref().map(Screen::mode).unwrap_or_default();
+        let mode = self.active.as_deref().map(Screen::mode).unwrap_or_default();
         if let Some(text) = encode(&stroke.key, held, mode) {
             self.send(cx, |screen| screen.write(text));
             cx.stop_propagation();
@@ -658,7 +781,7 @@ impl Shells {
         cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.active.as_mut().and_then(Screen::selected) {
+        if let Some(text) = self.active.as_deref_mut().and_then(Screen::selected) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -762,17 +885,32 @@ impl Shells {
         });
         cx.notify();
     }
+    /// One line about a terminal that did not get all input. Another one can
+    /// be visible.
+    fn incomplete(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let mut roster = self.roster.iter();
+        let info = roster.find(|info| self.undelivered.contains(&info.id))?;
+        let (id, at) = (info.id.clone(), format!("incomplete-{}", info.id));
+        let (icon, label) = if self.shows(&id) {
+            ("check", "知道了")
+        } else {
+            ("square-terminal", "查看")
+        };
+        let text = format!("「{}」还有输入没有送达，请检查后再继续。", info.title);
+        let line = line(text).text_color(rgb(RED)).child(
+            button("undelivered", icon, label)
+                .mark("undelivered")
+                .text_xs()
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.undelivered.remove(&id);
+                    this.turn_to(&id, w, cx);
+                    cx.notify();
+                })),
+        );
+        Some(line.id(SharedString::from(at)))
+    }
     /// One line about the state of the visible terminal, with its action.
     fn notice(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let line = |text: String| {
-            row()
-                .flex_shrink_0()
-                .min_h(px(32.))
-                .px_3()
-                .bg(rgb(PAPER))
-                .text_size(px(12.))
-                .child(div().flex_1().min_w_0().child(text))
-        };
         if self.lost || !self.error.is_empty() {
             return Some(
                 line(self.error.clone()).text_color(rgb(RED)).child(
@@ -799,7 +937,10 @@ impl Shells {
                 .mark("keep-control")
                 .text_xs()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    (this.confirming, this.handing) = (None, None);
+                    this.confirming = None;
+                    if let Some(screen) = &mut this.active {
+                        screen.handing = None;
+                    }
                     cx.notify();
                 }))
         };
@@ -857,7 +998,7 @@ impl Shells {
                 let text = format!("由 Agent 控制{sandbox}。你一输入就由你接管。");
                 return Some(line(text));
             }
-            if self.handing.is_some() {
+            if screen.handing.is_some() {
                 let text = "还有输入没有送达，送达后交还给 Agent。继续输入则不交还。";
                 return Some(line(text.into()).child(keep(cx)));
             }
@@ -877,14 +1018,14 @@ impl Shells {
         None
     }
     fn canvas(&self, focused: bool, cx: &mut Context<Self>) -> Div {
-        let rows = self.active.as_ref().map(Screen::rows).unwrap_or_default();
+        let rows = self.active.as_deref().map(Screen::rows).unwrap_or_default();
         let live = self
             .active
             .as_ref()
             .is_some_and(|screen| screen.info.running && screen.connected);
         let cursor = self
             .active
-            .as_ref()
+            .as_deref()
             .and_then(Screen::cursor)
             .filter(|_| live);
         let marked = self.marked.clone();
@@ -917,6 +1058,16 @@ impl Shells {
             .size_full(),
         )
     }
+}
+
+fn line(text: String) -> Div {
+    row()
+        .flex_shrink_0()
+        .min_h(px(32.))
+        .px_3()
+        .bg(rgb(PAPER))
+        .text_size(px(12.))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1107,12 +1258,14 @@ impl EntityInputHandler for Shells {
         if !self.meant() {
             return;
         }
-        let Some(open) = self.active.as_ref().map(|screen| &screen.info.id) else {
+        let composes = self.composes();
+        let Some(screen) = &mut self.active else {
             return;
         };
-        if !self.composes() {
+        let open = &screen.screen.info.id;
+        if !composes {
             // The user goes on.
-            self.handing = None;
+            screen.handing = None;
             self.composition = Some(Composition {
                 terminal: open.clone(),
                 over: None,
@@ -1207,6 +1360,7 @@ impl Render for Shells {
                 )
             })
             // A press on a button for one terminal is no click for the next.
+            .children(self.incomplete(cx))
             .children(self.notice(cx).map(|line| line.id(open)))
             .child(if empty {
                 col()
@@ -1279,10 +1433,18 @@ impl Render for Shells {
 #[cfg(all(test, not(windows)))]
 impl Shells {
     pub fn screen_text(&self) -> String {
-        self.active.as_ref().map(Screen::text).unwrap_or_default()
+        self.active.as_deref().map(Screen::text).unwrap_or_default()
     }
     pub fn linked(&self) -> bool {
         self.link.is_some()
+    }
+    pub fn signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
+        self.hear(self.generation, signal, cx);
+    }
+    /// The stream of the open terminal.
+    pub fn stream(&self) -> String {
+        let open = self.active.as_ref();
+        open.map_or_else(String::new, |screen| screen.stream.clone())
     }
     pub fn ready(&self) -> bool {
         self.active
@@ -1296,6 +1458,11 @@ impl Shells {
     }
     pub fn count(&self) -> usize {
         self.roster.len()
+    }
+    /// Their marks.
+    pub fn all(&self) -> Vec<String> {
+        let roster = self.roster.iter();
+        roster.map(|info| format!("terminal-{}", info.id)).collect()
     }
     pub fn columns(&self) -> usize {
         self.active.as_ref().map_or(0, |screen| screen.size().0)
@@ -1311,6 +1478,10 @@ mod tests {
         ScrollEvent, Window, point,
     };
     use serde_json::{Value, json};
+    use std::{
+        collections::BTreeMap,
+        rc::{Rc, Weak},
+    };
 
     /// What the key sends.
     const UP: &str = "\u{1b}[A";
@@ -1354,6 +1525,10 @@ mod tests {
             self.stage.shows("");
             done
         }
+        /// Where the input of the open terminal goes.
+        fn stream(&mut self) -> String {
+            self.act(|shells, _, _| shells.stream())
+        }
         /// Open a tab, as a click on it does.
         fn open(&mut self, id: &str) {
             self.act(|shells, w, cx| shells.turn_to(id, w, cx));
@@ -1396,9 +1571,68 @@ mod tests {
                 self.frame(json!({"type":"ack","sequence":sequence}));
             }
         }
+        /// The Harness takes all that is sent. Returns what was typed into each
+        /// stream, and the other requests with the stream or terminal of each.
+        fn deliver(&mut self) -> (BTreeMap<String, String>, Vec<String>) {
+            let (mut typed, mut others) = (BTreeMap::<String, String>::new(), Vec::new());
+            loop {
+                let given = (self.given)();
+                if given.is_empty() {
+                    return (typed, others);
+                }
+                for (name, item) in given {
+                    if let Some(of) = item["streamId"].as_str().or(item["id"].as_str()) {
+                        others.push(format!("{name} {of}"));
+                    }
+                    if item["typed"] == true {
+                        let text = item["data"].as_str().unwrap();
+                        typed.entry(name.clone()).or_default().push_str(text);
+                    }
+                    if let Some(sequence) = item["sequence"].as_u64() {
+                        let ack = json!({"type":"ack","sequence":sequence});
+                        self.act(|shells, _, cx| shells.signal(Signal::Item(name, ack), cx));
+                    }
+                }
+            }
+        }
+        /// The Harness answers to a hand-back, by the connection it came from.
+        fn answer(&mut self, by: u64, id: &str, answer: anyhow::Result<Value>) {
+            let reply = Signal::Reply("terminal/handBack", id.into(), answer);
+            self.act(|shells, _, cx| shells.hear(by, reply, cx));
+        }
+        /// Paste a text that does not fit into the window of the Harness.
+        /// Returns what the terminal has to get.
+        fn paste(&mut self) -> String {
+            let text = "xy".repeat(20_000);
+            self.frame(json!({"type":"output","sequence":1,"data":"\u{1b}[?2004h"}));
+            self.act(|shells, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                shells.paste(cx);
+            });
+            format!("\u{1b}[200~{text}\u{1b}[201~")
+        }
+        /// The panel is closed, or shows another session. Returns whether the
+        /// connection of before is still there.
+        fn turn_away(&mut self, session: &str) -> Weak<Link> {
+            self.act(|shells, _, cx| {
+                let link = Rc::downgrade(shells.link.as_ref().unwrap());
+                shells.follow("", session, cx);
+                assert!(shells.link.is_none() && shells.count() == 0);
+                link
+            })
+        }
+        /// The session is shown, by a connection of its own.
+        fn turn_back(&mut self, link: Rc<Link>) {
+            self.act(|shells, _, cx| {
+                shells.follow("", "test", cx);
+                shells.url = "http://127.0.0.1:1".into();
+                shells.link = Some(link);
+                shells.limits = Some(Limits::read(&Value::Null));
+            });
+        }
         /// What was typed into the open terminal. Nothing may go elsewhere.
         fn typed(&mut self) -> String {
-            let open = self.act(|shells, _, _| shells.stream());
+            let open = self.stream();
             let given = (self.given)().into_iter();
             let typed = given.filter(|(_, item)| item["typed"] == true);
             let typed = typed.map(|(stream, item)| {
@@ -1560,7 +1794,8 @@ mod tests {
             assert!(desk.stage.shows("keep-control") && !desk.stage.shows("hand-back"));
             let mut expected = vec!["9000", "false"];
             match next {
-                "nothing" => (),
+                // To look at something else changes nothing.
+                "nothing" | "another tab" | "another session" => (),
                 _ if half => (),
                 "confirmed" => expected[1] = "true",
                 "scrolling" => desk.act(|shells, _, cx| {
@@ -1625,6 +1860,21 @@ mod tests {
                 );
             }
         }
+        // The user does not wait for it.
+        desk.open("a");
+        desk.drain();
+        desk.act(|shells, _, cx| shells.paste(cx));
+        desk.stage.click("hand-back");
+        desk.open("b");
+        let (stream, by) = desk.act(|shells, _, _| {
+            let left = &shells.left[0];
+            (left.stream.clone(), left.generation)
+        });
+        let (typed, others) = desk.deliver();
+        assert_eq!(typed[&stream].len(), 9000);
+        assert_eq!(others, ["terminal/handBack a"]);
+        desk.answer(by, "a", Ok(json!("returned")));
+        assert_eq!(desk.deliver().1, [format!("cancel {stream}")]);
         // Someone else hands it back. The rest of the text is given up.
         desk.open("a");
         desk.drain();
@@ -1632,6 +1882,243 @@ mod tests {
         desk.frame(state("agent", true));
         let told = desk.act(|shells, _, _| shells.error.clone());
         assert!(told.contains("没有发出"), "{told}");
+    }
+
+    /// The Harness drops what it has not read when the window leaves. A paste
+    /// takes a while, and the user does not have to wait for it.
+    #[test]
+    fn a_terminal_gets_all_input_when_the_user_has_turned_away() {
+        for (away, back) in ["a tab", "nothing", "a session"]
+            .into_iter()
+            .flat_map(|away| [(away, false), (away, true)])
+        {
+            let mut desk = desk();
+            desk.listed(&["a", "b"]);
+            desk.open("b");
+            let mut whole = desk.paste();
+            let stream = desk.stream();
+            let old = match away {
+                "a tab" => {
+                    desk.open("a");
+                    None
+                }
+                "nothing" => Some(desk.turn_away("")),
+                _ => Some(desk.turn_away("other")),
+            };
+            if back {
+                // There is a new connection, and the terminal keeps the old one.
+                if old.is_some() {
+                    desk.turn_back(Link::idle().0);
+                    desk.listed(&["a", "b"]);
+                } else {
+                    desk.act(|shells, w, cx| shells.turn_to("b", w, cx));
+                }
+                assert_eq!(desk.stream(), stream, "{away}");
+                desk.act(|shells, w, cx| w.focus(&shells.focus, cx));
+                desk.stage.key("up");
+                whole.push_str(UP);
+            }
+            let (typed, others) = desk.deliver();
+            let (got, all) = (typed.get(&stream).unwrap(), whole.len());
+            assert!(*got == whole, "{away}: {} of {all}", got.len());
+            assert_eq!(typed.len(), 1, "{away}: nothing goes elsewhere");
+            // It is attached once, and only as long as it is needed.
+            let of = |what: &str| {
+                let all = others
+                    .iter()
+                    .filter(|name| **name == format!("{what} {stream}"));
+                all.count()
+            };
+            assert_eq!(
+                (of("open"), of("cancel")),
+                (1, usize::from(!back)),
+                "{away}"
+            );
+            assert!(desk.act(|shells, _, _| shells.left.is_empty()));
+            let open = old.is_some_and(|link| link.upgrade().is_some());
+            assert_eq!(open, back && away != "a tab", "{away}");
+        }
+    }
+    /// The Harness takes back the login together with its connection, and then
+    /// refuses what comes by it.
+    #[test]
+    fn a_connection_stays_until_the_hand_back_is_answered() {
+        let answers = || {
+            let some = ["returned", "needs-confirmation", "unavailable"];
+            some.map(|answer| Ok(json!(answer)))
+                .into_iter()
+                .chain([Err(anyhow::anyhow!("refused"))])
+        };
+        // The user closes the panel, and opens it again or not. They ask for
+        // it before that, with or without input on its way, or afterwards.
+        for (ask, back) in [
+            ("before", false),
+            ("before", true),
+            ("at once", false),
+            ("at once", true),
+            ("after", true),
+        ] {
+            for answer in answers() {
+                let mut desk = desk();
+                desk.listed(&["a", "b"]);
+                desk.open("a");
+                if ask != "at once" {
+                    desk.paste();
+                }
+                if ask != "after" {
+                    desk.stage.click("hand-back");
+                }
+                let by = desk.act(|shells, _, _| shells.generation);
+                let old = desk.turn_away("");
+                if back {
+                    desk.turn_back(Link::idle().0);
+                    desk.listed(&["b", "a"]);
+                }
+                if ask == "after" {
+                    desk.deliver();
+                    desk.stage.click("hand-back");
+                }
+                let case = format!("{ask}, {back}, {answer:?}");
+                let (_, others) = desk.deliver();
+                let asked = others.iter().filter(|name| *name == "terminal/handBack a");
+                assert_eq!(asked.count(), 1, "{case}");
+                assert!(old.upgrade().is_some(), "{case}: nobody takes it");
+                let (confirms, fails) = match &answer {
+                    Ok(answer) => (answer == "needs-confirmation", answer == "unavailable"),
+                    Err(_) => (false, true),
+                };
+                desk.answer(by, "a", answer);
+                assert_eq!(old.upgrade().is_some(), back, "{case}");
+                assert_eq!(
+                    desk.stage.shows("confirm-hand-back"),
+                    back && confirms,
+                    "{case}"
+                );
+                let told = desk.act(|shells, _, _| !shells.error.is_empty());
+                assert_eq!(told, back && fails, "{case}");
+            }
+        }
+        // Nobody answers any more.
+        for lost in [true, false] {
+            let mut desk = desk();
+            desk.listed(&["a"]);
+            desk.open("a");
+            desk.stage.click("hand-back");
+            let by = desk.act(|shells, _, _| shells.generation);
+            let old = desk.turn_away("");
+            assert!(old.upgrade().is_some());
+            if lost {
+                let end = Signal::Lost("gone".into());
+                desk.act(|shells, _, cx| shells.hear(by, end, cx));
+            } else {
+                desk.turn_back(Link::idle().0);
+                desk.listed(&["a"]);
+                desk.act(|shells, _, _| shells.attach_again());
+                // The terminal has another connection by now.
+                desk.answer(by, "a", Ok(json!("needs-confirmation")));
+                assert!(!desk.stage.shows("confirm-hand-back"));
+                desk.turn_away("");
+            }
+            assert!(desk.act(|shells, _, _| shells.left.is_empty()), "{lost}");
+            assert!(old.upgrade().is_none(), "{lost}");
+        }
+        // Each waits for its own.
+        let mut desk = desk();
+        desk.listed(&["a", "b"]);
+        for id in ["a", "b"] {
+            desk.open(id);
+            desk.stage.click("hand-back");
+        }
+        let by = desk.act(|shells, _, _| shells.generation);
+        let old = desk.turn_away("");
+        desk.deliver();
+        for (id, more) in [("a", true), ("b", false)] {
+            desk.answer(by, id, Ok(json!("returned")));
+            assert_eq!(old.upgrade().is_some(), more, "{id}");
+        }
+    }
+    /// Input can be lost after it was taken. Nobody sends it again, or to another
+    /// terminal.
+    #[test]
+    fn the_user_learns_which_terminal_did_not_get_all_input() {
+        let state = |control: &str, writable: bool| {
+            let info = json!({"id":"b","title":"b","state":"running","origin":"agent",
+                "control":control});
+            json!({"type":"state","writable":writable,"info":info})
+        };
+        let refused = |sequence| json!({"type":"ack","sequence":sequence,"refusal":"read-only"});
+        let item = |stream: &str, value| Signal::Item(stream.into(), value);
+        let flood = "Stream exceeded its buffer";
+        for (end, away) in [
+            "an Agent",
+            "another window",
+            "refused",
+            "closed",
+            "a flood",
+            "no connection",
+        ]
+        .into_iter()
+        .flat_map(|end| [(end, false), (end, true)])
+        {
+            // Some of it waits here, all of it is on its way, or it is there.
+            for input in ["long", "short", "none"] {
+                let case = format!("{end}, away {away}, {input}");
+                let mut desk = desk();
+                desk.listed(&["a", "b"]);
+                desk.open("b");
+                match input {
+                    "long" => drop(desk.paste()),
+                    "short" => desk.act(|shells, _, cx| shells.send(cx, |b| b.write("ls".into()))),
+                    _ => (),
+                }
+                let stream = desk.stream();
+                if away {
+                    desk.open("a");
+                }
+                let sent = |(name, item): (String, Value)| (name == stream).then_some(item);
+                let sent: Vec<_> = (desk.given)().into_iter().filter_map(sent).collect();
+                let last = sent.last().and_then(|item| item["sequence"].as_u64());
+                let signals = match end {
+                    "an Agent" => vec![item(&stream, state("agent", true))],
+                    // What is on its way is refused then.
+                    "another window" => {
+                        let state = item(&stream, state("user", false));
+                        let refused = last.map(|last| item(&stream, refused(last)));
+                        [state].into_iter().chain(refused).collect()
+                    }
+                    "refused" => vec![item(&stream, refused(last.unwrap_or(1)))],
+                    "closed" => vec![Signal::Closed(stream.clone(), String::new())],
+                    "a flood" => vec![Signal::Closed(stream.clone(), flood.into())],
+                    _ => vec![Signal::Lost("gone".into())],
+                };
+                for signal in signals {
+                    desk.act(|shells, _, cx| shells.signal(signal, cx));
+                }
+                // The Agent took it from the user, who looks at it. What is on
+                // its way takes it back.
+                let agent = end == "an Agent";
+                let told = desk.act(|shells, _, _| shells.error.contains("还没有发出"));
+                assert_eq!(told, agent && !away && input == "long", "{case}");
+                let lost = input == "long" || input == "short" && !agent;
+                assert_eq!(desk.stage.shows("undelivered"), lost && !told, "{case}");
+                // Only what is on its way still arrives.
+                if let Some(last) = last.filter(|_| agent) {
+                    let ack = json!({"type":"ack","sequence":last});
+                    desk.act(|shells, _, cx| shells.signal(item(&stream, ack), cx));
+                }
+                let (typed, _) = desk.deliver();
+                assert!(typed.is_empty(), "{case}: {typed:?}");
+                if lost && !told {
+                    desk.stage.click("undelivered");
+                    assert!(desk.act(|shells, _, _| shells.shows("b")), "{case}");
+                    assert!(!desk.stage.shows("undelivered"), "{case}");
+                    // What is over does not come back.
+                    let over = ["closed", "a flood", "no connection"].contains(&end);
+                    assert!(!away || !over || desk.stream() != stream, "{case}");
+                }
+                assert!(desk.act(|shells, _, _| shells.left.is_empty()), "{case}");
+            }
+        }
     }
 
     /// X11 breaks it off with the click on another tab, and may commit it then.
