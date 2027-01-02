@@ -1164,7 +1164,7 @@ impl Desktop {
             .child(card)
     }
     fn directory_editor(&self, edit: &workspace::DirectoryEdit, cx: &mut Context<Self>) -> Div {
-        let saving = self.saving_directories;
+        let saving = self.registry.saving();
         let mut paths = col()
             .id("workspace-directories")
             .flex_1()
@@ -1185,7 +1185,7 @@ impl Desktop {
                             button("main-dir", "pin", "设为主目录").on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(edit) = &mut this.directory_edit
-                                        && !this.saving_directories
+                                        && !this.registry.saving()
                                         && i < edit.paths.len()
                                     {
                                         edit.paths[..=i].rotate_right(1);
@@ -1199,7 +1199,7 @@ impl Desktop {
                         r.child(button("remove-dir", "close", "移除").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(edit) = &mut this.directory_edit
-                                    && !this.saving_directories
+                                    && !this.registry.saving()
                                     && edit.paths.len() > 1
                                     && i < edit.paths.len()
                                 {
@@ -1417,7 +1417,10 @@ impl Desktop {
                         .child(small(self.registry.directories(f).join("  ·  "))),
                 )
                 .when(
-                    self.registry.environment(f).is_some() && !self.saving_directories,
+                    self.registry.environment(f).is_some()
+                        && !self.registry.saving()
+                        && self.workspace_ready
+                        && !self.registry.syncing(),
                     |r| {
                         r.child(
                             button("edit-dirs", "settings", "目录").on_click(cx.listener(
@@ -1433,6 +1436,7 @@ impl Desktop {
                         )
                     },
                 )
+                .when(self.registry.syncing(), |r| r.child(small("正在确认目录…")))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.registry.selected = id.clone();
                     if this.session.is_empty() {

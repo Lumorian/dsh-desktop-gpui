@@ -46,10 +46,12 @@ enum Lane {
     Write,
     Follow,
     Search,
+    Workspace,
 }
 fn lane(job: &Job) -> Lane {
     match job {
         Job::Follow(..) => Lane::Follow,
+        Job::CheckWorkspace(..) => Lane::Workspace,
         Job::Search(..) => Lane::Search,
         Job::Older(..) => Lane::Page,
         Job::Call("session/cancel" | "$events/result", ..) => Lane::Control,
@@ -201,6 +203,7 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         let events = subscription(&api, &url, 0, String::new(), &tx);
         let mut follow = Cancel::default();
         let mut search = Cancel::default();
+        let mut check = Cancel::default();
         let searches = search_worker(api.clone(), url.clone(), tx.clone());
         let active = Arc::new(AtomicBool::new(true));
         let reads = Refreshes::default();
@@ -249,6 +252,23 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                 break;
             }
             let dest = match lane(&job) {
+                Lane::Workspace => {
+                    let Job::CheckWorkspace(revision) = job else {
+                        unreachable!()
+                    };
+                    check.stop();
+                    check = Cancel::default();
+                    let mut cancel = check.clone();
+                    let (api, url, tx) = (api.clone(), url.clone(), tx.clone());
+                    thread::spawn(move || {
+                        let result = api
+                            .passive(&url, &cancel)
+                            .and_then(|peer| peer.workspace_snapshot(&mut cancel));
+                        cancel.socket.lock().unwrap().take();
+                        let _ = tx.send_blocking(Update::WorkspaceSnapshot(revision, result));
+                    });
+                    continue;
+                }
                 Lane::Search => {
                     let Job::Search(revision, request) = job else {
                         unreachable!()
@@ -291,6 +311,7 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
         events.stop();
         follow.stop();
         search.stop();
+        check.stop();
     });
     jobs
 }

@@ -79,6 +79,19 @@ fn live_harness() {
                 edit.request(&registry).unwrap(),
             )
             .unwrap();
+        let mut check = Cancel::default();
+        let snapshot = api
+            .passive(&url, &check)
+            .unwrap()
+            .workspace_snapshot(&mut check)
+            .unwrap();
+        assert!(
+            snapshot["environments"]
+                .as_array()
+                .unwrap()
+                .contains(&environment["environment"])
+        );
+        check.stop();
         loop {
             if let Update::Workspace(frame) = read.recv_blocking().unwrap() {
                 registry.apply(frame);

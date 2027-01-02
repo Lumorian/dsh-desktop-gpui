@@ -69,7 +69,6 @@ struct Desktop {
     filtered: Vec<workspace::Entry>,
     registry: workspace::Registry,
     directory_edit: Option<workspace::DirectoryEdit>,
-    saving_directories: bool,
     searching: bool,
     inspector: bool,
     api_key: Entity<InputState>,
@@ -177,7 +176,6 @@ impl Desktop {
             filtered: vec![],
             registry: Default::default(),
             directory_edit: None,
-            saving_directories: false,
             searching: false,
             inspector: false,
             key_configured: None,
@@ -301,8 +299,8 @@ impl Desktop {
             self.results.note = "已断开，显示上次搜索结果";
         }
         self.workspace_ready = false;
-        self.registry.invalidate_save();
-        self.saving_directories = false;
+        self.registry.offline();
+        self.registry.cancel_save();
         self.directory_edit = None;
         self.loaded = false;
         self.loading_page = false;
@@ -356,6 +354,24 @@ impl Desktop {
     }
     fn refresh(&self) {
         self.call("session/list", json!({"_request":{}}))
+    }
+    fn check_workspace(&mut self) {
+        if !self.workspace_ready {
+            return;
+        }
+        let Some(revision) = self.registry.start_check() else {
+            return;
+        };
+        if self.error.starts_with("工作区目录尚未确认") {
+            self.error.clear();
+        }
+        if !self
+            .jobs
+            .as_ref()
+            .is_some_and(|tx| tx.send(Job::CheckWorkspace(revision)).is_ok())
+        {
+            self.offline("无法同步工作区目录".into());
+        }
     }
     fn filter(&mut self) {
         self.filtered = self.registry.entries(&self.sessions, &self.results);
@@ -438,7 +454,7 @@ impl Desktop {
                 let _ = view.update(cx, |this, cx| {
                     if let Some(edit) = &mut this.directory_edit
                         && edit.token == token
-                        && !this.saving_directories
+                        && !this.registry.saving()
                     {
                         for path in paths {
                             if let Some(path) = path.to_str() {
@@ -460,19 +476,17 @@ impl Desktop {
         let Some(edit) = &self.directory_edit else {
             return;
         };
-        if self.saving_directories || !self.workspace_ready {
+        if self.registry.saving() || !self.workspace_ready {
             return;
         }
         match self.registry.prepare_save(edit) {
             Ok(write) => {
                 self.error.clear();
-                if self
+                if !self
                     .jobs
                     .as_ref()
                     .is_some_and(|tx| tx.send(Job::Directories(write)).is_ok())
                 {
-                    self.saving_directories = true;
-                } else {
                     self.offline("无法提交工作区目录".into());
                 }
             }
@@ -504,6 +518,7 @@ impl Desktop {
         self.confirm = None;
         self.panel = panel;
         match panel {
+            Panel::Workspaces => self.check_workspace(),
             Panel::Tasks => self.call("schedule/list", json!({"request":{}})),
             Panel::Modes => self.call("agentPresets/list", json!({})),
             Panel::Permissions => self.call("permissionPresets/catalog", json!({})),
@@ -719,7 +734,15 @@ impl Desktop {
             }
             Update::WorkspaceOffline => {
                 self.workspace_ready = false;
-                self.registry.invalidate_save();
+                self.registry.offline();
+            }
+            Update::WorkspaceSnapshot(revision, result) => {
+                if let Err(e) = self.registry.finish_check(revision, result) {
+                    self.error = format!("工作区目录尚未确认，请刷新重试 · {e}");
+                } else {
+                    self.check_workspace();
+                }
+                self.filter();
             }
             Update::WorkspaceBarrier(ready) => {
                 let _ = ready.send(());
@@ -740,6 +763,7 @@ impl Desktop {
                     return false;
                 }
                 let archive_changed = self.registry.apply(v);
+                self.check_workspace();
                 self.refresh_sidebar(archive_changed, cx);
             }
             Update::Answered(client, event, result) => {
@@ -845,14 +869,14 @@ impl Desktop {
                     self.resuming = false;
                 }
                 if method == "workspace/updateEnvironment" {
-                    self.saving_directories = false;
                     if let Ok(data) = &result {
                         self.registry.finish_save(&data["environment"]);
                         self.directory_edit = None;
                         self.filter();
                     } else {
-                        self.registry.invalidate_save();
+                        self.registry.cancel_save();
                     }
+                    self.check_workspace();
                 }
                 if harness::setting(method) {
                     self.option_pending = None;
@@ -1092,6 +1116,7 @@ impl Desktop {
             return;
         }
         self.refresh();
+        self.check_workspace();
         if !self.loaded && !self.session.is_empty() {
             self.select(self.session.clone(), w, cx)
         }

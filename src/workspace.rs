@@ -26,29 +26,32 @@ pub struct DirectoryEdit {
 struct DirectoryBase {
     workspace: String,
     original: Value,
+    revision: u64,
 }
 
 impl DirectoryBase {
     fn matches(&self, registry: &Registry) -> bool {
-        registry
-            .folders
-            .iter()
-            .find(|f| f["workspaceId"] == self.workspace)
-            .and_then(|f| registry.environment(f))
-            == Some(&self.original)
+        !registry.syncing()
+            && registry.revision == self.revision
+            && registry
+                .folders
+                .iter()
+                .find(|f| f["workspaceId"] == self.workspace)
+                .and_then(|f| registry.environment(f))
+                == Some(&self.original)
     }
 }
 
 // The registry owns the only strong reference, independently of whether the
 // editor is still open. Losing the baseline permanently revokes a queued write.
 pub struct DirectoryWrite {
-    base: Weak<DirectoryBase>,
+    permit: Weak<()>,
     args: Value,
 }
 
 impl DirectoryWrite {
     pub fn into_request(self) -> anyhow::Result<Value> {
-        anyhow::ensure!(self.base.upgrade().is_some(), CONFLICT);
+        anyhow::ensure!(self.permit.upgrade().is_some(), CONFLICT);
         Ok(self.args)
     }
 }
@@ -68,11 +71,24 @@ impl DirectoryEdit {
     }
 }
 
+struct Saving {
+    base: DirectoryBase,
+    // Only controls dispatch. A revoked write may already be in flight.
+    permit: Option<Arc<()>>,
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub folders: Vec<Value>,
     environments: HashMap<String, Value>,
-    pending: Option<Arc<DirectoryBase>>,
+    saving: Option<Saving>,
+    // Confirmed by a receipt or a fresh read, ahead of the ordered stream.
+    // Keep the last stream value separate until we see the matching echo.
+    awaiting: HashMap<String, Value>,
+    // A gap or ambiguous frame invalidates both open drafts and older reads.
+    revision: u64,
+    verify: HashSet<String>,
+    checking: Option<u64>,
     membership: HashMap<String, usize>,
     pub selected: String,
     pub collapsed: HashSet<String>,
@@ -89,50 +105,152 @@ fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
 }
 impl Registry {
     fn set_environment(&mut self, environment: Value) {
-        if let Some(id) = environment["environmentId"].as_str() {
-            // A delayed follow echo may predate an already applied receipt.
-            // Harness emits UTC timestamps using Date.toISOString().
-            if let Some(current) = self.environments.get(id)
-                && let (Some(old), Some(new)) = (
-                    current["updatedAt"].as_str(),
-                    environment["updatedAt"].as_str(),
-                )
-                && new < old
-            {
-                return;
+        let Some(id) = environment["environmentId"].as_str() else {
+            return;
+        };
+        // updatedAt is a wall clock. Never use it to order follow frames.
+        if self.verify.contains(id) {
+            // A baseline already in flight may have missed this change.
+            self.revision += 1;
+        } else if let Some(saved) = self.awaiting.get(id) {
+            if saved == &environment {
+                self.awaiting.remove(id);
+            } else {
+                // Could be an older echo or a concurrent edit. Invalidate
+                // drafts and queued saves before asking for a fresh baseline.
+                self.require_sync(id);
             }
-            self.environments.insert(id.to_owned(), environment);
         }
+        self.environments.insert(id.to_owned(), environment);
     }
 
     pub fn prepare_save(&mut self, edit: &DirectoryEdit) -> anyhow::Result<DirectoryWrite> {
+        anyhow::ensure!(!self.saving(), "正在保存工作区目录");
         let args = edit.request(self)?;
-        let base = Arc::new(edit.base.clone());
+        let permit = Arc::new(());
         let write = DirectoryWrite {
-            base: Arc::downgrade(&base),
+            permit: Arc::downgrade(&permit),
             args,
         };
-        self.pending = Some(base);
+        self.saving = Some(Saving {
+            base: edit.base.clone(),
+            permit: Some(permit),
+        });
         Ok(write)
     }
 
-    pub fn invalidate_save(&mut self) {
-        self.pending = None;
-    }
-
-    pub fn finish_save(&mut self, receipt: &Value) {
-        // If follow changed or removed the target first, that stream owns it.
-        // Otherwise install the HTTP result before another edit can begin.
-        if let Some(base) = self.pending.take()
-            && receipt["environmentId"] == base.original["environmentId"]
-        {
-            self.set_environment(receipt.clone());
+    fn revoke(&mut self) {
+        if let Some(save) = &mut self.saving {
+            save.permit = None;
         }
     }
 
+    pub fn cancel_save(&mut self) {
+        self.saving = None;
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub fn offline(&mut self) {
+        self.revoke();
+        self.revision += 1;
+        self.awaiting.clear();
+        self.verify.clear();
+        self.checking = None;
+    }
+
+    pub fn finish_save(&mut self, receipt: &Value) {
+        let Some(save) = self.saving.take() else {
+            return;
+        };
+        let id = s(&save.base.original["environmentId"]);
+        let Some(current) = self.environments.get(id) else {
+            return;
+        };
+        if !self
+            .folders
+            .iter()
+            .any(|f| f["workspaceId"] == save.base.workspace && f["defaultEnvironmentId"] == id)
+        {
+            return;
+        }
+        if current == receipt
+            && self.revision == save.base.revision
+            && !self.awaiting.contains_key(id)
+        {
+            return; // Follow already caught up, or the save was a no-op.
+        }
+        if save.permit.is_none()
+            || receipt["environmentId"] != id
+            || !receipt["resources"].is_array()
+        {
+            // Don't undo a later change, or trust a baseline acquired before
+            // the write completed on a replacement subscription.
+            self.require_sync(id);
+            return;
+        }
+        // Uninterrupted, unchanged feed. Show the result until its echo.
+        self.awaiting.insert(id.to_owned(), receipt.clone());
+    }
+
+    fn require_sync(&mut self, id: &str) {
+        self.verify.insert(id.to_owned());
+        self.revision += 1;
+        self.revoke();
+    }
+
+    pub fn start_check(&mut self) -> Option<u64> {
+        if self.checking.is_some() || self.saving() || self.verify.is_empty() {
+            return None;
+        }
+        self.checking = Some(self.revision);
+        Some(self.revision)
+    }
+
+    pub fn finish_check(
+        &mut self,
+        revision: u64,
+        snapshot: anyhow::Result<Value>,
+    ) -> anyhow::Result<()> {
+        if self.checking != Some(revision) {
+            return Ok(());
+        }
+        self.checking = None;
+        if self.revision != revision {
+            return Ok(());
+        }
+        let snapshot = snapshot?;
+        // Only reconcile affected environments. A one-shot read must never
+        // roll back unrelated membership, archive, or pin updates.
+        for id in self.verify.drain() {
+            self.awaiting.remove(&id);
+            let fresh = snapshot["environments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|env| env["environmentId"] == id);
+            if let Some(fresh) = fresh {
+                if let Some(current) = self.environments.get(&id)
+                    && current != fresh
+                {
+                    self.awaiting.insert(id, fresh.clone());
+                }
+            } else {
+                self.environments.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
     pub fn environment(&self, folder: &Value) -> Option<&Value> {
-        self.environments
-            .get(folder["defaultEnvironmentId"].as_str()?)
+        let id = folder["defaultEnvironmentId"].as_str()?;
+        self.awaiting.get(id).or_else(|| self.environments.get(id))
+    }
+
+    pub fn syncing(&self) -> bool {
+        !self.verify.is_empty()
     }
 
     pub fn directories<'a>(&'a self, folder: &'a Value) -> Vec<&'a str> {
@@ -151,6 +269,9 @@ impl Registry {
     }
 
     pub fn edit(&self, workspace: &str) -> Option<DirectoryEdit> {
+        if self.syncing() || self.saving() {
+            return None;
+        }
         let folder = self
             .folders
             .iter()
@@ -168,6 +289,7 @@ impl Registry {
             base: DirectoryBase {
                 workspace: workspace.into(),
                 original: env.clone(),
+                revision: self.revision,
             },
         })
     }
@@ -198,12 +320,18 @@ impl Registry {
                 for env in b["environments"].as_array_mut().into_iter().flatten() {
                     self.set_environment(env.take());
                 }
+                self.awaiting
+                    .retain(|id, _| self.environments.contains_key(id));
+                self.verify.retain(|id| self.environments.contains_key(id));
                 archive_changed = self.set_archived(&b["archivedSessionIds"]);
                 self.pinned = strings(&b["pinnedSessionIds"]).collect();
             }
             "environment" => self.set_environment(v["environment"].take()),
             "environmentRemoved" => {
-                self.environments.remove(s(&v["environmentId"]));
+                let id = s(&v["environmentId"]);
+                self.verify.remove(id);
+                self.awaiting.remove(id);
+                self.environments.remove(id);
             }
             "upsert" => {
                 let entry = v["workspace"].take();
@@ -237,11 +365,11 @@ impl Registry {
             _ => return false,
         }
         if self
-            .pending
+            .saving
             .as_ref()
-            .is_some_and(|base| !base.matches(self))
+            .is_some_and(|save| save.permit.is_some() && !save.base.matches(self))
         {
-            self.invalidate_save();
+            self.revoke();
         }
         if matches!(
             s(&v["type"]),
@@ -435,10 +563,25 @@ mod tests {
         (reg, edit)
     }
 
+    fn snapshot(env: &Value) -> Value {
+        json!({"items":[{"workspaceId":"w","defaultEnvironmentId":"e"}],"environments":[env]})
+    }
+
+    fn confirm(reg: &mut Registry, fresh: &Value) {
+        assert!(reg.edit("w").is_none());
+        let revision = reg.start_check().unwrap();
+        assert!(reg.start_check().is_none());
+        reg.finish_check(revision, Ok(snapshot(fresh))).unwrap();
+        assert!(!reg.syncing());
+    }
+
     #[test]
     fn conflict_before_save_or_while_queued_revokes_the_write() {
         for change in [
             json!({"type":"environment","environment":environment(&["A","B"],2)}),
+            json!({"type":"environment","environment":environment(&["A","B"],1)}),
+            json!({"type":"environment","environment":environment(&["A","B"],0)}),
+            json!({"type":"environment","environment":environment(&["A","B","C"],2)}),
             json!({"type":"environmentRemoved","environmentId":"e"}),
             json!({"type":"upsert","workspace":{"workspaceId":"w","defaultEnvironmentId":"new"}}),
             json!({"type":"remove","workspaceId":"w"}),
@@ -447,15 +590,100 @@ mod tests {
             let (mut reg, edit) = setup();
             let queued = reg.prepare_save(&edit).unwrap();
             reg.apply(change);
-            assert!(reg.prepare_save(&edit).is_err());
+            assert!(edit.request(&reg).is_err());
             assert!(queued.into_request().is_err());
-            reg.finish_save(&environment(&["B", "A", "C"], 3));
-            assert!(!reg.edit("w").is_some_and(|e| e.paths == ["B", "A", "C"]));
+            reg.cancel_save();
+            assert!(!reg.syncing());
         }
         let (mut reg, edit) = setup();
         let queued = reg.prepare_save(&edit).unwrap();
-        reg.invalidate_save(); // Losing the subscription also revokes the write.
+        reg.offline(); // Losing the subscription also revokes the write.
+        reg.apply(json!({"type":"baseline","value":snapshot(&edit.base.original)}));
+        assert!(edit.request(&reg).is_err());
         assert!(queued.into_request().is_err());
+        reg.cancel_save();
+        assert!(reg.edit("w").is_some());
+    }
+
+    #[test]
+    fn earlier_update_or_resubscribe_cannot_hide_a_successful_removal() {
+        for order in ["earlier", "resubscribe", "late baseline"] {
+            let (mut reg, _) = setup();
+            let mut edit = reg.edit("w").unwrap();
+            edit.paths.pop();
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            let previous = environment(&["A", "B", "C"], 2);
+            let saved = environment(&["A", "B"], 0);
+            let baseline = json!({"type":"baseline","value":snapshot(&previous)});
+            if order == "earlier" {
+                reg.apply(json!({"type":"environment","environment":previous}));
+            } else {
+                reg.offline();
+                if order == "resubscribe" {
+                    reg.apply(baseline.clone());
+                }
+            }
+            reg.finish_save(&saved);
+            if order == "late baseline" {
+                reg.apply(baseline);
+            }
+            confirm(&mut reg, &saved);
+            let mut next = reg.edit("w").unwrap();
+            next.paths.swap(0, 1);
+            assert_eq!(
+                next.request(&reg).unwrap()["request"]["resources"],
+                environment(&["B", "A"], 0)["resources"]
+            );
+        }
+    }
+
+    #[test]
+    fn late_receipts_and_snapshots_cannot_resurrect_a_removed_environment() {
+        for removed_first in [true, false] {
+            let (mut reg, edit) = setup();
+            let saved = environment(&["B", "A", "C"], 2);
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            let removed = json!({"type":"environmentRemoved","environmentId":"e"});
+            if removed_first {
+                reg.apply(removed);
+                reg.finish_save(&saved);
+            } else {
+                reg.finish_save(&saved);
+                reg.apply(json!({"type":"replace","value":snapshot(&edit.base.original)}));
+                let revision = reg.start_check().unwrap();
+                reg.apply(removed);
+                reg.finish_check(revision, Ok(snapshot(&saved))).unwrap();
+            }
+            assert!(!reg.syncing());
+            assert!(reg.edit("w").is_none());
+        }
+    }
+
+    #[test]
+    fn conflicting_replace_revokes_a_second_write_and_stale_check_is_retried() {
+        let (mut reg, edit) = setup();
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        let saved = environment(&["B", "A", "C"], 2);
+        reg.finish_save(&saved);
+        let second = reg.edit("w").unwrap();
+        let queued = reg.prepare_save(&second).unwrap();
+        reg.apply(json!({"type":"replace","value":snapshot(&edit.base.original)}));
+        assert!(queued.into_request().is_err());
+        reg.cancel_save();
+        let check = reg.start_check().unwrap();
+        let later = environment(&["B", "A"], 0);
+        reg.apply(json!({"type":"environment","environment":later}));
+        reg.apply(json!({"type":"pinned","pinnedSessionIds":["s"]}));
+        reg.finish_check(check, Ok(snapshot(&saved))).unwrap();
+        let retry = reg.start_check().unwrap();
+        assert!(
+            reg.finish_check(retry, Err(anyhow::anyhow!("timeout")))
+                .is_err()
+        );
+        confirm(&mut reg, &later);
+        assert_eq!(reg.pinned, ["s"]);
+        assert!(second.request(&reg).is_err());
+        assert_eq!(reg.edit("w").unwrap().paths, ["B", "A"]);
     }
 
     #[test]
@@ -482,7 +710,11 @@ mod tests {
             assert_eq!(args["request"]["resources"], saved["resources"]);
             reg.finish_save(&saved);
             reg.apply(echo); // A delayed first echo must not undo the second receipt.
+            confirm(&mut reg, &saved);
             assert_eq!(reg.edit("w").unwrap().paths, ["B", "A"]);
+            reg.apply(json!({"type":"environment","environment":saved}));
+            reg.apply(json!({"type":"environment","environment":environment(&["A"],0)}));
+            assert_eq!(reg.edit("w").unwrap().paths, ["A"]);
         }
     }
 
@@ -495,13 +727,16 @@ mod tests {
             .into_request()
             .unwrap();
         reg.finish_save(&environment(&["A", "B", "C"], 1));
-        assert!(reg.pending.is_none());
+        assert!(reg.saving.is_none());
+        assert!(reg.awaiting.is_empty());
         let mut edit = reg.edit("w").unwrap();
         edit.paths.swap(0, 1);
         reg.prepare_save(&edit).unwrap().into_request().unwrap();
         reg.apply(json!({"type":"environment","environment":environment(&["B","A","C"],2)}));
-        reg.apply(json!({"type":"environment","environment":environment(&["B","A"],3)}));
+        let later = environment(&["B", "A"], 1);
+        reg.apply(json!({"type":"environment","environment":later}));
         reg.finish_save(&environment(&["B", "A", "C"], 2));
+        confirm(&mut reg, &later);
         assert_eq!(reg.edit("w").unwrap().paths, ["B", "A"]);
     }
 

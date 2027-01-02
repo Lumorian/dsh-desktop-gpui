@@ -422,21 +422,24 @@ impl Api {
             json!({"request":request}),
         ))?;
         loop {
-            let msg = ws.read()?;
-            ensure!(!msg.is_close(), "搜索连接已关闭");
-            if !msg.is_text() {
-                continue;
-            }
-            let packet: Value = serde_json::from_str(msg.to_text()?)?;
-            if packet["streamId"] != "search" {
-                continue;
-            }
-            match s(&packet["type"]) {
-                "item" if page.push(&packet["value"])? => return Ok(page),
-                "end" | "error" => bail!("全文搜索不可用"),
-                _ => (),
+            if page.push(&next_item(&mut ws, "search")?)? {
+                return Ok(page);
             }
         }
+    }
+    // A separate passive peer provides a read-after-write baseline without
+    // disturbing the active approval peer or restarting the session stream.
+    fn workspace_snapshot(&self, cancel: &mut Cancel) -> Result<Value> {
+        let mut ws = self
+            .mux(byte_limit(PAGE), cancel)?
+            .context("已取消工作区同步")?;
+        ws.send(open("snapshot", "workspace/follow", json!({})))?;
+        let mut frame = next_item(&mut ws, "snapshot")?;
+        ensure!(
+            frame["type"] == "baseline" && frame["value"]["environments"].is_array(),
+            "工作区快照无效"
+        );
+        Ok(frame["value"].take())
     }
     fn listen(
         &self,
@@ -555,6 +558,25 @@ fn open(stream: &str, method: &str, args: Value) -> Message {
             .to_string(),
     )
 }
+
+// Finite reads on a dedicated passive connection keep the socket deadline.
+fn next_item(ws: &mut tungstenite::WebSocket<TcpStream>, stream: &str) -> Result<Value> {
+    loop {
+        let msg = ws.read()?;
+        ensure!(!msg.is_close(), "Harness 连接已关闭");
+        if !msg.is_text() {
+            continue;
+        }
+        let mut packet: Value = serde_json::from_str(msg.to_text()?)?;
+        if packet["streamId"] == stream {
+            match s(&packet["type"]) {
+                "item" => return Ok(packet["value"].take()),
+                "end" | "error" => bail!("Harness 订阅提前结束"),
+                _ => (),
+            }
+        }
+    }
+}
 #[derive(Debug)]
 struct PageTooLarge;
 impl std::fmt::Display for PageTooLarge {
@@ -614,11 +636,13 @@ pub enum Update {
     Interaction(Value),
     Workspace(Value),
     WorkspaceOffline,
+    WorkspaceSnapshot(u64, Result<Value>),
     WorkspaceBarrier(mpsc::Sender<()>),
     Answered(String, String, Result<Value>),
 }
 pub enum Job {
     Call(&'static str, u64, Value),
+    CheckWorkspace(u64),
     Directories(crate::workspace::DirectoryWrite),
     Older(u64, String, u64),
     Search(u64, Value),
@@ -668,7 +692,9 @@ pub use worker::{setting, start};
 
 fn execute(api: &Api, job: Job, tx: &Sender<Update>) -> Update {
     match job {
-        Job::Follow(..) | Job::Search(..) => unreachable!("streams are handled by the dispatcher"),
+        Job::Follow(..) | Job::Search(..) | Job::CheckWorkspace(..) => {
+            unreachable!("streams are handled by the dispatcher")
+        }
         Job::Directories(write) => Update::Response(
             "workspace/updateEnvironment",
             0,
