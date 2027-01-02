@@ -1252,6 +1252,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "libc",
  "reqwest 0.13.5",
  "serde_json",
  "tokio",

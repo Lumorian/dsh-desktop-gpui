@@ -1,6 +1,7 @@
 """Linux black-box benchmark. Drive only clients on a private X server."""
 import argparse
 from contextlib import closing, contextmanager
+import ctypes
 import hashlib
 import http.client
 import http.server
@@ -140,6 +141,33 @@ def list_drain(stream):
         pass
 
 
+def clear_caps_lock(d):
+    # Xwayland can inherit Caps Lock from the compositor. An XTEST keypress
+    # before the first window gets focus need not change the XKB lock.
+    root = d.screen().root
+    if not root.query_pointer().mask & X.LockMask:
+        return
+    name = d.get_display_name()
+    if not name or name == os.environ.get('DISPLAY'):
+        raise RuntimeError('A separate X display is required')
+    x11 = ctypes.CDLL('libX11.so.6')
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XkbLockModifiers.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    conn = x11.XOpenDisplay(name.encode())
+    if not conn:
+        raise RuntimeError('Could not connect to the test display')
+    try:
+        ok = x11.XkbLockModifiers(conn, 0x0100, X.LockMask, 0)  # XkbUseCoreKbd
+        x11.XSync(conn, 0)
+        if not ok or root.query_pointer().mask & X.LockMask:
+            raise RuntimeError('Could not clear Caps Lock on the test display')
+    finally:
+        x11.XCloseDisplay(conn)
+
+
 def display_server(env):
     backend = env.get('DSH_TEST_DISPLAY', 'xvfb')
     if backend == 'xvfb':
@@ -210,6 +238,9 @@ def screen(home, env, *, browser=False):
                 with closing(connection) as d:
                     if not d.has_extension('XTEST'):
                         raise RuntimeError(f'{server} does not support XTEST')
+                    # XOpenDisplay may need a second connection with the same cookie.
+                    with display_environment(os.environ, XAUTHORITY=str(auth)):
+                        clear_caps_lock(d)
                     print(server, d.screen().width_in_pixels, d.screen().height_in_pixels, flush=True)
                     yield d
         finally:

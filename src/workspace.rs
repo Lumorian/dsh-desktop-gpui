@@ -116,9 +116,9 @@ pub fn can_auto_select(
     session: &str,
     pending: Option<&str>,
     text_len: usize,
-    attachments: &HashMap<String, std::path::PathBuf>,
+    attached: bool,
 ) -> bool {
-    session.is_empty() && pending.is_none() && text_len == 0 && !attachments.contains_key("")
+    session.is_empty() && pending.is_none() && text_len == 0 && !attached
 }
 
 #[derive(Default)]
@@ -1083,16 +1083,15 @@ mod tests {
     #[test]
     fn an_attachment_or_pending_send_alone_protects_the_destination() {
         let state = both(&environment(&["A"], 1), &other(&["D"]));
-        let mut files = HashMap::from([("elsewhere".to_string(), "other.txt".into())]);
-        assert!(can_auto_select("", None, 0, &files));
+        assert!(can_auto_select("", None, 0, false));
         for pending in [Some(""), None] {
-            if pending.is_none() {
-                files.insert(String::new(), "draft.txt".into());
-            }
             let mut reg = Registry::default();
             reg.apply(json!({"type":"baseline","value":state}));
             reg.begin_default();
-            reg.finish_default(&state["items"][1], can_auto_select("", pending, 0, &files));
+            reg.finish_default(
+                &state["items"][1],
+                can_auto_select("", pending, 0, pending.is_none()),
+            );
             assert_eq!(reg.session_workspace(), Ok(Some("w")));
         }
     }
@@ -1100,8 +1099,7 @@ mod tests {
     #[test]
     fn unassigned_draft_waits_for_a_choice_in_either_arrival_order() {
         let state = snapshot(&environment(&["A"], 1));
-        let files = HashMap::from([(String::new(), "draft.txt".into())]);
-        let can_select = can_auto_select("", None, 0, &files);
+        let can_select = can_auto_select("", None, 0, true);
         for reply_first in [false, true] {
             let mut reg = Registry::default();
             reg.apply(json!({"type":"baseline","value":{"items":[]}}));

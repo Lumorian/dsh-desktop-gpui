@@ -6,6 +6,39 @@ use std::{
 };
 use uuid::Uuid;
 
+// A subscription epoch and the worker that issued a write can both end
+// before the user reselects the setting. Keep that obligation with the draft.
+#[derive(Default)]
+pub struct SessionOptions {
+    pending: Option<(String, &'static str)>,
+    failed: HashMap<String, HashSet<&'static str>>,
+}
+impl SessionOptions {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn begin(&mut self, session: &str, method: &'static str) {
+        debug_assert!(!self.pending());
+        self.pending = Some((session.to_owned(), method));
+    }
+    pub fn finish(&mut self, confirmed: bool) {
+        let Some((session, method)) = self.pending.take() else {
+            return;
+        };
+        if !confirmed {
+            self.failed.entry(session).or_default().insert(method);
+        } else if let Some(failed) = self.failed.get_mut(&session) {
+            failed.remove(method);
+            if failed.is_empty() {
+                self.failed.remove(&session);
+            }
+        }
+    }
+    pub fn failed(&self, session: &str) -> Option<&HashSet<&'static str>> {
+        self.failed.get(session)
+    }
+}
+
 struct Submission {
     text: String,
     file: Option<PathBuf>,
@@ -94,6 +127,28 @@ pub fn refresh_for(event: &str) -> &'static [&'static str] {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_confirming_the_same_session_and_setting_unblocks_its_draft() {
+        let mut options = SessionOptions::default();
+        let permission = "permissionPresets/set";
+        let model = "session/selectModel";
+        options.begin("a", permission);
+        assert!(options.pending());
+        options.finish(false);
+        assert!(!options.pending());
+        assert!(options.failed("b").is_none());
+        options.begin("b", permission);
+        options.finish(true);
+        options.begin("a", model);
+        options.finish(false);
+        options.begin("a", model);
+        options.finish(true);
+        options.finish(false); // Disconnect with no outstanding setting.
+        assert_eq!(options.failed("a"), Some(&HashSet::from([permission])));
+        options.begin("a", permission);
+        options.finish(true);
+        assert!(options.failed("a").is_none());
+    }
     #[test]
     fn retry_survives_switch_and_new_intent_gets_new_id() {
         let mut o = Outbox::default();

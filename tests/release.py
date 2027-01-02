@@ -8,8 +8,11 @@ import tempfile
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
-archive, = [p for p in (root / 'dist').glob('DSH-Desktop-*')
-            if p.name.endswith(('.tar.gz', '.zip'))]
+if len(sys.argv) == 2:
+    archive = Path(sys.argv[1]).resolve()
+else:
+    archive, = [p for p in (root / 'dist').glob('DSH-Desktop-*')
+                if p.name.endswith(('.tar.gz', '.zip'))]
 with tempfile.TemporaryDirectory() as folder:
     dest = Path(folder)
     if sys.platform == 'darwin':

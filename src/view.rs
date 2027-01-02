@@ -36,12 +36,23 @@ fn fill() -> Div {
     div().flex_1().min_w_0()
 }
 
-fn localized(v: &Value) -> Option<&str> {
+pub(super) fn localized(v: &Value) -> Option<&str> {
     v.as_str()
         .or_else(|| v["zh"].as_str())
         .or_else(|| v["zh-cn"].as_str())
         .or_else(|| v["en"].as_str())
 }
+fn native_plugin(module: &str) -> Option<(Panel, &'static str)> {
+    Some(match module.strip_prefix("@deepseek-ai/dsh-client-ui-")? {
+        "agent-preset" => (Panel::Modes, "会话模式"),
+        "permission-presets" => (Panel::Permissions, "访问模式"),
+        "settings-models" => (Panel::Models, "模型"),
+        "schedule" => (Panel::Tasks, "任务"),
+        "workspace" => (Panel::Workspaces, "工作区"),
+        _ => return None,
+    })
+}
+
 fn folder_title(name: &str) -> &str {
     if name == "default-workspace" {
         "默认工作区"
@@ -160,6 +171,24 @@ impl Panel {
 }
 
 impl Desktop {
+    fn panel_button(
+        &self,
+        button: Stateful<Div>,
+        panel: Panel,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        // The first submission already captured these choices. Keep editing
+        // the next draft possible without offering changes that would be lost.
+        let option = matches!(panel, Panel::Models | Panel::Modes | Panel::Permissions);
+        if option && self.pending.is_some() {
+            return button.opacity(0.5).cursor(CursorStyle::OperationNotAllowed);
+        }
+        button.on_click(cx.listener(move |this, _, _, cx| {
+            if !option || this.pending.is_none() {
+                this.panel(panel, cx);
+            }
+        }))
+    }
     fn nav(
         &self,
         id: &'static str,
@@ -173,7 +202,7 @@ impl Desktop {
             .gap(px(6.))
             .h(px(34.))
             .when(self.panel == panel, |x| x.bg(rgb(TINT)))
-            .on_click(cx.listener(move |this, _, _, cx| this.panel(panel, cx)))
+            .map(|button| self.panel_button(button, panel, cx))
     }
     fn toggle_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         button("side", "panel-left", "")
@@ -437,12 +466,15 @@ impl Desktop {
                 );
         } else {
             top = top
+                .when(home && self.pending.is_some(), |x| {
+                    x.child(small("正在提交，请稍后再更改模型、访问模式或 Agent 预设"))
+                })
                 .when(!home, |x| {
                     x.child(div().truncate().min_w_0().child(label)).child(
                         button("mode", "agent-preset", mode_name(self.mode_id()))
                             .text_color(rgb(MUTED))
                             .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| this.panel(Panel::Modes, cx))),
+                            .map(|button| self.panel_button(button, Panel::Modes, cx)),
                     )
                 })
                 .child(fill())
@@ -777,8 +809,7 @@ impl Desktop {
         };
         let resume = self.can_resume(cx);
         let disabled = self.blocked()
-            || (self.composer.read(cx).text().len() == 0
-                && !self.attachments.contains_key(&self.session));
+            || (self.composer.read(cx).text().len() == 0 && self.attachment.is_none());
         col()
             .w_full()
             .flex_shrink_0()
@@ -789,6 +820,26 @@ impl Desktop {
                 col()
                     .w_full()
                     .max_w(px(712.))
+                    .when(
+                        !self.session_busy() && self.drafts.next(&self.session).is_some(),
+                        |x| {
+                            x.child(
+                                row()
+                                    .gap_2()
+                                    .mb_1()
+                                    .child(
+                                        button("switch-draft", "refresh", "切换草稿")
+                                            .text_color(rgb(BLUE))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.switch_draft(w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        small("还有未发送的草稿，切换会保留当前内容").truncate(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(home, |x| {
                         x.child(
                             row()
@@ -838,9 +889,7 @@ impl Desktop {
                                         .gap_1()
                                         .text_size(px(13.))
                                         .child(arrow())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.panel(Panel::Modes, cx)
-                                        })),
+                                        .map(|button| self.panel_button(button, Panel::Modes, cx)),
                                 ),
                         )
                     })
@@ -858,7 +907,7 @@ impl Desktop {
                                 spread_radius: px(0.),
                             }])
                             .p_2()
-                            .when_some(self.attachments.get(&self.session), |x, path| {
+                            .when_some(self.attachment.as_ref(), |x, path| {
                                 let name = path
                                     .file_name()
                                     .unwrap_or_default()
@@ -874,7 +923,7 @@ impl Desktop {
                                         .child(button("remove-file", "close", "").on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 if this.pending.is_none() {
-                                                    this.attachments.remove(&this.session);
+                                                    this.attachment = None;
                                                     cx.notify();
                                                 }
                                             }),
@@ -909,10 +958,14 @@ impl Desktop {
                                             .text_size(px(13.))
                                             .gap_1()
                                             .child(arrow())
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.panel(Panel::Permissions, cx)
-                                                }),
+                                            .map(
+                                                |button| {
+                                                    self.panel_button(
+                                                        button,
+                                                        Panel::Permissions,
+                                                        cx,
+                                                    )
+                                                },
                                             ),
                                         )
                                     })
@@ -932,9 +985,9 @@ impl Desktop {
                                             .hover(|x| x.bg(rgb(PAPER)))
                                             .child(small(self.model_label()).text_size(px(13.)))
                                             .child(arrow())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.panel(Panel::Models, cx)
-                                            })),
+                                            .map(|button| {
+                                                self.panel_button(button, Panel::Models, cx)
+                                            }),
                                     )
                                     .when(self.running, |x| {
                                         x.child(
@@ -974,6 +1027,11 @@ impl Desktop {
                     ),
             )
     }
+    fn open_web(&self, cx: &App) {
+        if self.connection == Connection::Online {
+            cx.open_url(&self.url);
+        }
+    }
     fn more(&self, cx: &mut Context<Self>) -> Div {
         col()
             .p_8()
@@ -990,11 +1048,7 @@ impl Desktop {
             .child(
                 button("web", "external-link", "打开 Harness 完整界面")
                     .justify_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.url.is_empty() {
-                            cx.open_url(&this.url)
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
             )
     }
     fn trace(&self, cx: &mut Context<Self>) -> Div {
@@ -1268,7 +1322,7 @@ impl Desktop {
             Panel::Permissions => ("permissions-list", self.permissions.len()),
             Panel::Tasks => ("tasks-list", self.tasks.len()),
             Panel::Workspaces => ("workspaces-list", self.registry.folders.len()),
-            Panel::Plugins => ("plugin-list", self.plugins.len()),
+            Panel::Plugins => ("plugin-list", self.plugin_rows.len()),
             _ => ("settings-list", self.settings.len()),
         };
         let note = match self.panel {
@@ -1277,7 +1331,7 @@ impl Desktop {
             Panel::Modes => "选择 Agent 的工具和工作方式",
             Panel::Permissions => "决定 Agent 可以执行哪些操作",
             Panel::Workspaces => "为新会话选择工作区",
-            Panel::Plugins => "安装、启用和配置插件",
+            Panel::Plugins => "安装和高级配置请打开 Harness",
             _ => "配置与当前 Harness 共享",
         };
         let mut body = col()
@@ -1300,13 +1354,30 @@ impl Desktop {
                         button("web", "external-link", "打开 Harness")
                             .bg(rgb(INK))
                             .text_color(white())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.url.is_empty() {
-                                    cx.open_url(&this.url)
-                                }
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
                     ),
             );
+        if self.panel == Panel::Plugins {
+            let web = self.plugins.iter().filter(|v| v["web"] == true).count();
+            let failed = self
+                .plugins
+                .iter()
+                .filter(|v| v["phase"] == "failed")
+                .count();
+            let status = if self.plugins.first().is_some_and(|v| v["web"].is_null()) {
+                "网页清单不可用".to_owned()
+            } else {
+                format!("{web} 个含网页模块")
+            };
+            body = body.child(
+                row()
+                    .child(fill().child(Input::new(&self.plugin_search)))
+                    .child(small(format!("共 {} 个 · {status}", self.plugins.len())))
+                    .when(failed > 0, |x| {
+                        x.child(small(format!("{failed} 个加载失败")).text_color(rgb(0xb43432)))
+                    }),
+            );
+        }
         if self.panel == Panel::Models {
             let key_hint = match self.key_configured {
                 Some(true) => "已配置 · 保存会替换共享凭据",
@@ -1491,6 +1562,9 @@ impl Desktop {
                     x.child(small("允许访问工作区以外的文件并运行命令").text_color(rgb(0xc23737)))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.pending.is_some() {
+                        return;
+                    }
                     if this.session.is_empty() {
                         if mode {
                             this.mode = id.clone();
@@ -1501,11 +1575,13 @@ impl Desktop {
                         this.change_option(
                             "agentPresets/select",
                             json!({"agentId":this.session,"agentPreset":id}),
+                            cx,
                         );
                     } else {
                         this.change_option(
                             "permissionPresets/set",
                             json!({"request":{"sessionId":this.session,"preset":id}}),
+                            cx,
                         );
                     }
                     this.panel(Panel::Chat, cx);
@@ -1524,6 +1600,9 @@ impl Desktop {
                 chosen == &format!("{provider}/{model}")
             };
             let pick = cx.listener(move |this, _, _, cx| {
+                if this.pending.is_some() {
+                    return;
+                }
                 if this.session.is_empty() {
                     this.new_model = Some((provider.clone(), model.clone()));
                 } else {
@@ -1532,6 +1611,7 @@ impl Desktop {
                         json!({"request":{
                             "sessionId":this.session, "provider":provider, "model":model
                         }}),
+                        cx,
                     );
                 }
                 this.panel(Panel::Chat, cx);
@@ -1545,13 +1625,13 @@ impl Desktop {
                 .on_click(pick);
         }
         let (v, key, sub) = if self.panel == Panel::Plugins {
-            let v = &self.plugins[i];
+            let v = &self.plugins[self.plugin_rows[i]];
             (
                 v,
                 s(&v["entryId"]),
                 localized(&v["description"])
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("{}   {}", s(&v["moduleName"]), s(&v["phase"]))),
+                    .unwrap_or_else(|| s(&v["moduleName"]).to_owned()),
             )
         } else {
             let v = &self.settings[i];
@@ -1586,13 +1666,33 @@ impl Desktop {
                     .child(small(sub)),
             );
         if let Some(enabled) = v["enabled"].as_bool() {
-            item = item.child(
-                small(if enabled { "已启用" } else { "已禁用" }).text_color(rgb(if enabled {
-                    GREEN
-                } else {
-                    MUTED
-                })),
-            );
+            let phase = s(&v["phase"]);
+            if self.panel == Panel::Plugins
+                && enabled
+                && phase == "active"
+                && let Some((target, label)) = native_plugin(s(&v["moduleName"]))
+            {
+                item = item.child(
+                    button("native-plugin", "chevron-right", label)
+                        .map(|button| self.panel_button(button, target, cx)),
+                );
+            }
+            if self.panel == Panel::Plugins && (v["web"] == true || phase == "failed") {
+                item = item.child(
+                    button("plugin-web", "external-link", "网页")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
+                );
+            }
+            let (state, color) = match (enabled, phase) {
+                (_, "failed") => ("加载失败", 0xb43432),
+                (false, _) => ("已禁用", MUTED),
+                (_, "pending") => ("等待依赖", MUTED),
+                (_, "loading") => ("加载中", MUTED),
+                (_, "unloading") => ("卸载中", MUTED),
+                (_, "active") => ("运行中", GREEN),
+                _ => ("已启用", GREEN),
+            };
+            item = item.child(small(state).text_color(rgb(color)));
             if v["writable"] == true {
                 let change = Change {
                     key: key.to_owned(),
@@ -1656,7 +1756,7 @@ impl Render for Desktop {
                     .h_full()
                     .min_w_0()
                     .child(self.header(cx))
-                    .when(self.reconnect, |x| {
+                    .when(self.connection == Connection::Offline, |x| {
                         x.child(
                             button("reconnect", "refresh", "重新连接 Harness")
                                 .on_click(cx.listener(|this, _, w, cx| this.resync(w, cx))),
@@ -1666,17 +1766,17 @@ impl Render for Desktop {
                         !self.registry.ready && !self.client.is_empty() && !self.demo,
                         |x| x.child(small("正在重新同步工作区，暂不可新建会话").mx_4()),
                     )
-                    .when(self.option_pending.is_some(), |x| {
+                    .when(self.options.pending(), |x| {
                         x.child(small("正在确认会话设置，暂不可发送").mx_4())
                     })
-                    .when(!self.failed_options.is_empty(), |x| {
+                    .when_some(self.options.failed(&self.session), |x, failed| {
                         let mut labels = Vec::new();
                         for (method, label) in [
                             ("session/selectModel", "模型"),
                             ("agentPresets/select", "Agent 预设"),
                             ("permissionPresets/set", "访问模式"),
                         ] {
-                            if self.failed_options.contains(method) {
+                            if failed.contains(method) {
                                 labels.push(label);
                             }
                         }
@@ -1763,10 +1863,10 @@ impl Render for Desktop {
                                     .items_center()
                                     .justify_center()
                                     .gap_3()
-                                    .child(small(if self.loaded {
-                                        "发送消息开始对话"
-                                    } else {
-                                        "正在同步会话…"
+                                    .child(small(match self.subscription {
+                                        Subscription::Ready => "发送消息开始对话",
+                                        Subscription::Loading => "正在同步会话…",
+                                        Subscription::Interrupted => "会话订阅已中断",
                                     })),
                             )
                         })
@@ -1851,7 +1951,11 @@ impl Render for Desktop {
                                                                     })
                                                                     .cloned()
                                                                 {
-                                                                    this.answer(&a, Some(decision));
+                                                                    this.answer(
+                                                                        &a,
+                                                                        Some(decision),
+                                                                        cx,
+                                                                    );
                                                                     cx.notify();
                                                                 }
                                                             },
