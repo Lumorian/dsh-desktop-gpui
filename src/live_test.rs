@@ -49,11 +49,13 @@ fn live_harness() {
         let interactive = api.clone();
         thread::spawn(move || interactive.listen(0, "", PAGE, &mut Cancel::default(), &events));
         let mut ready = false;
-        let mut baseline = false;
-        while !ready || !baseline {
+        let mut registry = crate::workspace::Registry::default();
+        while !ready || !registry.ready {
             match read.recv_blocking().unwrap() {
                 Update::Interaction(v) if v["type"] == "ready" => ready = true,
-                Update::Workspace(v) if v["type"] == "baseline" => baseline = true,
+                Update::Workspace(v) => {
+                    registry.apply(v);
+                }
                 _ => (),
             }
         }
@@ -63,7 +65,6 @@ fn live_harness() {
         assert!(folder["workspace"]["workspaceId"].is_string());
         let extra = std::path::Path::new(&home).join("extra");
         std::fs::create_dir(&extra).unwrap();
-        let mut registry = crate::workspace::Registry::default();
         let mut edit = loop {
             if let Update::Workspace(frame) = read.recv_blocking().unwrap() {
                 registry.apply(frame);

@@ -1,6 +1,7 @@
 // Loopback Harness for test_sidebar.py. Each gate stays closed until a real
 // client event or an explicit command from the driver, independent of timing.
 const http = require('node:http');
+const { randomUUID } = require('node:crypto');
 const readline = require('node:readline');
 const { WebSocketServer } = require('../../packaging/node_modules/ws');
 const report = value => console.log(JSON.stringify(value));
@@ -15,11 +16,13 @@ const snapshot = environment => ({items:[folder], environments:[environment]});
 let current = initial;
 let blockLogin = scenario === 'search';
 let checkCancellation = true;
-let release, workspace, end, events, search, ack, resume;
+let release, workspace, end, events, search, ack, resume, confirm, disconnect;
 let paused = false;
 let barrier = false;
-let refreshing = false;
+let running = false;
 let title = 'Beta';
+const token = randomUUID();
+const peers = new Map();
 
 // Both streams share one ordered socket. The catalog request proves the UI
 // consumed the preceding workspace frame before the driver unblocks a write.
@@ -30,16 +33,21 @@ function mark() {
 
 const server = http.createServer(async (req, res) => {
     if (req.url.startsWith('/connect?')) {
-        if (blockLogin && req.url.includes('interactions=none')) {
+        const params = new URL(req.url, 'http://localhost').searchParams;
+        if (params.get('token') !== token) return res.writeHead(403).end();
+        const mode = params.get('interactions');
+        if (blockLogin && mode === 'none') {
             blockLogin = false;
             report('login');
             res.on('close', () => report('login cancelled'));
             return;
         }
-        res.writeHead(302, {'set-cookie':'test=local; Path=/', location:'/'}).end();
+        const cookie = 'peer=' + randomUUID();
+        peers.set(cookie, mode);
+        res.writeHead(302, {'set-cookie':cookie + '; Path=/', location:'/'}).end();
         return;
     }
-    if (req.method !== 'POST') return res.writeHead(404).end();
+    if (req.method !== 'POST' || !peers.has(req.headers.cookie)) return res.writeHead(404).end();
     let body = '';
     for await (const chunk of req) body += chunk;
     const {rpcId, method, payload} = JSON.parse(body);
@@ -48,11 +56,7 @@ const server = http.createServer(async (req, res) => {
         // Two local cwd matches render references for the snippet pixel test.
         // Alpha has no local match and can only appear via searchStream.
         const row = (sessionId, title, cwd) => ({sessionId, cwd, projections:{values:{title}}});
-        reply({items:[row('1','Alpha'), row('2',title,'abc initial'), row('3','Delta','abc updated')]});
-        if (refreshing) {
-            refreshing = false;
-            report('refreshed');
-        }
+        reply({items:[{...row('1','Alpha'), running}, row('2',title,'abc initial'), row('3','Delta','abc updated')]});
     } else if (method === 'permissionPresets/catalog' && barrier) {
         barrier = false;
         report('applied');
@@ -68,7 +72,13 @@ const server = http.createServer(async (req, res) => {
             current = saved;
             reply({environment:saved}); // Deliberately withhold the follow echo.
         };
-        if (scenario === 'later' && !ack) {
+        if (scenario === 'reject' && paths[0] === '/A') {
+            res.end(JSON.stringify({type:'server-response', rpcId,
+                result:{ok:false, error:{message:'Choose another main directory'}}}));
+        } else if (scenario === 'lost' && current === initial) {
+            current = saved;
+            res.destroy(); // Drop the HTTP receipt after committing the write.
+        } else if (scenario === 'later' && !ack) {
             current = saved; // A later change can follow before the HTTP reply.
             workspace({type:'environment', environment:current});
             ack = () => reply({environment:saved});
@@ -78,20 +88,32 @@ const server = http.createServer(async (req, res) => {
     } else reply({});
 });
 
-const mux = new WebSocketServer({server, path:'/api/remote.mux'});
-mux.on('connection', socket => {
+const mux = new WebSocketServer({server, path:'/api/remote.mux',
+    verifyClient:({req}) => peers.has(req.headers.cookie)});
+mux.on('connection', (socket, req) => {
+    const cookie = req.headers.cookie;
+    const passive = peers.get(cookie) === 'none';
+    if (passive) peers.delete(cookie); // Each passive mux needs its own login.
     socket.on('error', () => {}); // Cancelled peers shut down the raw socket.
     socket.on('message', data => {
         const {endpoint, streamId, payload} = JSON.parse(data);
         const item = value => socket.send(JSON.stringify({type:'item', streamId, value}));
         if (endpoint === '$events') {
             events = item;
+            disconnect = () => socket.terminate();
             item({type:'ready', clientId:'test'});
         } else if (endpoint === 'workspace/follow') {
             const baseline = () => item({type:'baseline', value:snapshot(current)});
             if (streamId === 'snapshot') {
-                baseline();
-                report('snapshot');
+                // Capture at request time so tests can release a stale read.
+                const captured = snapshot(current);
+                confirm = (value = captured) => item({type:'baseline', value});
+                report(passive ? 'snapshot' : 'snapshot used active login');
+                if (scenario === 'heartbeat') {
+                    const timer = setInterval(() => socket.ping(), 1000);
+                    socket.once('pong', () => report('pong'));
+                    socket.once('close', () => clearInterval(timer));
+                }
                 return;
             }
             const reconnect = !!workspace;
@@ -104,7 +126,9 @@ mux.on('connection', socket => {
         } else if (endpoint === 'session/searchStream') {
             const request = payload.args.request;
             report(request);
-            if ((request.query === 'ab' && checkCancellation) || request.seen) {
+            if (request.query === 'z') {
+                item({type:'done', available:true, complete:true, hasMore:false});
+            } else if ((request.query === 'ab' && checkCancellation) || request.seen) {
                 checkCancellation = false;
                 socket.once('close', () => report('stream cancelled'));
             } else {
@@ -117,6 +141,13 @@ mux.on('connection', socket => {
 readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'release') release();
     if (cmd === 'ack') ack();
+    if (cmd === 'confirm') confirm();
+    if (cmd === 'invalid') confirm({items:[folder], environments:[]});
+    if (cmd === 'missing') confirm({items:[], environments:[]});
+    if (cmd === 'drop') {
+        workspace = undefined;
+        disconnect();
+    }
     if (cmd === 'disconnect') end();
     if (cmd === 'offline') {
         paused = true; // Hold the next subscription's baseline.
@@ -130,6 +161,23 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
     if (cmd === 'replace') {
         workspace({type:'replace', value:snapshot(initial)});
     }
+    if (cmd === 'concurrent') {
+        workspace({type:'environment', environment:env(['/A','/B','/C'], 3)});
+        current = env(['/B','/A','/Z'], 5); // Visible only to a new snapshot.
+        mark();
+    }
+    if (cmd === 'late') {
+        workspace({type:'upsert', workspace:folder});
+        workspace({type:'environment', environment:current});
+        // Render a marker after both stale frames, even if one gets its own frame.
+        workspace({type:'upsert', workspace:{...folder, title:'Delayed'}});
+        mark();
+    }
+    if (cmd === 'delete') {
+        workspace({type:'environmentRemoved', environmentId:'e'});
+        workspace({type:'remove', workspaceId:'w'});
+        mark();
+    }
     if (['remove','rollback','equal','previous'].includes(cmd)) {
         const stamp = {remove:5, rollback:1, equal:2, previous:3}[cmd];
         current = cmd === 'previous' ? env(['/A','/B','/C'], stamp) : env(['/A','/B'], stamp);
@@ -140,7 +188,7 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
         workspace({type:'archived', archivedSessionIds:cmd === 'archive' ? ['1'] : []});
     if (cmd === 'refresh' || cmd === 'rename') {
         if (cmd === 'rename') title = 'Gamma';
-        else refreshing = true;
+        else running = true;
         events({type:'emit', event:'api-session/added'});
     }
     if (cmd === 'initial' || cmd === 'updated') {
@@ -149,4 +197,4 @@ readline.createInterface({input:process.stdin}).on('line', cmd => {
                 progress:{state:cmd === 'updated' ? 'settled' : 'indexing'}});
     }
 });
-server.listen(0, '127.0.0.1', () => report(server.address().port));
+server.listen(0, '127.0.0.1', () => report({port:server.address().port, token}));

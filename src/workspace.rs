@@ -30,9 +30,14 @@ struct DirectoryBase {
 }
 
 impl DirectoryBase {
+    fn id(&self) -> &str {
+        s(&self.original["environmentId"])
+    }
+
     fn matches(&self, registry: &Registry) -> bool {
-        !registry.syncing()
-            && registry.revision == self.revision
+        registry.ready
+            && !registry.verify.contains(self.id())
+            && registry.versions.get(self.id()) == Some(&self.revision)
             && registry
                 .folders
                 .iter()
@@ -80,15 +85,20 @@ struct Saving {
 #[derive(Default)]
 pub struct Registry {
     pub folders: Vec<Value>,
+    pub ready: bool,
     environments: HashMap<String, Value>,
     saving: Option<Saving>,
     // Confirmed by a receipt or a fresh read, ahead of the ordered stream.
     // Keep the last stream value separate until we see the matching echo.
     awaiting: HashMap<String, Value>,
-    // A gap or ambiguous frame invalidates both open drafts and older reads.
+    // Issue unique tokens for reads and invalidations. Only compare a draft
+    // or snapshot with its own environment's last invalidation.
     revision: u64,
+    versions: HashMap<String, u64>,
     verify: HashSet<String>,
     checking: Option<u64>,
+    // The passive read may see a deletion before the main stream does.
+    missing: HashSet<String>,
     membership: HashMap<String, usize>,
     pub selected: String,
     pub collapsed: HashSet<String>,
@@ -108,10 +118,13 @@ impl Registry {
         let Some(id) = environment["environmentId"].as_str() else {
             return;
         };
+        if self.missing.contains(id) {
+            return;
+        }
         // updatedAt is a wall clock. Never use it to order follow frames.
         if self.verify.contains(id) {
             // A baseline already in flight may have missed this change.
-            self.revision += 1;
+            self.require_sync(id);
         } else if let Some(saved) = self.awaiting.get(id) {
             if saved == &environment {
                 self.awaiting.remove(id);
@@ -120,6 +133,8 @@ impl Registry {
                 // drafts and queued saves before asking for a fresh baseline.
                 self.require_sync(id);
             }
+        } else if !self.versions.contains_key(id) {
+            self.invalidate(id);
         }
         self.environments.insert(id.to_owned(), environment);
     }
@@ -154,18 +169,30 @@ impl Registry {
     }
 
     pub fn offline(&mut self) {
+        self.ready = false;
         self.revoke();
-        self.revision += 1;
-        self.awaiting.clear();
+        // Preserve the last confirmed display until the next baseline, but
+        // revoke even drafts whose resources are identical after reconnect.
+        self.environments.extend(self.awaiting.drain());
+        self.versions.clear();
         self.verify.clear();
         self.checking = None;
+    }
+
+    pub fn unknown_save(&mut self) {
+        if let Some(save) = self.saving.take()
+            && self.environments.contains_key(save.base.id())
+        {
+            // The host may have committed even though the response was lost.
+            self.require_sync(save.base.id());
+        }
     }
 
     pub fn finish_save(&mut self, receipt: &Value) {
         let Some(save) = self.saving.take() else {
             return;
         };
-        let id = s(&save.base.original["environmentId"]);
+        let id = save.base.id();
         let Some(current) = self.environments.get(id) else {
             return;
         };
@@ -177,7 +204,7 @@ impl Registry {
             return;
         }
         if current == receipt
-            && self.revision == save.base.revision
+            && self.versions.get(id) == Some(&save.base.revision)
             && !self.awaiting.contains_key(id)
         {
             return; // Follow already caught up, or the save was a no-op.
@@ -195,16 +222,37 @@ impl Registry {
         self.awaiting.insert(id.to_owned(), receipt.clone());
     }
 
+    fn invalidate(&mut self, id: &str) {
+        self.revision += 1;
+        self.versions.insert(id.to_owned(), self.revision);
+    }
+
     fn require_sync(&mut self, id: &str) {
         self.verify.insert(id.to_owned());
-        self.revision += 1;
-        self.revoke();
+        self.invalidate(id);
+        if self
+            .saving
+            .as_ref()
+            .is_some_and(|save| save.base.id() == id)
+        {
+            self.revoke();
+        }
+    }
+
+    pub fn refresh_check(&mut self) {
+        // The worker cancels the previous passive peer when a new read starts.
+        self.checking = None;
+    }
+
+    pub fn needs_check(&self) -> bool {
+        !self.verify.is_empty()
     }
 
     pub fn start_check(&mut self) -> Option<u64> {
-        if self.checking.is_some() || self.saving() || self.verify.is_empty() {
+        if !self.ready || self.checking.is_some() || self.saving() || !self.needs_check() {
             return None;
         }
+        self.revision += 1;
         self.checking = Some(self.revision);
         Some(self.revision)
     }
@@ -213,18 +261,27 @@ impl Registry {
         &mut self,
         revision: u64,
         snapshot: anyhow::Result<Value>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if self.checking != Some(revision) {
-            return Ok(());
+            return Ok(false); // Superseded or disconnected. Ignore even errors.
         }
         self.checking = None;
-        if self.revision != revision {
-            return Ok(());
+        let ready: Vec<_> = self
+            .verify
+            .iter()
+            .filter(|id| self.versions[*id] < revision)
+            .cloned()
+            .collect();
+        if ready.is_empty() || (snapshot.is_err() && ready.len() < self.verify.len()) {
+            // Even if the old read failed, newer changes haven't had a
+            // confirmation attempt yet. Request one covering them as well.
+            return Ok(true);
         }
         let snapshot = snapshot?;
         // Only reconcile affected environments. A one-shot read must never
         // roll back unrelated membership, archive, or pin updates.
-        for id in self.verify.drain() {
+        for id in ready {
+            self.verify.remove(&id);
             self.awaiting.remove(&id);
             let fresh = snapshot["environments"]
                 .as_array()
@@ -239,9 +296,11 @@ impl Registry {
                 }
             } else {
                 self.environments.remove(&id);
+                self.versions.remove(&id);
+                self.missing.insert(id);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn environment(&self, folder: &Value) -> Option<&Value> {
@@ -249,8 +308,12 @@ impl Registry {
         self.awaiting.get(id).or_else(|| self.environments.get(id))
     }
 
-    pub fn syncing(&self) -> bool {
-        !self.verify.is_empty()
+    pub fn syncing(&self, folder: &Value) -> bool {
+        self.verify.contains(s(&folder["defaultEnvironmentId"]))
+    }
+
+    pub fn checking(&self) -> bool {
+        self.checking.is_some()
     }
 
     pub fn directories<'a>(&'a self, folder: &'a Value) -> Vec<&'a str> {
@@ -262,6 +325,8 @@ impl Registry {
                 .filter(|item| item["kind"] == "dir")
                 .filter_map(|item| item["path"].as_str())
                 .collect()
+        } else if self.missing.contains(s(&folder["defaultEnvironmentId"])) {
+            Vec::new()
         } else {
             // External 0.3 hosts and the workspace/create receipt provide just the main path.
             folder["path"].as_str().into_iter().collect()
@@ -269,13 +334,16 @@ impl Registry {
     }
 
     pub fn edit(&self, workspace: &str) -> Option<DirectoryEdit> {
-        if self.syncing() || self.saving() {
+        if !self.ready || self.saving() {
             return None;
         }
         let folder = self
             .folders
             .iter()
             .find(|f| f["workspaceId"] == workspace)?;
+        if self.syncing(folder) {
+            return None;
+        }
         let env = self.environment(folder)?;
         let paths = self.directories(folder);
         // Never drop resource kinds introduced by a newer external host.
@@ -289,7 +357,7 @@ impl Registry {
             base: DirectoryBase {
                 workspace: workspace.into(),
                 original: env.clone(),
-                revision: self.revision,
+                revision: *self.versions.get(s(&env["environmentId"]))?,
             },
         })
     }
@@ -311,16 +379,23 @@ impl Registry {
         let mut archive_changed = false;
         match s(&v["type"]) {
             "replace" | "baseline" => {
+                let new_stream = !self.ready || v["type"] == "baseline";
                 let b = &mut v["value"];
                 let Some(items) = b["items"].as_array_mut() else {
                     return false;
                 };
+                self.ready = true;
+                if new_stream {
+                    self.missing.clear();
+                }
                 self.folders = std::mem::take(items);
                 self.environments.clear();
                 for env in b["environments"].as_array_mut().into_iter().flatten() {
                     self.set_environment(env.take());
                 }
                 self.awaiting
+                    .retain(|id, _| self.environments.contains_key(id));
+                self.versions
                     .retain(|id, _| self.environments.contains_key(id));
                 self.verify.retain(|id| self.environments.contains_key(id));
                 archive_changed = self.set_archived(&b["archivedSessionIds"]);
@@ -330,6 +405,8 @@ impl Registry {
             "environmentRemoved" => {
                 let id = s(&v["environmentId"]);
                 self.verify.remove(id);
+                self.versions.remove(id);
+                self.missing.remove(id);
                 self.awaiting.remove(id);
                 self.environments.remove(id);
             }
@@ -572,7 +649,162 @@ mod tests {
         let revision = reg.start_check().unwrap();
         assert!(reg.start_check().is_none());
         reg.finish_check(revision, Ok(snapshot(fresh))).unwrap();
-        assert!(!reg.syncing());
+        assert!(reg.verify.is_empty());
+    }
+
+    #[test]
+    fn lost_receipt_invalidates_the_draft_even_if_the_snapshot_is_unchanged() {
+        for committed in [false, true] {
+            let (mut reg, _) = setup();
+            let mut edit = reg.edit("w").unwrap();
+            edit.paths.pop();
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            reg.unknown_save();
+            assert!(reg.prepare_save(&edit).is_err());
+            let saved = environment(&["A", "B"], 2);
+            confirm(
+                &mut reg,
+                if committed {
+                    &saved
+                } else {
+                    &edit.base.original
+                },
+            );
+            assert!(reg.prepare_save(&edit).is_err());
+            let mut next = reg.edit("w").unwrap();
+            next.paths.swap(0, 1);
+            let request = reg.prepare_save(&next).unwrap().into_request().unwrap();
+            let expected = if committed {
+                &["B", "A"][..]
+            } else {
+                &["B", "A", "C"][..]
+            };
+            assert_eq!(
+                request["request"]["resources"],
+                environment(expected, 0)["resources"]
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_echo_does_not_invalidate_an_unrelated_draft_or_queued_save() {
+        for queued in [false, true] {
+            let (mut reg, edit) = setup();
+            let mut other = environment(&["D", "E"], 1);
+            other["environmentId"] = json!("other");
+            reg.apply(json!({"type":"environment","environment":other}));
+            reg.apply(json!({"type":"upsert","workspace":{"workspaceId":"y","defaultEnvironmentId":"other"}}));
+            let saved = environment(&["B", "A", "C"], 2);
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            reg.finish_save(&saved);
+            let mut y = reg.edit("y").unwrap();
+            y.paths.swap(0, 1);
+            let write = queued.then(|| reg.prepare_save(&y).unwrap());
+            reg.apply(json!({"type":"environment","environment":edit.base.original}));
+            assert!(y.request(&reg).is_ok());
+            if let Some(write) = write {
+                assert_eq!(write.into_request().unwrap(), y.request(&reg).unwrap());
+                reg.cancel_save();
+            }
+            assert!(reg.edit("y").is_some());
+            confirm(&mut reg, &saved);
+            let request = reg.prepare_save(&y).unwrap().into_request().unwrap();
+            assert_eq!(request["request"]["environmentId"], "other");
+            assert_eq!(
+                request["request"]["resources"],
+                environment(&["E", "D"], 0)["resources"]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_read_cannot_strand_a_later_save_in_another_environment() {
+        let (mut reg, edit) = setup();
+        let mut other = environment(&["D", "E"], 1);
+        other["environmentId"] = json!("other");
+        reg.apply(json!({"type":"environment","environment":other}));
+        reg.apply(
+            json!({"type":"upsert","workspace":{"workspaceId":"y","defaultEnvironmentId":"other"}}),
+        );
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        reg.unknown_save();
+        let first = reg.start_check().unwrap();
+        let y = reg.edit("y").unwrap();
+        reg.prepare_save(&y).unwrap().into_request().unwrap();
+        reg.unknown_save();
+        assert!(
+            reg.finish_check(first, Err(anyhow::anyhow!("timeout")))
+                .unwrap()
+        );
+        let retry = reg.start_check().unwrap();
+        assert!(
+            reg.finish_check(retry, Err(anyhow::anyhow!("timeout")))
+                .is_err()
+        );
+        assert!(reg.edit("w").is_none() && reg.edit("y").is_none());
+        let manual = reg.start_check().unwrap();
+        let fresh = json!({"environments":[edit.base.original, other]});
+        assert!(reg.finish_check(manual, Ok(fresh)).unwrap());
+        assert!(reg.edit("w").is_some() && reg.edit("y").is_some());
+        assert!(reg.start_check().is_none());
+    }
+
+    #[test]
+    fn confirmed_deletion_blocks_delayed_updates_until_remove_or_reconnect() {
+        for reconnect in [false, true] {
+            let (mut reg, edit) = setup();
+            reg.prepare_save(&edit).unwrap().into_request().unwrap();
+            reg.unknown_save();
+            let check = reg.start_check().unwrap();
+            reg.finish_check(check, Ok(json!({"items":[], "environments":[]})))
+                .unwrap();
+            let old = &edit.base.original;
+            for frame in [
+                json!({"type":"upsert","workspace":{"workspaceId":"w","defaultEnvironmentId":"e","path":"A"}}),
+                json!({"type":"environment","environment":old}),
+                json!({"type":"replace","value":snapshot(old)}),
+            ] {
+                reg.apply(frame);
+                assert!(reg.directories(&reg.folders[0]).is_empty());
+                assert!(reg.edit("w").is_none());
+                assert!(reg.prepare_save(&edit).is_err());
+            }
+            if reconnect {
+                reg.offline();
+                reg.apply(json!({"type":"baseline","value":snapshot(old)}));
+            } else {
+                reg.apply(json!({"type":"environmentRemoved","environmentId":"e"}));
+                assert!(reg.edit("w").is_none());
+                reg.apply(json!({"type":"environment","environment":old}));
+            }
+            assert!(reg.edit("w").is_some());
+            assert!(reg.prepare_save(&edit).is_err());
+        }
+    }
+
+    #[test]
+    fn offline_preserves_confirmed_display_and_discards_late_reads() {
+        let (mut reg, edit) = setup();
+        let saved = environment(&["B", "A"], 2);
+        reg.prepare_save(&edit).unwrap().into_request().unwrap();
+        reg.finish_save(&saved);
+        let draft = reg.edit("w").unwrap();
+        reg.apply(json!({"type":"environment","environment":edit.base.original}));
+        let first = reg.start_check().unwrap();
+        reg.refresh_check();
+        let retry = reg.start_check().unwrap();
+        assert_ne!(first, retry);
+        reg.finish_check(first, Ok(snapshot(&edit.base.original)))
+            .unwrap();
+        assert!(reg.edit("w").is_none());
+        reg.offline();
+        assert_eq!(reg.directories(&reg.folders[0]), ["B", "A"]);
+        assert!(reg.edit("w").is_none());
+        reg.apply(json!({"type":"baseline","value":snapshot(&saved)}));
+        reg.finish_check(retry, Ok(snapshot(&edit.base.original)))
+            .unwrap();
+        assert_eq!(reg.edit("w").unwrap().paths, ["B", "A"]);
+        assert!(reg.prepare_save(&draft).is_err());
     }
 
     #[test]
@@ -593,7 +825,7 @@ mod tests {
             assert!(edit.request(&reg).is_err());
             assert!(queued.into_request().is_err());
             reg.cancel_save();
-            assert!(!reg.syncing());
+            assert!(reg.verify.is_empty());
         }
         let (mut reg, edit) = setup();
         let queued = reg.prepare_save(&edit).unwrap();
@@ -654,7 +886,7 @@ mod tests {
                 reg.apply(removed);
                 reg.finish_check(revision, Ok(snapshot(&saved))).unwrap();
             }
-            assert!(!reg.syncing());
+            assert!(reg.verify.is_empty());
             assert!(reg.edit("w").is_none());
         }
     }

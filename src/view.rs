@@ -1237,14 +1237,14 @@ impl Desktop {
                                 cx.notify();
                             },
                         )))
-                        .when(self.workspace_ready, |r| {
+                        .when(self.registry.ready, |r| {
                             r.child(
                                 primary("apply", "check", "保存").on_click(
                                     cx.listener(|this, _, _, cx| this.save_directories(cx)),
                                 ),
                             )
                         })
-                        .when(!self.workspace_ready, |r| r.child(small("正在同步工作区")))
+                        .when(!self.registry.ready, |r| r.child(small("正在同步工作区")))
                     })
                     .when(saving, |r| r.child(small("正在保存…"))),
             )
@@ -1419,8 +1419,8 @@ impl Desktop {
                 .when(
                     self.registry.environment(f).is_some()
                         && !self.registry.saving()
-                        && self.workspace_ready
-                        && !self.registry.syncing(),
+                        && self.registry.ready
+                        && !self.registry.syncing(f),
                     |r| {
                         r.child(
                             button("edit-dirs", "settings", "目录").on_click(cx.listener(
@@ -1429,6 +1429,8 @@ impl Desktop {
                                     this.directory_edit = this.registry.edit(&edit_id);
                                     if this.directory_edit.is_none() {
                                         this.error = "请在 Harness 中编辑此工作区".into();
+                                    } else if this.error == harness::DirectorySaveUnknown::MESSAGE {
+                                        this.error.clear();
                                     }
                                     cx.notify();
                                 },
@@ -1436,7 +1438,15 @@ impl Desktop {
                         )
                     },
                 )
-                .when(self.registry.syncing(), |r| r.child(small("正在确认目录…")))
+                .when(self.registry.syncing(f), |r| {
+                    r.child(small(if self.registry.checking() {
+                        "正在确认目录…"
+                    } else if self.registry.saving() || !self.registry.ready {
+                        "目录待确认"
+                    } else {
+                        "目录未确认，请刷新"
+                    }))
+                })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.registry.selected = id.clone();
                     if this.session.is_empty() {
@@ -1636,7 +1646,7 @@ impl Render for Desktop {
                         )
                     })
                     .when(
-                        !self.workspace_ready && !self.client.is_empty() && !self.demo,
+                        !self.registry.ready && !self.client.is_empty() && !self.demo,
                         |x| x.child(small("正在重新同步工作区，暂不可新建会话").mx_4()),
                     )
                     .when(self.option_pending.is_some(), |x| {

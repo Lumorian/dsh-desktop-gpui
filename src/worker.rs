@@ -85,47 +85,64 @@ pub(super) fn directory_request(
     write.into_request()
 }
 
+type SearchJob = (u64, Value, Cancel);
+
 // Coalesce typing on one worker. A slow index or missing search endpoint
 // must not hold up the catalog, history, or any session mutations.
-fn search_worker(api: Api, url: String, tx: Sender<Update>) -> mpsc::Sender<(u64, Value, Cancel)> {
-    let (send, recv) = mpsc::channel::<(u64, Value, Cancel)>();
+fn search_worker(api: Api, url: String, tx: Sender<Update>) -> mpsc::Sender<SearchJob> {
+    let (send, recv) = mpsc::channel();
     thread::spawn(move || {
-        let debounce = Duration::from_millis(180);
-        while let Ok(mut next) = recv.recv() {
-            let mut delay = debounce;
-            loop {
-                match recv.recv_timeout(delay) {
-                    Ok(newer) => {
-                        next = newer;
-                        delay = debounce;
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(mpsc::RecvTimeoutError::Timeout) => (),
-                }
-                let (revision, request, cancel) = &mut next;
-                if cancel.stopped.is_cancelled() || tx.is_closed() {
-                    break;
-                }
-                let result = api
-                    .passive(&url, cancel)
-                    .and_then(|peer| peer.search(request, cancel));
-                // Drop the cloned socket between attempts, keeping cancellation
-                // valid throughout the wait for a newly indexed page.
-                cancel.socket.lock().unwrap().take();
-                let indexing = result.as_ref().is_ok_and(|page| page.indexing);
-                if cancel.stopped.is_cancelled()
-                    || tx.send_blocking(Update::Search(*revision, result)).is_err()
-                    || !indexing
-                {
-                    break;
-                }
-                request["continuation"] = json!(true);
-                delay = (delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
-            }
+        while let Ok(next) = recv.recv() {
+            run_search(
+                next,
+                &tx,
+                |delay| recv.recv_timeout(delay),
+                |request, cancel| {
+                    api.passive(&url, cancel)
+                        .and_then(|peer| peer.search(request, cancel))
+                },
+            );
         }
     });
     send
+}
+
+fn run_search(
+    mut next: SearchJob,
+    tx: &Sender<Update>,
+    mut wait: impl FnMut(Duration) -> Result<SearchJob, mpsc::RecvTimeoutError>,
+    mut fetch: impl FnMut(&Value, &mut Cancel) -> Result<crate::search::Page>,
+) {
+    let debounce = Duration::from_millis(180);
+    let mut delay = debounce;
+    loop {
+        match wait(delay) {
+            Ok(newer) => {
+                next = newer;
+                delay = debounce;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+        let (revision, request, cancel) = &mut next;
+        if cancel.stopped.is_cancelled() || tx.is_closed() {
+            return;
+        }
+        let result = fetch(request, cancel);
+        // Drop the cloned socket between attempts, keeping cancellation
+        // valid throughout the wait for a newly indexed page.
+        cancel.socket.lock().unwrap().take();
+        let indexing = result.as_ref().is_ok_and(|page| page.indexing);
+        if cancel.stopped.is_cancelled()
+            || tx.send_blocking(Update::Search(*revision, result)).is_err()
+            || !indexing
+        {
+            return;
+        }
+        request["continuation"] = json!(true);
+        delay = (delay * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
+    }
 }
 
 // Catalog requests have a single fixed payload per method. Keep at most
@@ -259,12 +276,25 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
                     check.stop();
                     check = Cancel::default();
                     let mut cancel = check.clone();
+                    let deadline = check.clone();
                     let (api, url, tx) = (api.clone(), url.clone(), tx.clone());
+                    let (done, wait) = mpsc::channel();
                     thread::spawn(move || {
                         let result = api
                             .passive(&url, &cancel)
                             .and_then(|peer| peer.workspace_snapshot(&mut cancel));
                         cancel.socket.lock().unwrap().take();
+                        let _ = done.send(result);
+                    });
+                    // Bound the entire passive read, including login and
+                    // handshake. Ping frames can keep a socket timeout alive.
+                    thread::spawn(move || {
+                        let result =
+                            wait.recv_timeout(Duration::from_secs(15))
+                                .unwrap_or_else(|_| {
+                                    deadline.stop();
+                                    Err(anyhow::anyhow!("读取工作区快照超时"))
+                                });
                         let _ = tx.send_blocking(Update::WorkspaceSnapshot(revision, result));
                     });
                     continue;
@@ -319,6 +349,93 @@ pub fn start(host: Host, tx: Sender<Update>) -> mpsc::Sender<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_job(revision: u64, query: &str) -> SearchJob {
+        (revision, json!({"query":query}), Cancel::default())
+    }
+
+    fn search_page(complete: bool) -> Result<crate::search::Page> {
+        let mut page = crate::search::Page::default();
+        page.push(&json!({"type":"done","available":true,"complete":complete,
+            "progress":{"state":"indexing"}}))?;
+        Ok(page)
+    }
+
+    #[test]
+    fn typing_debounces_and_replaces_a_pending_index_retry() {
+        let (tx, rx) = async_channel::unbounded();
+        // Each arrival beats the indicated timeout. None expires it immediately.
+        let mut waits = [
+            (180, Some(search_job(2, "ab"))),
+            (180, Some(search_job(3, "abc"))),
+            (180, None),
+            (2000, None),
+            (4000, Some(search_job(4, "abcd"))),
+            (180, None),
+        ]
+        .into_iter();
+        let mut requests = Vec::new();
+        run_search(
+            search_job(1, "a"),
+            &tx,
+            |delay| {
+                let (expected, next) = waits.next().unwrap();
+                assert_eq!(delay, Duration::from_millis(expected));
+                next.ok_or(mpsc::RecvTimeoutError::Timeout)
+            },
+            |request, _| {
+                requests.push(request.clone());
+                search_page(request["query"] == "abcd")
+            },
+        );
+        assert_eq!(waits.len(), 0);
+        assert_eq!(
+            requests,
+            [
+                json!({"query":"abc"}),
+                json!({"query":"abc","continuation":true}),
+                json!({"query":"abcd"}),
+            ]
+        );
+        for expected in [(3, true), (3, true), (4, false)] {
+            let Update::Search(revision, Ok(page)) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!((revision, page.indexing), expected);
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn cancellation_discards_in_flight_results_and_stops_pending_retries() {
+        for in_flight in [true, false] {
+            let (tx, rx) = async_channel::unbounded();
+            let job = search_job(1, "abc");
+            let stop = job.2.clone();
+            let mut requests = 0;
+            run_search(
+                job,
+                &tx,
+                |delay| {
+                    if delay == Duration::from_secs(2) {
+                        assert!(!in_flight, "cancelled search scheduled a retry");
+                        stop.stop();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                },
+                |_, cancel| {
+                    requests += 1;
+                    assert_eq!(requests, 1);
+                    if in_flight {
+                        cancel.stop();
+                    }
+                    search_page(false)
+                },
+            );
+            assert!(stop.stopped.is_cancelled());
+            assert_eq!(rx.len(), usize::from(!in_flight));
+        }
+    }
 
     // Hold the HTTP response indefinitely. The same search worker must be able
     // to start a new login without waiting for the first server or HTTP timeout.

@@ -259,6 +259,22 @@ impl Api {
         self.rpc_bounded(method, args, None)
     }
     fn rpc_bounded(&self, method: &str, args: Value, limit: Option<usize>) -> Result<Value> {
+        let reply = self.rpc_reply(method, args, limit);
+        // Only a matched RPC rejection proves the host declined the write.
+        // Pre-dispatch failures never reach this method.
+        let mut result = if method == "workspace/updateEnvironment" {
+            reply.context(DirectorySaveUnknown)?
+        } else {
+            reply?
+        };
+        ensure!(
+            result["ok"] == true,
+            "{method} · {}",
+            s(&result["error"]["message"])
+        );
+        Ok(result["value"].take())
+    }
+    fn rpc_reply(&self, method: &str, args: Value, limit: Option<usize>) -> Result<Value> {
         let id = Uuid::new_v4().to_string();
         let envelope = json!({
             "type": "client-request", "rpcId": id, "method": method,
@@ -283,16 +299,12 @@ impl Api {
             r.json()?
         };
         ensure!(
-            response["rpcId"] == id && response["type"] == "server-response",
+            response["rpcId"] == id
+                && response["type"] == "server-response"
+                && response["result"]["ok"].is_boolean(),
             "RPC 响应不匹配"
         );
-        let result = &mut response["result"];
-        ensure!(
-            result["ok"] == true,
-            "{method} · {}",
-            s(&result["error"]["message"])
-        );
-        Ok(result["value"].take())
+        Ok(response["result"].take())
     }
     // A follow snapshot can be delivered before the host finishes activating
     // the persisted session. Only poll the read-only state, never replay writes.
@@ -435,8 +447,20 @@ impl Api {
             .context("已取消工作区同步")?;
         ws.send(open("snapshot", "workspace/follow", json!({})))?;
         let mut frame = next_item(&mut ws, "snapshot")?;
+        let value = &frame["value"];
+        // An incomplete response must not be mistaken for a deletion.
+        let items = value["items"].as_array().context("缺少工作区列表")?;
+        let envs = value["environments"].as_array().context("缺少工作区环境")?;
         ensure!(
-            frame["type"] == "baseline" && frame["value"]["environments"].is_array(),
+            frame["type"] == "baseline"
+                && items.len() == envs.len()
+                && items.iter().zip(envs).all(|(item, env)| {
+                    env["environmentId"].is_string()
+                        && item["defaultEnvironmentId"] == env["environmentId"]
+                        && env["resources"]
+                            .as_array()
+                            .is_some_and(|dirs| !dirs.is_empty())
+                }),
             "工作区快照无效"
         );
         Ok(frame["value"].take())
@@ -577,6 +601,17 @@ fn next_item(ws: &mut tungstenite::WebSocket<TcpStream>, stream: &str) -> Result
         }
     }
 }
+#[derive(Debug)]
+pub struct DirectorySaveUnknown;
+impl DirectorySaveUnknown {
+    pub const MESSAGE: &str = "工作区目录保存结果未知，请核对目录后再编辑";
+}
+impl std::fmt::Display for DirectorySaveUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
 #[derive(Debug)]
 struct PageTooLarge;
 impl std::fmt::Display for PageTooLarge {
