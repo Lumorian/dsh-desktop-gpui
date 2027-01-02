@@ -1359,7 +1359,7 @@ impl Desktop {
                     event: id.clone(),
                     call: call.clone(),
                     tool: visible(&format!("{} · {subject}", call.verb().1)).into(),
-                    lines: Self::lay_out(None, move || sheet::of_call(&call), |_| (), cx),
+                    lines: Self::lay_out(None, move || sheet::asked(&call), |_| (), cx),
                 }
             })),
             // The call can end before the answer is confirmed.
@@ -1788,6 +1788,56 @@ mod tests {
             assert!(!stage.shows("laying-out") && !stage.shows("approval-lines"));
             stage.click("allow");
             assert_eq!(sent(&jobs), ["allowed-once"]);
+        }
+    }
+    /// Nobody can judge what a card leaves out.
+    #[test]
+    fn a_card_has_everything_that_a_call_does() {
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let deep = format!(r#"{{"command":"rm -rf a","more":{deep}}}"#);
+        let edit = r#"{"file_path":"a","old_string":"1","new_string":"2","replace_all":true}"#;
+        for (tool, args, shown) in [
+            // The Harness reads any depth.
+            ("bash", &*deep, format!("运行命令 · \n{deep}")),
+            // It takes other fields along, but does not run them.
+            (
+                "bash",
+                r#"{"code":"ls","command":"rm -rf a"}"#,
+                "运行命令 · rm -rf a\nrm -rf a".into(),
+            ),
+            (
+                "run_code",
+                r#"{"code":"remove()","command":"ls"}"#,
+                "运行代码 · remove()\nremove()".into(),
+            ),
+            (
+                "bash",
+                r#"{"command":"rm -rf *","workdir":"/ho\u202eme","run_in_background":true}"#,
+                "运行命令 · rm -rf *\n工作目录：/ho\\u{202e}me\n在后台运行\nrm -rf *".into(),
+            ),
+            (
+                "edit",
+                edit,
+                "编辑文件 · a\n替换所有相同的内容\n1\n2".into(),
+            ),
+            (
+                "write",
+                r#"{"file_path":"a","content":""}"#,
+                "写入文件 · a\n写入后文件为空".into(),
+            ),
+        ] {
+            let (mut stage, _jobs) = Stage::alone();
+            let call = json!({"callId":"c","name":tool,"arguments":args});
+            stage.tell(record(900_001, "tool/call", call));
+            stage.tell(asked(900_002, tool));
+            stage.tell(approval("a", tool));
+            stage.act(|app, _, _| {
+                let request = app.desk.request.as_ref().unwrap();
+                let lines = request.lines.get().unwrap().lines.iter();
+                let lines = lines.map(|line| line.text.to_string());
+                let card = std::iter::once(request.tool.to_string()).chain(lines);
+                assert_eq!(card.collect::<Vec<_>>().join("\n"), shown);
+            });
         }
     }
     /// The same for a plan, which can hold long code as well.

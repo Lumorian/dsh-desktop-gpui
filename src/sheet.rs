@@ -511,6 +511,33 @@ fn output_of(call: &Call) -> Arc<str> {
     }
 }
 
+/// What somebody has to see before a call may run. In the chat, some of it is
+/// left out, as in dsh web.
+pub fn asked(call: &Call) -> Sheet {
+    let Ok(args) = parse(&call.raw) else {
+        // The Harness can read more than this, such as any depth.
+        return Sheet::input(&call.raw);
+    };
+    let mut sheet = Sheet::default();
+    match call.name.as_str() {
+        "bash" | "pwsh" => {
+            let folder = s(&args["workdir"]);
+            if !folder.is_empty() {
+                sheet.title(&format!("工作目录：{}", visible(folder)));
+            }
+            if args["run_in_background"] == true {
+                sheet.title("在后台运行");
+            }
+        }
+        "edit" if args["replace_all"] == true => sheet.title("替换所有相同的内容"),
+        // Nothing else of the card tells that.
+        "write" if s(&args["content"]).is_empty() => sheet.title("写入后文件为空"),
+        _ => (),
+    }
+    sheet.extend(of_call(call));
+    sheet
+}
+
 /// Everything one call has to show, in the order dsh web shows it.
 pub fn of_call(call: &Call) -> Sheet {
     let mut args = parse(&call.raw).unwrap_or_default();
@@ -524,9 +551,11 @@ pub fn of_call(call: &Call) -> Sheet {
     let failed = matches!(call.status, crate::calls::Status::Failed);
     match call.name.as_str() {
         "bash" | "pwsh" | "run_code" | "cua_run_code" => {
-            let (code, language) = match s(&args["command"]) {
-                "" => (s(&args["code"]), code_language(s(&args["code"]))),
-                command => (command, if call.name == "pwsh" { "ps1" } else { "bash" }),
+            // The Harness takes other fields along, but does not run them.
+            let (code, language) = match call.name.as_str() {
+                "bash" => (s(&args["command"]), "bash"),
+                "pwsh" => (s(&args["command"]), "ps1"),
+                _ => (s(&args["code"]), code_language(s(&args["code"]))),
             };
             sheet.extend(Sheet::code(code, language, None));
             if !call.output.is_empty() {

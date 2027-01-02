@@ -79,7 +79,8 @@ fn target(name: &str, raw: &str) -> String {
         return String::new();
     };
     let keys: &[&str] = match name {
-        "bash" | "pwsh" | "run_code" | "cua_run_code" => &["description", "command", "code"],
+        "bash" | "pwsh" => &["description", "command"],
+        "run_code" | "cua_run_code" => &["description", "code"],
         "read" | "write" | "edit" | "read_image" | "str_replace_editor" => &["file_path", "path"],
         "grep" | "glob" => &["pattern"],
         "web_search" => &["query"],
