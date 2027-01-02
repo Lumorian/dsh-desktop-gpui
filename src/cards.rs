@@ -233,6 +233,10 @@ pub struct Cards {
     custom: HashMap<String, Entity<InputState>>,
     /// The last two of the sessions that are not open.
     kept: HashMap<String, Chosen>,
+    /// What each card was last drawn from, and a number for that.
+    drawn: HashMap<String, (usize, Value, Option<Value>)>,
+    /// The highest of these numbers, over all sessions.
+    drawings: usize,
 }
 /// A click waits for its reply, and then for the state that it led to.
 struct Click {
@@ -260,8 +264,25 @@ impl Cards {
             places,
             custom,
             kept,
+            drawings: self.drawings,
             ..Self::default()
         };
+    }
+    /// A number for what a card says now. The Harness only learns which button
+    /// was pressed, and goes by what it knows then. So a click has to find the
+    /// same number that was on screen.
+    fn version(&mut self, id: &str) -> usize {
+        let found = self.found.get(id).and_then(Option::as_ref);
+        let decision = self.decision(id);
+        if let Some((version, before, known)) = self.drawn.get(id)
+            && (before, known.as_ref()) == (decision, found)
+        {
+            return *version;
+        }
+        let now = (self.drawings + 1, decision.clone(), found.cloned());
+        self.drawn.insert(id.into(), now);
+        self.drawings += 1;
+        self.drawings
     }
     /// Replies to an old connection never arrive.
     pub fn disconnected(&mut self) {
@@ -520,6 +541,7 @@ impl Desktop {
         if card["action"] == PLUGIN && !self.cards.found.contains_key(id) {
             self.look_up(id);
         }
+        let version = self.cards.version(id);
         let found = self.cards.found.get(id).and_then(Option::as_ref);
         let mut face = face(&card, self.cards.decision(id), found);
         face.problems.extend(self.cards.problems.get(id));
@@ -667,7 +689,8 @@ impl Desktop {
                             };
                             let local = matches!(verb, "web" | "details" | "lookup");
                             row()
-                                .id(key(verb))
+                                // A press on the one before is not for this.
+                                .id(key(&format!("{verb}-{version}")))
                                 .mark(format!("card-{verb}"))
                                 .h(px(30.))
                                 .px_3()
@@ -685,7 +708,9 @@ impl Desktop {
                                 .child(label)
                                 .when(!locked || local, |x| {
                                     x.on_click(once(cx.listener(move |this, _, _, cx| {
-                                        this.act_card(&card, verb, cx);
+                                        if this.cards.version(&card) == version {
+                                            this.act_card(&card, verb, cx);
+                                        }
                                     })))
                                 })
                         })),
@@ -817,6 +842,15 @@ mod tests {
         assert_eq!(excerpt("一二三", 2, 7), ("一二", true));
         assert_eq!(excerpt("", 2, 7), ("", false));
     }
+    /// A card of another session can have the same id.
+    #[test]
+    fn a_number_is_only_for_one_session() {
+        let mut cards = Cards::default();
+        let old = cards.version("a");
+        assert_eq!(cards.version("a"), old);
+        cards.switch("here", "there");
+        assert_ne!(cards.version("a"), old);
+    }
     #[test]
     fn the_place_is_the_users_then_the_recorded_one() {
         let mut cards = Cards {
@@ -835,10 +869,12 @@ mod tests {
     mod window {
         use super::page;
         use crate::{
+            Desktop,
             harness::{Job, Update},
             screens::Stage,
             timeline::Batch,
         };
+        use gpui::{Context, Window};
         use serde_json::{Value, json};
         use std::sync::mpsc::Receiver;
 
@@ -954,6 +990,81 @@ mod tests {
             });
             let approved = json!({"agentId":"test","cardId":"m","verb":"approve"});
             assert_eq!(acts.collect::<Vec<_>>(), [approved]);
+        }
+        /// The session, a script, and the name in the catalog.
+        type State<'a> = (&'a str, &'a str, &'a str);
+        /// The card of a plugin that could not be installed without the script.
+        fn show(
+            app: &mut Desktop,
+            (session, script, title): State,
+            w: &mut Window,
+            cx: &mut Context<Desktop>,
+        ) {
+            if app.session != session {
+                app.select(session.into(), w, cx);
+            }
+            let data = json!({"pendingBuilds":[script]});
+            let decisions = json!({"m":{"cardId":"m","phase":"failed","data":data}});
+            let cards = json!({"proposals":{"m":super::plugin()},"decisions":decisions});
+            let seq = app.timeline.last.unwrap_or_default();
+            let cards = json!({"actionCards":cards});
+            app.apply(Update::Projections(app.epoch, seq, cards), w, cx);
+            if app.cards.lookups.is_empty() && title != "邮箱" {
+                app.plugins_changed(cx);
+            }
+            if let Some(id) = app.cards.lookups.get("m").cloned() {
+                let found = json!({"status":"installable","title":title,"description":""});
+                let method = "pluginRecommendations/describe";
+                app.apply(Update::Long(id, method, Ok(found)), w, cx);
+            }
+        }
+        /// A card can change while its button is held, or right in front of
+        /// the click. The Harness goes by what it says then, so the user has to
+        /// see that first.
+        #[test]
+        fn a_click_is_for_what_the_card_said() {
+            let seen: State = ("here", "one@1", "邮箱");
+            let others = [
+                seen,
+                ("here", "two@2", "邮箱"),
+                ("here", "one@1", "日历"),
+                // Cards of another session can have the same ids.
+                ("there", "one@1", "邮箱"),
+            ];
+            for (other, held) in others
+                .iter()
+                .flat_map(|other| [(other, true), (other, false)])
+            {
+                let (mut stage, jobs) = Stage::alone();
+                let open = |stage: &mut Stage, state: State| {
+                    // The catalog is only asked when the card is on screen.
+                    stage.act(|app, w, cx| show(app, state, w, cx));
+                    reply(stage);
+                    stage.draw();
+                    stage.act(|app, w, cx| show(app, state, w, cx));
+                    stage.act(|app, _, _| app.list.scroll_to_end());
+                    stage.place("card-approve").center()
+                };
+                let at = open(&mut stage, seen);
+                if held {
+                    stage.press_at(at);
+                    if other.0 == seen.0 {
+                        stage.act(|app, w, cx| show(app, *other, w, cx));
+                        assert_eq!(stage.place("card-approve").center(), at);
+                    } else {
+                        assert_eq!(open(&mut stage, *other), at);
+                    }
+                    stage.release_at(at);
+                } else {
+                    stage.early_click_at(at, |app, w, cx| show(app, *other, w, cx));
+                }
+                let clicks = sent(&jobs, ACT).len();
+                assert_eq!(clicks, usize::from(*other == seen), "{other:?} {held}");
+                if *other != seen && other.0 == seen.0 {
+                    stage.click("card-approve");
+                    assert_eq!(sent(&jobs, ACT).len(), 1, "{other:?} {held}");
+                }
+            }
         }
         /// The Harness takes one card of a message.
         #[test]

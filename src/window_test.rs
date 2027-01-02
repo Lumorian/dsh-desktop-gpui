@@ -2585,6 +2585,45 @@ fn the_plugin_on_the_card_is_the_one_that_is_installed() {
     assert_eq!(sent, [(json!("mine@1"), json!(["dep@1", "@a/b@2"]))]);
 }
 
+/// A reply can bring something else while the button is held. Nobody has read
+/// that yet.
+#[test]
+fn a_press_does_not_install_what_came_after_it() {
+    let found = |version: &str| {
+        json!({"status":"accepted","kind":"registry","bundle":true,"name":"mine",
+            "registry":"https://registry.npmjs.org","version":version})
+    };
+    let blocked = |script: &str| {
+        json!({"application":"failed","stage":"install","target":"mine@1",
+            "packageResult":{"kind":"build-blocked"},"pendingBuilds":[script]})
+    };
+    const INSTALL: &str = "pluginManager/installBundle";
+    for (button, method, replies) in [
+        (
+            "install-bundle",
+            "pluginManager/inspect",
+            [found("1"), found("2")],
+        ),
+        ("approve-builds", INSTALL, [blocked("a@1"), blocked("b@1")]),
+    ] {
+        for (reply, counts) in replies.iter().zip([1, 0]) {
+            let (mut stage, jobs) = Stage::alone();
+            open_plugins(&mut stage);
+            stage.click("add-bundle");
+            plugins(&mut stage, ("mine", method, replies[0].clone()));
+            let at = stage.place(button).center();
+            stage.press_at(at);
+            plugins(&mut stage, ("mine", method, reply.clone()));
+            assert_eq!(stage.place(button).center(), at);
+            requests(&jobs);
+            stage.release_at(at);
+            let mut sent = requests(&jobs);
+            sent.retain(|(method, _)| *method == INSTALL);
+            assert_eq!(sent.len(), counts, "{button} {reply}");
+        }
+    }
+}
+
 /// Without a connection nothing starts, so nothing may wait for a reply.
 #[test]
 fn plugins_can_be_checked_again_after_a_lost_connection() {

@@ -547,6 +547,8 @@ impl Desktop {
         }
         let outcome = self.bundles.outcome.as_ref()?;
         let (builds, target) = (outcome.builds.clone(), outcome.target.clone());
+        // A press on the button of other scripts is not for this one.
+        let asked = SharedString::from(format!("{target} {builds:?}"));
         let output: Vec<_> = outcome.output.lines().rev().take(12).collect();
         Some(
             base(if outcome.failed { 0xffeeee } else { 0xeaf7ee })
@@ -579,6 +581,7 @@ impl Desktop {
                         .child(
                             row().child(
                                 button("approve-builds", "check", "允许这些脚本并重试")
+                                    .id(asked)
                                     .mark("approve-builds")
                                     .border_1()
                                     .border_color(rgb(LINE_COLOR))
@@ -661,6 +664,8 @@ impl Desktop {
             name => name.to_owned(),
         };
         let target = target(spec, found);
+        // The same for a package that was checked again.
+        let asked = SharedString::from(target.to_string());
         card.child(
             row()
                 .child(
@@ -687,6 +692,7 @@ impl Desktop {
                 .when(!busy, |x| {
                     x.child(
                         primary("apply", "check", "安装")
+                            .id(asked)
                             .mark("install-bundle")
                             .on_click(once(cx.listener(move |this, _, _, cx| {
                                 this.install(target.clone(), Vec::new(), cx);
